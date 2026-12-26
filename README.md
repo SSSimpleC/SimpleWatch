@@ -49,6 +49,7 @@ tools/environment/run-dev pnpm verify
 - [家庭片库按需传输运行手册](docs/operations/EDGE-MEDIA-PIPELINE.md)
 - [P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)
 - [正式部署前测试用例](tests/docs/PREDEPLOY-TEST-CASES.md)
+- [新版放映室、OBS 参数、直播实测与回滚](docs/gates/PRISM-LIVE-20261227.md)
 - [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（2026-10-29候选版已上线；原声单声道、Apple真机与30分钟通话待验收）
 
 ## 安全说明
@@ -57,8 +58,12 @@ tools/environment/run-dev pnpm verify
 
 ## 当前状态
 
-2026-10-24 达成点播同步阶段里程碑：用户分别在 Mac + iPad、Mac + iPhone 上测试，确认画面同步迅速、延时及卡顿明显改善，正常播放基本稳定。对应应用提交为 `010dfc2`，已通过 [PR #9](https://github.com/SSSimpleC/SimpleWatch/pull/9) 合并；线上播放器构建标识为 `961e5f022858`。实施、上线及验收边界见[点播同步重构记录](docs/gates/VOD-FIXED-RATE-20261023.md)。
+2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `0b7d2c847622`，只更新 App / Worker。新版提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对，真实 OBS、跨设备公网时差与长期通话仍须实测。
 
-这是点播正常播放链路的阶段验收，不代表全部功能或可用性已完成：退出/关房后的旧媒体请求、API 等待超时及跨标签页鉴权一致性仍待处理，Mac 间歇访问困难尚未完整定因；真实 OBS 直播也未验收。本轮里程碑归档只更新文档与本地诊断目录忽略规则，不改应用运行逻辑或线上服务。
+## 之前的里程碑
 
-语音候选版已获用户授权并于2026-10-29仅配对更新App/Worker；候选上线不代表Apple真机和持续容量已验收。当前版本的自动化、真机与发布状态分别以[语音验收记录](docs/gates/VOICE-CHANNEL-20261026.md)和[P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)为准；正式域名、可信证书与 TURN 等历史规划不属于本轮新增实施范围。
+2026-10-24 达成点播同步阶段里程碑：用户分别在 Mac + iPad、Mac + iPhone 上测试，确认画面同步迅速、延时及卡顿明显改善，正常播放基本稳定。对应应用提交为 `010dfc2`，已通过 [PR #9](https://github.com/SSSimpleC/SimpleWatch/pull/9) 合并；当时播放器构建标识为 `961e5f022858`。实施、上线及验收边界见[点播同步重构记录](docs/gates/VOD-FIXED-RATE-20261023.md)。
+
+当时只验收了正常播放链路；本期补测了关房清理与部分凭据超时恢复，不代表历史间歇性访问异常都已定因。
+
+语音候选版已获用户授权并于2026-10-29仅配对更新App/Worker；候选上线不代表Apple真机和持续容量已验收。当时的自动化、真机与发布状态分别以[语音验收记录](docs/gates/VOICE-CHANNEL-20261026.md)和[P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)为准；正式域名、可信证书与 TURN 等历史规划不属于本轮新增实施范围。

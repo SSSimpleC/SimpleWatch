@@ -27,7 +27,18 @@ tools/environment/run-dev pnpm test:voice:prepare
 tools/environment/run-dev pnpm verify
 ```
 
-`verify` 包含本地真实 LiveKit 语音门禁，但不替代 Apple 真机、持续容量与发布授权。30 分钟本地假音频耐久测试需单独执行 `VOICE_SOAK_SECONDS=1800 tools/environment/run-dev pnpm test:voice`；它也不能替代真实设备观影交谈和生产五席资源验收。验收状态见[语音改造记录](docs/gates/VOICE-CHANNEL-20261026.md)。
+`verify` 包含本地真实 LiveKit 语音门禁，但不替代 Apple 真机、生产容量测试与发布授权。准备好本地浏览器、播放器样本与当前 Web 构建后，可按需单跑：
+
+```bash
+# 五席模拟麦克风 + 点播，持续 30 分钟
+VOICE_SOAK_SECONDS=1800 tools/environment/run-dev node tools/testing/voice-run.mjs --grep 'optional sustained five-seat'
+
+# 原声单声道测试源传输、发言自动压低与关麦恢复
+tools/environment/run-dev node tools/testing/voice-run.mjs --grep 'generated mono transport|LiveKit active speaker ducks'
+
+# Mac 本地生成 OBS 左右声道与画面时码校准片，不连接直播服务
+tools/environment/run-dev node tools/testing/live-calibration.mjs
+```
 
 ## 项目结构
 
@@ -50,7 +61,7 @@ tools/environment/run-dev pnpm verify
 - [P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)
 - [正式部署前测试用例](tests/docs/PREDEPLOY-TEST-CASES.md)
 - [新版放映室、OBS 参数、直播实测与回滚](docs/gates/PRISM-LIVE-20261227.md)
-- [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（2026-10-29候选版已上线；原声单声道、Apple真机与30分钟通话待验收）
+- [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（历史候选版；当前测试见[新版节目与语音联动](docs/gates/PRISM-LIVE-20261227.md#节目与语音联动)）
 
 ## 安全说明
 
@@ -58,7 +69,7 @@ tools/environment/run-dev pnpm verify
 
 ## 当前状态
 
-2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `44f0bae6811d`，只更新 App / Worker。新版修复了连续开房时空席误报满员的问题，提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对，真实 OBS、跨设备公网时差与长期通话仍须实测。
+2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `44f0bae6811d`，只更新 App / Worker。新版修复了连续开房时空席误报满员的问题，提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对。本地五席模拟通话与点播持续 30 分钟通过，真实 OBS、跨设备公网时差、原生单声道麦克风采集与真机通话仍须实测。
 
 ## 之前的里程碑
 

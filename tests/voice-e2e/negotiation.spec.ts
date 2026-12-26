@@ -16,7 +16,7 @@ const rtc = new RoomServiceClient(
 interface CaptureEvidence {
   channels: number | null;
   sampleRate: number | null;
-  source: "native-fake" | "generated-stereo";
+  source: "native-fake" | "generated-mono" | "generated-stereo";
   error?: string;
 }
 
@@ -28,9 +28,13 @@ interface NegotiationWindow extends Window {
   };
 }
 
-async function instrument(context: BrowserContext, channels: 1 | 2) {
+async function instrument(
+  context: BrowserContext,
+  channels: 1 | 2,
+  generatedMono: boolean,
+) {
   await context.addInitScript(
-    ({ channels }) => {
+    ({ channels, generatedMono }) => {
       const peers: RTCPeerConnection[] = [];
       const NativePeer = window.RTCPeerConnection;
       window.RTCPeerConnection = class extends NativePeer {
@@ -54,7 +58,7 @@ async function instrument(context: BrowserContext, channels: 1 | 2) {
       navigator.mediaDevices.getUserMedia = async (constraints) => {
         if (!constraints?.audio || constraints.video)
           throw new Error("Negotiation gate permits fake audio only");
-        if (channels === 1) {
+        if (channels === 1 && !generatedMono) {
           const requested =
             typeof constraints.audio === "object" ? constraints.audio : {};
           let stream: MediaStream;
@@ -125,11 +129,13 @@ async function instrument(context: BrowserContext, channels: 1 | 2) {
         };
         controls.add(control);
         const track = destination.stream.getAudioTracks()[0]!;
-        const settings = track.getSettings.bind(track);
-        track.getSettings = () => ({
-          ...settings(),
-          deviceId: `voice-negotiation-${channels}-channel`,
-        });
+        if (channels === 2) {
+          const settings = track.getSettings.bind(track);
+          track.getSettings = () => ({
+            ...settings(),
+            deviceId: `voice-negotiation-${channels}-channel`,
+          });
+        }
         const stop = track.stop.bind(track);
         let stopped = false;
         track.stop = () => {
@@ -145,11 +151,21 @@ async function instrument(context: BrowserContext, channels: 1 | 2) {
           stop();
           void donor.close();
         };
+        // A new Web Audio destination initially reports its default stereo
+        // layout. Wait for real render quanta; never override the mono track.
+        if (generatedMono) {
+          const deadline = performance.now() + 2000;
+          while (
+            track.getSettings().channelCount !== 1 &&
+            performance.now() < deadline
+          )
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        }
         const actual = track.getSettings();
         captures.push({
           channels: actual.channelCount ?? null,
           sampleRate: actual.sampleRate ?? null,
-          source: "generated-stereo",
+          source: generatedMono ? "generated-mono" : "generated-stereo",
         });
         if (actual.channelCount !== channels) {
           track.stop();
@@ -160,7 +176,7 @@ async function instrument(context: BrowserContext, channels: 1 | 2) {
         return destination.stream;
       };
     },
-    { channels },
+    { channels, generatedMono },
   );
 }
 
@@ -283,11 +299,24 @@ const matrix = [
   { mode: "dialogue", channels: 1, dtx: true, red: true },
   { mode: "dialogue", channels: 2, dtx: false, red: true },
   { mode: "original", channels: 1, dtx: false, red: false },
+  // Independent coverage of the encoder and receiver, not a fallback that
+  // could turn an unmet native-microphone precondition into a passing test.
+  {
+    mode: "original",
+    channels: 1,
+    dtx: false,
+    red: false,
+    generatedMono: true,
+  },
   { mode: "original", channels: 2, dtx: false, red: false },
 ] as const;
 
 for (const scenario of matrix) {
-  test(`actual Opus negotiation: ${scenario.mode}/${scenario.channels}ch, DTX=${scenario.dtx}, RED requested=${scenario.red} with existing Opus-only SFU fallback`, async ({
+  const generatedMono = "generatedMono" in scenario;
+  const label = generatedMono
+    ? "generated mono transport"
+    : "actual Opus negotiation";
+  test(`${label}: ${scenario.mode}/${scenario.channels}ch, DTX=${scenario.dtx}, RED requested=${scenario.red} with existing Opus-only SFU fallback`, async ({
     browser,
   }, testInfo) => {
     const contexts: BrowserContext[] = [];
@@ -300,7 +329,7 @@ for (const scenario of matrix) {
         ignoreHTTPSErrors: true,
       });
       contexts.push(hostContext);
-      await instrument(hostContext, scenario.channels);
+      await instrument(hostContext, scenario.channels, generatedMono);
       host = await hostContext.newPage();
       await login(host, "Host");
       await host.getByRole("button", { name: /开启放映室/ }).click();
@@ -347,6 +376,12 @@ for (const scenario of matrix) {
       expect(initialCapture[0]?.channels, JSON.stringify(initialCapture)).toBe(
         scenario.channels,
       );
+      if (generatedMono) {
+        expect(initialCapture[0]).toMatchObject({
+          source: "generated-mono",
+          sampleRate: 48_000,
+        });
+      }
       await expect(
         host.getByRole("button", { name: "关闭麦克风", exact: true }),
       ).toBeVisible();
@@ -411,8 +446,9 @@ for (const scenario of matrix) {
           silence,
           redStatus:
             "Existing SFU enabled_codecs is Opus-only: client RED request is retained, but negotiated and active RTP fallback must be Opus. This is not a RED-enabled pass.",
-          caveat:
-            "Local Chromium/SFU only. Mono uses native fake exact:1, without overriding getSettings; raw.enabled=false supplies digital zero while processed sender stays enabled and SFU publication unmuted. Stereo uses known tones. 96k is an encoder cap, not constant traffic; DTX accepted flags and silence packet behavior are distinct from SDP hints.",
+          caveat: generatedMono
+            ? "Web Audio 48kHz mono input, actual channel count. Checks transport, not native mono microphone capture. 96k is a cap."
+            : "Local Chromium/SFU only. Mono uses native fake exact:1, without overriding getSettings; raw.enabled=false supplies digital zero while processed sender stays enabled and SFU publication unmuted. Stereo uses known tones. 96k is an encoder cap, not constant traffic; DTX accepted flags and silence packet behavior are distinct from SDP hints.",
         }),
         contentType: "application/json",
       });

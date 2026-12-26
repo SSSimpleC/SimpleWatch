@@ -973,6 +973,75 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
   }
 });
 
+test("LiveKit active speaker ducks only the opted-in viewer and restores the program on microphone close", async ({
+  browser,
+}) => {
+  const host = await client(browser);
+  const viewer = await client(browser);
+  await installStableMicrophones(host.context, true);
+  try {
+    await createRoom(host.page);
+    await host.page
+      .getByLabel("选择点播影片")
+      .selectOption({ label: "sync-player-fixture.mp4" });
+    await login(viewer.page, "Simple");
+    const panel = viewer.page.locator(".voice-panel__desktop");
+    await expect(
+      panel.getByText("已加入语音频道", { exact: true }),
+    ).toBeVisible();
+    for (const { page } of [host, viewer]) {
+      await page
+        .getByRole("button", { name: "启用节目声音", exact: true })
+        .click();
+      await page.locator(".room-picture").hover();
+      await page
+        .locator(".room-transport input[aria-label='节目音量']")
+        .fill("80");
+      await enableVoiceOutput(page);
+    }
+    await host.page
+      .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    const video = viewer.page.locator("video");
+    const hostChannel = panel.locator(".voice-panel__channel").filter({
+      has: viewer.page.getByRole("heading", { name: "Host", exact: true }),
+    });
+    const expectLevels = async (expected: number) => {
+      await expect(video).toHaveJSProperty("volume", expected);
+      await expect(video).toHaveJSProperty("muted", false);
+      await expect(host.page.locator("video")).toHaveJSProperty("volume", 0.8);
+      await expect(video).toHaveJSProperty("paused", false);
+      await expect(video).toHaveJSProperty("playbackRate", 1);
+    };
+    await panel.getByText("声音与设备选项", { exact: true }).click();
+    const duck = duckingControls(panel);
+    await duck.toggle.check();
+    await expect(duck.slider).toHaveValue("50");
+    await expectLevels(0.8);
+    await host.page
+      .getByRole("button", { name: "打开麦克风", exact: true })
+      .click();
+    await expect(hostChannel).toHaveAttribute("data-speaking", "true");
+    await expectLevels(0.4);
+    await duck.slider.fill("75");
+    await expectLevels(0.2);
+    await host.page
+      .getByRole("button", { name: "关闭麦克风", exact: true })
+      .click();
+    await expect(hostChannel).toHaveAttribute("data-speaking", "false");
+    await expectLevels(0.8);
+    await expect(duck.slider).toHaveValue("75");
+    await expect.poll(() => liveCaptureCount(host.page)).toBe(0);
+    expect(await captureCount(viewer.page)).toBe(0);
+    await closeRoom(host.page);
+  } finally {
+    await Promise.all([
+      disposeClient(viewer.context),
+      disposeClient(host.context),
+    ]);
+  }
+});
+
 test("program playback and Host seek remain stable while a known-tone voice channel opens and closes", async ({
   browser,
 }, testInfo) => {

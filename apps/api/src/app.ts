@@ -609,6 +609,7 @@ function registerUnifiedApiRoutes(
     });
     let previous = "";
     const emit = () => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
       try {
         const currentSession = authService.authenticate(token);
         const payload = JSON.stringify(
@@ -627,10 +628,12 @@ function registerUnifiedApiRoutes(
         reply.raw.end();
       }
     };
-    emit();
     const timer = setInterval(emit, 2_000);
     timer.unref();
-    request.raw.once("close", () => clearInterval(timer));
+    // The request body is already complete; the long-lived response owns
+    // this timer. A closed tab must not keep renewing lobby priority.
+    reply.raw.once("close", () => clearInterval(timer));
+    emit();
   });
 
   app.get(

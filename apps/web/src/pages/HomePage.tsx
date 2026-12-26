@@ -634,7 +634,7 @@ function waitingText(destination: AccountDestination) {
   }
   if (destination.reason === "room-full") {
     return {
-      title: "当前五席已满",
+      title: "正在等候空位",
       body: "有空位时，你会按排队顺序自动入场。",
     };
   }

@@ -74,6 +74,9 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
     }),
   );
   await expect(page.getByText("等待序号 2")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "正在等候空位" }),
+  ).toBeVisible();
   const retry = page.getByRole("button", { name: "重新连接", exact: true });
   for (const message of [
     "end",

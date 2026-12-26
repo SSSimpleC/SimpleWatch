@@ -94,7 +94,15 @@ export type AccountRoomEntry =
       readonly memberId: string;
     };
 
+// The lobby's EventSource checks in every two seconds. This is intentionally
+// shorter than a login session, and never expires a seat already in use.
+const WAIT_PRIORITY_MS = 30_000;
+
 export class RoomService {
+  // One API process serves the fixed accounts. A short-lived queue heartbeat
+  // survives tab changes and cookie rotation, not unrelated API traffic.
+  private readonly waitSeenAt = new Map<string, number>();
+
   public constructor(
     private readonly database: AppDatabase,
     private readonly programService: ProgramService,
@@ -191,6 +199,8 @@ export class RoomService {
       .get() as
       | { readonly id: string; readonly max_members: number }
       | undefined;
+    if (!room && session.role === "host") throw notFound("当前没有活动房间");
+    if (session.role === "viewer") this.expireWaiters();
     if (!room) return this.enqueueWaiting(session, "no-room", null);
 
     let previous = this.database
@@ -286,60 +296,56 @@ export class RoomService {
     if (session.role === "host") {
       throw forbidden("Host 只能进入自己创建的活动房间");
     }
-    const queueHead = this.database
+    // Inside the same IMMEDIATE transaction: reserve at most one free seat per
+    // earlier waiter. A slow tab must not block *all* available seats.
+    const occupied = this.database
+      .prepare(
+        `SELECT COUNT(*) AS count FROM room_members
+         WHERE room_id = ? AND left_at IS NULL AND kicked_at IS NULL`,
+      )
+      .get(room.id) as { readonly count: number };
+    const available = Math.max(0, room.max_members - occupied.count);
+    const priority = this.database
       .prepare(
         `SELECT account_id FROM room_wait_queue
          WHERE suppressed_room_id IS NULL
-         ORDER BY queued_at, account_id LIMIT 1`,
+         ORDER BY queued_at, account_id LIMIT ?`,
       )
-      .get() as { readonly account_id: string } | undefined;
-    if (queueHead && queueHead.account_id !== session.account_id) {
+      .all(available) as Array<{ readonly account_id: string }>;
+    if (
+      priority.length === available &&
+      !priority.some((row) => row.account_id === session.account_id)
+    ) {
       return this.enqueueWaiting(session, "room-full", room.id);
     }
+
     const memberId = uuidv7();
-    try {
-      this.database.transaction(() => {
-        const count = this.database
-          .prepare(
-            `SELECT COUNT(*) AS count FROM room_members
-             WHERE room_id = ? AND left_at IS NULL AND kicked_at IS NULL`,
-          )
-          .get(room.id) as { readonly count: number };
-        if (count.count >= room.max_members) {
-          throw new AppError(429, "ROOM_FULL", "房间人数已满");
-        }
-        this.database
-          .prepare(
-            `INSERT INTO room_members(
-              member_id, room_id, nickname, nickname_folded, role,
-              joined_at, last_seen_at, left_at, kicked_at, account_id
-            ) VALUES (?, ?, ?, ?, 'member', ?, ?, NULL, NULL, ?)`,
-          )
-          .run(
-            memberId,
-            room.id,
-            session.username,
-            foldNickname(session.username),
-            timestamp,
-            timestamp,
-            session.account_id,
-          );
-        this.database
-          .prepare(
-            `INSERT INTO room_device_leases(member_id, session_hash, device_id, acquired_at)
-             VALUES (?, ?, ?, ?)`,
-          )
-          .run(memberId, session.id_hash, session.device_id, timestamp);
-        this.database
-          .prepare("DELETE FROM room_wait_queue WHERE account_id = ?")
-          .run(session.account_id);
-      })();
-    } catch (error) {
-      if (error instanceof AppError && error.code === "ROOM_FULL") {
-        return this.enqueueWaiting(session, "room-full", room.id);
-      }
-      throw error;
-    }
+    this.database
+      .prepare(
+        `INSERT INTO room_members(
+          member_id, room_id, nickname, nickname_folded, role,
+          joined_at, last_seen_at, left_at, kicked_at, account_id
+        ) VALUES (?, ?, ?, ?, 'member', ?, ?, NULL, NULL, ?)`,
+      )
+      .run(
+        memberId,
+        room.id,
+        session.username,
+        foldNickname(session.username),
+        timestamp,
+        timestamp,
+        session.account_id,
+      );
+    this.database
+      .prepare(
+        `INSERT INTO room_device_leases(member_id, session_hash, device_id, acquired_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(memberId, session.id_hash, session.device_id, timestamp);
+    this.database
+      .prepare("DELETE FROM room_wait_queue WHERE account_id = ?")
+      .run(session.account_id);
+    this.waitSeenAt.delete(session.account_id);
     return {
       state: "room",
       roomId: room.id,
@@ -951,6 +957,45 @@ export class RoomService {
     return updated;
   }
 
+  private expireWaiters(): void {
+    const now = this.now();
+    const cutoff = now - WAIT_PRIORITY_MS;
+    for (const [id, lastSeen] of this.waitSeenAt) {
+      if (lastSeen < cutoff) this.waitSeenAt.delete(id);
+    }
+    // Never remove the suppression marker for a viewer who left or was
+    // kicked. Those markers belong to a room, not a connection or session.
+    const rows = this.database
+      .prepare(
+        `SELECT q.account_id, q.queued_at,
+                (s.account_id = q.account_id AND s.revoked_at IS NULL
+                 AND s.idle_expires_at > ? AND s.absolute_expires_at > ?
+                 AND a.enabled = 1 AND a.role = 'viewer') AS valid
+         FROM room_wait_queue q
+         JOIN account_sessions s ON s.id_hash = q.session_hash
+         JOIN accounts a ON a.id = q.account_id
+         WHERE q.suppressed_room_id IS NULL`,
+      )
+      .all(now, now) as Array<{
+      account_id: string;
+      queued_at: number;
+      valid: number;
+    }>;
+    for (const row of rows) {
+      if (
+        row.valid &&
+        (this.waitSeenAt.get(row.account_id) ?? row.queued_at) >= cutoff
+      )
+        continue;
+      this.database
+        .prepare(
+          "DELETE FROM room_wait_queue WHERE account_id = ? AND suppressed_room_id IS NULL",
+        )
+        .run(row.account_id);
+      this.waitSeenAt.delete(row.account_id);
+    }
+  }
+
   private enqueueWaiting(
     session: AccountSession,
     reason: "no-room" | "room-full" | "left" | "removed",
@@ -972,6 +1017,7 @@ export class RoomService {
            suppressed_room_id = excluded.suppressed_room_id`,
       )
       .run(session.account_id, session.id_hash, timestamp, suppressedRoomId);
+    if (!suppressedRoomId) this.waitSeenAt.set(session.account_id, timestamp);
     const queued = this.database
       .prepare(`SELECT queued_at FROM room_wait_queue WHERE account_id = ?`)
       .get(session.account_id) as { readonly queued_at: number };

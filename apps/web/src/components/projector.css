@@ -1,0 +1,120 @@
+.idle-projector {
+  --lens-x: 77%;
+  --lens-y: 50%;
+  --lens-width: min(44cqw, 74cqh);
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  container-type: size;
+  background:
+    radial-gradient(ellipse 58% 105% at 84% 23%, #1b3957, transparent),
+    linear-gradient(135deg, #09121e, #0c1e34);
+}
+.idle-projector svg,
+.idle-projector::after,
+.idle-beam {
+  position: absolute;
+  left: var(--lens-x);
+  top: var(--lens-y);
+  width: var(--lens-width);
+  aspect-ratio: 440/340;
+  transform: translate(-50%, -50%);
+}
+.idle-projector svg {
+  filter: drop-shadow(0 14px 36px #06172966);
+}
+.idle-projector::after {
+  content: "";
+  background: radial-gradient(
+    ellipse 32% 4% at 54% 84%,
+    #77cbe52e,
+    transparent
+  );
+}
+.idle-beam {
+  background: conic-gradient(
+    from 248deg at 19% 57.5%,
+    transparent,
+    #9df5f22b 7deg,
+    #befbf724 22deg,
+    #acebff42 38deg,
+    transparent 44deg
+  );
+  mask-image: linear-gradient(90deg, transparent, #000 19%, transparent 20%);
+  animation: idle-flicker 4s ease-in-out infinite alternate;
+}
+.idle-projector::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--lens-x) - var(--lens-width) * 1.25);
+  top: calc(var(--lens-y) + var(--lens-width) * 0.058);
+  width: var(--lens-width);
+  aspect-ratio: 1.6;
+  transform: translateY(-50%);
+  background: conic-gradient(
+    from 248deg at 95% 50%,
+    transparent,
+    #9df5f214 6deg,
+    #befbf721 22deg,
+    #acebff2b 40deg,
+    transparent 44deg
+  );
+  mask-image: linear-gradient(90deg, transparent 3%, #0008 67%, #000 92%);
+  animation: idle-flicker 4s ease-in-out infinite alternate;
+}
+.idle-lens {
+  filter: drop-shadow(0 0 9px #a2fff9);
+}
+.idle-reel {
+  animation: idle-reel 16s linear infinite;
+}
+@keyframes idle-reel {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes idle-flicker {
+  0% {
+    opacity: 0.48;
+  }
+  45% {
+    opacity: 0.9;
+  }
+  60% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+@container (max-width:760px) {
+  .idle-projector :is(svg, .idle-beam),
+  .idle-projector::before,
+  .idle-projector::after {
+    --lens-x: 80%;
+    --lens-y: 35%;
+    --lens-width: min(42cqw, 52cqh);
+  }
+}
+@container (max-width:565px) {
+  .idle-projector :is(svg, .idle-beam),
+  .idle-projector::before,
+  .idle-projector::after {
+    --lens-x: 68%;
+    --lens-y: 26%;
+    --lens-width: min(60cqw, 55cqh);
+  }
+}
+[data-standby="true"] .idle-projector {
+  background:
+    radial-gradient(ellipse 61% 76% at 53% 42%, #1b3957, transparent),
+    linear-gradient(145deg, #09121e, #0c1e34);
+}
+[data-standby="true"] .idle-projector :is(svg, .idle-beam),
+[data-standby="true"] .idle-projector::before,
+[data-standby="true"] .idle-projector::after {
+  --lens-x: 50%;
+  --lens-y: 50%;
+  --lens-width: min(73cqw, 79cqh);
+}

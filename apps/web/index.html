@@ -6,14 +6,22 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#11100e" />
+    <meta name="theme-color" content="#0a101a" />
+    <meta name="color-scheme" content="dark" />
     <meta name="description" content="SimpleWatch 私人同步放映室" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>SimpleWatch · 私人放映室</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="scene-load sw-startup">
+        <span class="sw-leader" aria-hidden="true"><i></i><i></i></span>
+        <span role="status" class="sw-startup-title">SimpleWatch</span>
+        <a href="" class="sw-startup-retry">重新加载</a>
+        <noscript>请允许浏览器运行 JavaScript 后重新加载。</noscript>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

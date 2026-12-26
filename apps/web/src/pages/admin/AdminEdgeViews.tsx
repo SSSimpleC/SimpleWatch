@@ -18,11 +18,17 @@ import {
   type ReactNode,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
+import { Link, useLocation } from "react-router";
+import { Icon } from "../../components/Prism.js";
+import { useHostConfirmation } from "./use-host-confirmation.js";
+import { FilmSpine } from "./FilmSpine.js";
 import { adminQueryKeys } from "../../admin-data.js";
 import { api, ApiError, type MediaItem } from "../../api.js";
+import { currentSessionGeneration } from "../../session-generation.js";
 import { useSession } from "../../store.js";
 
 export type AdminView =
@@ -50,27 +56,12 @@ const catalogPathCollator = new Intl.Collator("zh-CN", {
   sensitivity: "base",
 });
 
-export const adminViews: ReadonlyArray<{
-  id: AdminView;
-  index: string;
-  label: string;
-  caption: string;
-}> = [
-  { id: "screening", index: "01", label: "放映", caption: "ROOM" },
-  {
-    id: "home-library",
-    index: "02",
-    label: "家庭片库",
-    caption: "SOURCE",
-  },
-  {
-    id: "cloud-library",
-    index: "03",
-    label: "云端片库",
-    caption: "CACHE",
-  },
-  { id: "transfers", index: "04", label: "传输", caption: "RELAY" },
-  { id: "system", index: "05", label: "系统", caption: "STATUS" },
+export const adminViews: ReadonlyArray<{ id: AdminView; label: string }> = [
+  { id: "screening", label: "放映" },
+  { id: "home-library", label: "家庭片库" },
+  { id: "cloud-library", label: "云端片库" },
+  { id: "transfers", label: "传输" },
+  { id: "system", label: "系统" },
 ] as const;
 
 export function adminViewFromSearch(search: string): AdminView {
@@ -148,16 +139,19 @@ export function buildCatalogScanRequest(
   };
 }
 
-export function ProgramQueuePanel() {
+type Feedback = { setMessage: (message: string) => void };
+
+export function ProgramQueuePanel({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
-  const [message, setMessage] = useState("");
   const queue = useQuery({
     queryKey: adminQueryKeys.program,
-    queryFn: () => api<ProgramQueue | null>("/api/v1/admin/program"),
+    queryFn: ({ signal }) =>
+      api<ProgramQueue | null>("/api/v1/admin/program", { signal }),
   });
   const program = queue.data;
+  const { confirming, confirmHostAction } = useHostConfirmation("program");
 
   async function applyQueueMutation(
     action: string,
@@ -165,10 +159,16 @@ export function ProgramQueuePanel() {
     successCopy: string,
   ) {
     if (!adminCsrf || pendingAction) return;
+    const generation = currentSessionGeneration();
     setPendingAction(action);
     setMessage("");
     try {
       const next = await request();
+      if (
+        generation !== currentSessionGeneration() ||
+        useSession.getState().account?.role !== "host"
+      )
+        return;
       queryClient.setQueryData(adminQueryKeys.program, next);
       setMessage(successCopy);
     } catch (error) {
@@ -205,23 +205,51 @@ export function ProgramQueuePanel() {
     );
   }
 
-  function removeItem(item: ProgramItem) {
-    if (!program || !adminCsrf) return;
-    if (!confirm(`从节目单移除《${item.displayName}》？不会删除家庭原片。`)) {
+  async function removeItem(item: ProgramItem) {
+    if (
+      !program ||
+      !adminCsrf ||
+      pendingAction ||
+      item.playbackState === "current"
+    )
       return;
-    }
-    void applyQueueMutation(
-      `remove:${item.id}`,
-      () =>
-        api<ProgramQueue>(
-          `/api/v1/admin/program/${program.id}/items/${item.id}`,
-          {
-            method: "DELETE",
-            headers: { "x-csrf-token": adminCsrf },
-            body: JSON.stringify({ expectedRevision: program.revision }),
-          },
-        ),
-      "节目已移除；家庭原片保持不变",
+    await confirmHostAction(
+      {
+        title: "从节目单移除？",
+        message: `《${item.displayName}》将移出节目单，不会删除家庭原片。`,
+        confirm: "移除节目",
+        danger: true,
+      },
+      async () => {
+        const latest = queryClient.getQueryData<ProgramQueue | null>(
+          adminQueryKeys.program,
+        );
+        if (
+          latest?.id !== program.id ||
+          latest.revision !== program.revision ||
+          latest.currentItemId === item.id ||
+          !latest.items.some(
+            (current) =>
+              current.id === item.id && current.playbackState !== "current",
+          )
+        ) {
+          setMessage("节目单已更新，请重新选择影片");
+          return;
+        }
+        await applyQueueMutation(
+          `remove:${item.id}`,
+          () =>
+            api<ProgramQueue>(
+              `/api/v1/admin/program/${program.id}/items/${item.id}`,
+              {
+                method: "DELETE",
+                headers: { "x-csrf-token": adminCsrf },
+                body: JSON.stringify({ expectedRevision: program.revision }),
+              },
+            ),
+          "节目已移除，家庭原片保持不变",
+        );
+      },
     );
   }
 
@@ -247,115 +275,167 @@ export function ProgramQueuePanel() {
 
   return (
     <section
-      className="panel program-ledger"
+      className="program-ledger"
       aria-labelledby="program-title"
       aria-busy={Boolean(pendingAction)}
     >
-      <div className="panel-title">
-        <span>PROGRAM</span>
-        <h2 id="program-title">节目单</h2>
-        {program && <b>REV {program.revision}</b>}
+      <div className="studio-heading">
+        <h2 id="program-title" tabIndex={-1}>
+          节目单
+        </h2>
+        {program && (
+          <span className="studio-count">{program.items.length}</span>
+        )}
+        {Boolean(program?.items.length) && (
+          <Link
+            to="/admin?view=home-library"
+            className="studio-inline-link"
+            aria-label="添加节目"
+          >
+            <Icon name="plus" size={18} />
+            添加
+          </Link>
+        )}
       </div>
       <QueryNotice
         loading={queue.isLoading}
         error={queue.error}
-        empty={!program || program.items.length === 0}
-        emptyCopy="节目单为空。前往家庭片库，筛选并加入需要放映的完整影片。"
+        onRetry={() => void queue.refetch()}
+        empty={false}
+        emptyCopy=""
       />
+      {!queue.isLoading && !queue.error && !program?.items.length && (
+        <div className="studio-program-empty">
+          <span className="studio-empty-icon">
+            <Icon name="list" size={28} />
+          </span>
+          <strong>还没有节目</strong>
+          <Link
+            to="/admin?view=home-library"
+            className="studio-inline-link"
+            aria-label="去片库选片"
+          >
+            从片库选片
+            <Icon name="arrow-right" size={17} />
+          </Link>
+        </div>
+      )}
       {program && program.items.length > 0 && (
         <ol className="program-strip">
-          {program.items.map((item, index) => (
-            <li
-              key={item.id}
-              className={item.id === program.currentItemId ? "current" : ""}
-            >
-              <span>{String(item.position + 1).padStart(2, "0")}</span>
-              <div className="program-item-copy">
-                <strong title={item.displayName}>{item.displayName}</strong>
-                <small>
-                  {preparationLabel(item.preparationState)} ·{" "}
-                  {playbackLabel(item.playbackState)}
-                  {item.pinned ? " · 已置顶" : ""}
-                </small>
-                {item.watchCoverage && (
-                  <div className="program-coverage">
-                    <progress
-                      max={100}
-                      value={item.watchCoverage.coveredRatio * 100}
-                      aria-label={`${item.displayName} 已观看 ${Math.round(item.watchCoverage.coveredRatio * 100)}%`}
-                    />
-                    <small>
-                      已观看 {Math.round(item.watchCoverage.coveredRatio * 100)}
-                      %
-                    </small>
+          {program.items.map((item, index) => {
+            const current = item.id === program.currentItemId;
+            const busy = !!pendingAction || confirming;
+            return (
+              <li key={item.id} aria-current={current ? "true" : undefined}>
+                <span
+                  className="studio-order"
+                  aria-label={`第 ${item.position + 1} 项`}
+                >
+                  {current ? (
+                    <Icon name="play" size={15} />
+                  ) : (
+                    String(item.position + 1).padStart(2, "0")
+                  )}
+                </span>
+                <div className="program-item-copy">
+                  <strong title={item.displayName}>{item.displayName}</strong>
+                  <div className="studio-queue-detail">
+                    <span
+                      className="studio-state"
+                      data-state={item.preparationState}
+                    >
+                      {preparationLabel(item.preparationState)}
+                    </span>
+                    <span>{playbackLabel(item.playbackState)}</span>
+                    {item.pinned && <span>已置顶</span>}
                   </div>
-                )}
-              </div>
-              <div
-                className="program-item-actions"
-                aria-label={`${item.displayName} 编排操作`}
-              >
-                <button
-                  type="button"
-                  className="compact-button"
-                  disabled={Boolean(pendingAction) || index === 0}
-                  onClick={() => moveItem(item.id, -1)}
-                  aria-label={`上移 ${item.displayName}`}
+                  {item.watchCoverage && (
+                    <div className="program-coverage">
+                      <progress
+                        max={100}
+                        value={item.watchCoverage.coveredRatio * 100}
+                        aria-label={`${item.displayName} 已观看 ${Math.round(item.watchCoverage.coveredRatio * 100)}%`}
+                      />
+                      <span>
+                        已看 {Math.round(item.watchCoverage.coveredRatio * 100)}
+                        %
+                      </span>
+                    </div>
+                  )}
+                </div>
+                <div
+                  className="program-item-actions"
+                  role="group"
+                  aria-label={`${item.displayName} 编排操作`}
                 >
-                  ↑
-                </button>
-                <button
-                  type="button"
-                  className="compact-button"
-                  disabled={
-                    Boolean(pendingAction) || index === program.items.length - 1
-                  }
-                  onClick={() => moveItem(item.id, 1)}
-                  aria-label={`下移 ${item.displayName}`}
-                >
-                  ↓
-                </button>
-                <button
-                  type="button"
-                  className="compact-button"
-                  disabled={Boolean(pendingAction)}
-                  onClick={() => togglePin(item)}
-                  aria-pressed={item.pinned}
-                >
-                  {item.pinned ? "取消置顶" : "缓存置顶"}
-                </button>
-                <button
-                  type="button"
-                  className="compact-button danger"
-                  disabled={
-                    Boolean(pendingAction) || item.playbackState === "current"
-                  }
-                  onClick={() => removeItem(item)}
-                >
-                  移除
-                </button>
-              </div>
-            </li>
-          ))}
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title="上移"
+                    disabled={busy || index === 0}
+                    onClick={() => moveItem(item.id, -1)}
+                    aria-label={`上移 ${item.displayName}`}
+                  >
+                    <Icon name="chevron-up" size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title="下移"
+                    disabled={busy || index === program.items.length - 1}
+                    onClick={() => moveItem(item.id, 1)}
+                    aria-label={`下移 ${item.displayName}`}
+                  >
+                    <Icon name="chevron-down" size={18} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title={item.pinned ? "取消置顶" : "缓存置顶"}
+                    disabled={busy}
+                    aria-label={`${item.pinned ? "取消置顶" : "缓存置顶"} ${item.displayName}`}
+                    aria-pressed={item.pinned}
+                    onClick={() => togglePin(item)}
+                  >
+                    <Icon name="pin" size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button studio-trash"
+                    title="从节目单移除"
+                    aria-label={`移除 ${item.displayName}`}
+                    disabled={
+                      busy || current || item.playbackState === "current"
+                    }
+                    onClick={() => void removeItem(item)}
+                  >
+                    <Icon name="x" size={18} />
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ol>
       )}
-      <MutationNotice message={message} />
     </section>
   );
 }
 
 export function AdminEdgeView({
   view,
-}: {
+  setMessage,
+}: Feedback & {
   view: Exclude<AdminView, "screening">;
 }) {
-  if (view === "home-library") return <HomeLibraryView />;
-  if (view === "cloud-library") return <CloudLibraryView />;
-  if (view === "transfers") return <TransfersView />;
+  if (view === "home-library")
+    return <HomeLibraryView setMessage={setMessage} />;
+  if (view === "cloud-library")
+    return <CloudLibraryView setMessage={setMessage} />;
+  if (view === "transfers") return <TransfersView setMessage={setMessage} />;
   return <SystemView />;
 }
 
-function HomeLibraryView() {
+function HomeLibraryView({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
   const accountRole = useSession((state) => state.account?.role);
@@ -365,17 +445,20 @@ function HomeLibraryView() {
   const catalog = useInfiniteQuery({
     queryKey: [...adminQueryKeys.edgeCatalog, { search: catalogSearch }],
     initialPageParam: null as string | null,
-    queryFn: ({ pageParam }) => {
+    queryFn: ({ pageParam, signal }) => {
       const query = new URLSearchParams({ limit: "100" });
       if (catalogSearch) query.set("search", catalogSearch);
       if (pageParam) query.set("cursor", pageParam);
-      return api<EdgeCatalogPage>(`/api/v1/admin/edge/catalog?${query}`);
+      return api<EdgeCatalogPage>(`/api/v1/admin/edge/catalog?${query}`, {
+        signal,
+      });
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
   const queue = useQuery({
     queryKey: adminQueryKeys.program,
-    queryFn: () => api<ProgramQueue | null>("/api/v1/admin/program"),
+    queryFn: ({ signal }) =>
+      api<ProgramQueue | null>("/api/v1/admin/program", { signal }),
   });
   const [sourceState, setSourceState] =
     useState<CatalogSourceFilter>("present");
@@ -384,7 +467,6 @@ function HomeLibraryView() {
   >("all");
   const [selected, setSelected] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
-  const [message, setMessage] = useState("");
   const [pendingScans, setPendingScans] = useState<
     Record<string, PendingCatalogScan>
   >({});
@@ -417,7 +499,7 @@ function HomeLibraryView() {
       ),
     );
     const valid = new Set(
-      catalogItems
+      filtered
         .filter(
           (item) =>
             item.sourceState === "present" && !queued.has(item.versionId),
@@ -425,7 +507,7 @@ function HomeLibraryView() {
         .map((item) => item.versionId),
     );
     setSelected((previous) => previous.filter((id) => valid.has(id)));
-  }, [catalogItems, queue.data?.items]);
+  }, [filtered, queue.data?.items]);
 
   useEffect(() => {
     if (!agents.data) return;
@@ -510,7 +592,16 @@ function HomeLibraryView() {
   }
 
   async function addSelectedToProgram() {
-    if (!adminCsrf || selected.length === 0 || adding) return;
+    if (
+      !adminCsrf ||
+      selected.length === 0 ||
+      selected.length > 500 ||
+      adding ||
+      queue.isLoading ||
+      queue.error
+    )
+      return;
+    const generation = currentSessionGeneration();
     setAdding(true);
     setMessage("");
     try {
@@ -522,6 +613,11 @@ function HomeLibraryView() {
           catalogVersionIds: selected,
         }),
       });
+      if (
+        generation !== currentSessionGeneration() ||
+        useSession.getState().account?.role !== "host"
+      )
+        return;
       queryClient.setQueryData(adminQueryKeys.program, next);
       setMessage(`已将 ${selected.length} 条影片加入节目单`);
       setSelected([]);
@@ -541,11 +637,10 @@ function HomeLibraryView() {
   }
 
   function toggleVisibleSelection() {
-    const visible = selectable.map((item) => item.versionId);
-    setSelected((previous) =>
-      allVisibleSelected
-        ? previous.filter((id) => !visible.includes(id))
-        : [...new Set([...previous, ...visible])],
+    // Selecting the complete series always uses the natural episode order.
+    // Explicit, individual picks retain the order the host chose.
+    setSelected(
+      allVisibleSelected ? [] : selectable.map((item) => item.versionId),
     );
   }
 
@@ -562,164 +657,233 @@ function HomeLibraryView() {
 
   return (
     <section className="admin-workspace" aria-labelledby="home-library-title">
-      <WorkspaceHeading
-        eyebrow="SOURCE LEDGER / COMPLETE FILES"
-        title="家庭片库"
-        copy="Library 目录只存放完整影片；新文件或发生变化的文件仍须连续两次扫描 size 与 mtime 一致后才更新索引，以防人工复制尚未稳定。"
-      />
-      <div className="edge-layout">
-        <section className="panel edge-source-status">
-          <div className="panel-title">
-            <span>AGENT</span>
-            <h2>家庭服务器</h2>
-          </div>
-          <QueryNotice
-            loading={agents.isLoading}
-            error={agents.error}
-            empty={!agents.data?.length}
-            emptyCopy="尚未登记 Edge Agent。完成服务器端注册后，目录才会在这里出现。"
-          />
-          {agents.data?.map((agent) => {
-            const pending = pendingScans[agent.id];
-            const hintId = `agent-scan-${agent.id}`;
-            return (
-              <AgentLine
-                key={agent.id}
-                agent={agent}
-                action={
-                  <div className="agent-scan-action">
-                    <button
-                      type="button"
-                      className="compact-button"
-                      disabled={
-                        Boolean(pending) ||
-                        agent.state === "revoked" ||
-                        accountRole !== "host" ||
-                        !adminCsrf
-                      }
-                      aria-busy={pending?.state === "submitting"}
-                      aria-describedby={hintId}
-                      onClick={() => void requestCatalogScan(agent)}
-                    >
-                      {catalogScanButtonLabel(pending)}
-                    </button>
-                    <p id={hintId}>
-                      {scanMessages[agent.id] || catalogScanHint(agent)}
+      <WorkspaceHeading title="家庭片库" id="home-library-title">
+        <Link className="studio-inline-link" to="/admin#program-title">
+          <Icon name="list" size={19} />
+          查看节目单
+        </Link>
+      </WorkspaceHeading>
+      <section className="studio-source" aria-label="家庭服务器">
+        <QueryNotice
+          loading={agents.isLoading}
+          error={agents.error}
+          onRetry={() => void agents.refetch()}
+          empty={!agents.data?.length}
+          emptyCopy="还没有连接家庭服务器。完成注册后即可扫描片库。"
+        />
+        {agents.data?.map((agent) => {
+          const pending = pendingScans[agent.id];
+          const hintId = `agent-scan-${agent.id}`;
+          const feedback = scanMessages[agent.id] || catalogScanHint(agent);
+          return (
+            <AgentLine
+              key={agent.id}
+              agent={agent}
+              action={
+                <div className="agent-scan-action">
+                  <button
+                    type="button"
+                    className="studio-control"
+                    disabled={
+                      Boolean(pending) ||
+                      agent.state === "revoked" ||
+                      accountRole !== "host" ||
+                      !adminCsrf
+                    }
+                    aria-busy={pending?.state === "submitting"}
+                    aria-describedby={feedback ? hintId : undefined}
+                    onClick={() => void requestCatalogScan(agent)}
+                  >
+                    <Icon
+                      name="refresh"
+                      size={17}
+                      className={pending ? "studio-rotating" : ""}
+                    />
+                    {catalogScanButtonLabel(pending)}
+                  </button>
+                  {feedback && (
+                    <p id={hintId} role="status">
+                      {feedback}
                     </p>
-                  </div>
-                }
-              />
-            );
-          })}
-        </section>
-        <section className="panel edge-catalog-panel">
-          <div className="panel-title">
-            <span>INDEX</span>
-            <h2 id="home-library-title">完整影片索引</h2>
-            {catalog.data && <b>{catalogItems.length} LOADED</b>}
-          </div>
-          <form
-            className="catalog-toolbar"
-            role="search"
-            aria-label="筛选家庭片库"
-            onSubmit={applyCatalogSearch}
-          >
-            <label>
-              <span>搜索</span>
-              <input
-                type="search"
-                value={searchDraft}
-                placeholder="片名或相对路径"
-                onChange={(event) => setSearchDraft(event.target.value)}
-              />
-            </label>
-            <label>
-              <span>家庭源</span>
-              <select
-                value={sourceState}
-                onChange={(event) =>
-                  setSourceState(event.target.value as CatalogSourceFilter)
-                }
-              >
-                <option value="all">全部</option>
-                <option value="present">当前存在</option>
-                <option value="missing">源已缺失</option>
-              </select>
-            </label>
-            <label>
-              <span>云端状态</span>
-              <select
-                value={cloudState}
-                onChange={(event) =>
-                  setCloudState(
-                    event.target.value as "all" | EdgeCatalogItem["cloudState"],
-                  )
-                }
-              >
-                <option value="all">全部</option>
-                <option value="not-requested">仅家庭</option>
-                <option value="queued">待传输</option>
-                <option value="validating">核验中</option>
-                <option value="uploading">上传中</option>
-                <option value="processing">处理中</option>
-                <option value="ready">云端就绪</option>
-                <option value="blocked">空间阻塞</option>
-                <option value="failed">失败</option>
-                <option value="evicted">缓存已清</option>
-              </select>
-            </label>
-            <button
-              type="submit"
-              className="compact-button catalog-search-button"
+                  )}
+                </div>
+              }
+            />
+          );
+        })}
+      </section>
+      <section className="studio-catalog" aria-label="完整影片索引">
+        <form
+          className="catalog-toolbar"
+          role="search"
+          aria-label="筛选家庭片库"
+          onSubmit={applyCatalogSearch}
+        >
+          <label className="studio-search-box">
+            <Icon name="search" size={19} />
+            <span className="sr-only">搜索</span>
+            <input
+              type="search"
+              value={searchDraft}
+              placeholder="搜索片名或路径"
+              onChange={(event) => setSearchDraft(event.target.value)}
+            />
+          </label>
+          <label className="studio-select">
+            <span>家庭源</span>
+            <select
+              aria-label="家庭源"
+              value={sourceState}
+              onChange={(event) =>
+                setSourceState(event.target.value as CatalogSourceFilter)
+              }
             >
-              查询服务器
-            </button>
-          </form>
-          <div className="catalog-selection-bar">
-            <label>
-              <input
-                type="checkbox"
-                checked={allVisibleSelected}
-                disabled={selectable.length === 0}
-                onChange={toggleVisibleSelection}
-              />
-              选择当前已加载结果
-            </label>
-            <span>
-              {filtered.length} 条可见 / {selected.length} 条已选
-            </span>
+              <option value="all">全部</option>
+              <option value="present">当前存在</option>
+              <option value="missing">源已缺失</option>
+            </select>
+          </label>
+          <label className="studio-select">
+            <span>云端状态</span>
+            <select
+              aria-label="云端状态"
+              value={cloudState}
+              onChange={(event) =>
+                setCloudState(
+                  event.target.value as "all" | EdgeCatalogItem["cloudState"],
+                )
+              }
+            >
+              <option value="all">全部</option>
+              <option value="not-requested">仅家庭</option>
+              <option value="queued">待传输</option>
+              <option value="validating">核验中</option>
+              <option value="uploading">上传中</option>
+              <option value="processing">处理中</option>
+              <option value="ready">云端就绪</option>
+              <option value="blocked">空间受限</option>
+              <option value="failed">失败</option>
+              <option value="evicted">缓存已清</option>
+            </select>
+          </label>
+          <button
+            className="studio-control"
+            type="submit"
+            aria-label="查询服务器"
+          >
+            <Icon name="search" size={17} />
+            <span>搜索</span>
+          </button>
+        </form>
+        {catalogSearch && (
+          <button
+            type="button"
+            className="studio-search-key"
+            onClick={() => {
+              setSearchDraft("");
+              setCatalogSearch("");
+              setSelected([]);
+            }}
+            aria-label="清除已提交的搜索"
+          >
+            <span>{catalogSearch}</span>
+            <Icon name="x" size={16} />
+          </button>
+        )}
+        <div
+          className="catalog-selection-bar"
+          data-picked={selected.length > 0}
+        >
+          <label>
+            <input
+              aria-label="选择当前已加载结果"
+              type="checkbox"
+              checked={allVisibleSelected}
+              disabled={selectable.length === 0 || adding}
+              onChange={toggleVisibleSelection}
+            />
+            <span>全选</span>
+          </label>
+          <span>
+            {filtered.length} 部{catalog.hasNextPage ? "已加载" : ""}
+          </span>
+          {selected.length > 0 && (
             <button
               type="button"
-              disabled={selected.length === 0 || adding}
-              onClick={() => void addSelectedToProgram()}
+              className="studio-clear"
+              onClick={() => setSelected([])}
+              disabled={adding}
             >
-              {adding ? "正在编排…" : `加入节目单（${selected.length}）`}
+              清空
             </button>
-          </div>
-          <MutationNotice message={message} />
-          <QueryNotice
-            loading={catalog.isLoading}
-            error={catalog.error}
-            empty={catalogItems.length === 0}
-            emptyCopy={
-              catalogSearch
-                ? "服务器目录中没有匹配该关键词的影片。"
-                : "尚未收到一次完整目录扫描。"
-            }
-          />
-          {catalogItems.length > 0 && filtered.length === 0 && (
-            <p className="query-notice empty">没有符合当前筛选条件的影片。</p>
           )}
-          {filtered.length > 0 && (
-            <div className="edge-file-list selectable-file-list" role="list">
-              {filtered.map((item) => {
-                const alreadyQueued = queuedVersions.has(item.versionId);
-                const disabled =
-                  item.sourceState !== "present" || alreadyQueued;
-                return (
-                  <article key={item.versionId} role="listitem">
+          <button
+            type="button"
+            className="button-primary"
+            disabled={
+              !selected.length ||
+              selected.length > 500 ||
+              adding ||
+              queue.isLoading ||
+              Boolean(queue.error)
+            }
+            onClick={() => void addSelectedToProgram()}
+          >
+            <Icon name="plus" size={17} />
+            {adding
+              ? "正在添加…"
+              : selected.length
+                ? `加入节目单（${selected.length}）`
+                : "加入节目单"}
+          </button>
+        </div>
+        {selected.length > 500 && (
+          <p className="studio-notice" role="alert">
+            每次最多添加 500 条影片，请减少选择。
+          </p>
+        )}
+        {queue.error && (
+          <p className="studio-notice" role="alert">
+            未能读取节目单。
+            <button type="button" onClick={() => void queue.refetch()}>
+              重试
+            </button>
+          </p>
+        )}
+        <QueryNotice
+          loading={catalog.isLoading}
+          error={catalog.error}
+          onRetry={() => void catalog.refetch()}
+          empty={catalogItems.length === 0}
+          emptyCopy={
+            catalogSearch
+              ? "未找到匹配的影片，请更换关键词。"
+              : "还没有影片。新文件在两次扫描均稳定后出现。"
+          }
+        />
+        {catalogItems.length > 0 && filtered.length === 0 && (
+          <p className="query-notice empty">没有符合筛选条件的影片。</p>
+        )}
+        {filtered.length > 0 && (
+          <div className="edge-file-list selectable-file-list" role="list">
+            {filtered.map((item) => {
+              const alreadyQueued = queuedVersions.has(item.versionId);
+              const disabled =
+                item.sourceState !== "present" ||
+                alreadyQueued ||
+                adding ||
+                queue.isLoading ||
+                Boolean(queue.error);
+              return (
+                <article
+                  key={item.versionId}
+                  role="listitem"
+                  data-selected={selected.includes(item.versionId)}
+                >
+                  <label className="studio-pick-source">
                     <input
                       type="checkbox"
+                      id={`catalog-select-${item.versionId}`}
                       aria-label={`选择 ${item.displayName}`}
                       checked={selected.includes(item.versionId)}
                       disabled={disabled}
@@ -731,49 +895,94 @@ function HomeLibraryView() {
                         )
                       }
                     />
-                    <div>
-                      <h3>{item.displayName}</h3>
-                      <code>{item.relativePath}</code>
-                      {alreadyQueued && <em>已在节目单</em>}
-                    </div>
-                    <span>{formatBytes(item.bytes)}</span>
-                    <small data-state={item.cloudState}>
-                      {cloudStateLabel(item.cloudState)}
-                    </small>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-          {catalog.hasNextPage && (
-            <button
-              type="button"
-              className="load-more-button"
-              disabled={catalog.isFetchingNextPage}
-              onClick={() => void catalog.fetchNextPage()}
-            >
-              {catalog.isFetchingNextPage ? "正在载入…" : "加载更多影片"}
-            </button>
-          )}
-        </section>
-      </div>
+                    <FilmSpine identity={item.versionId} />
+                  </label>
+                  <div className="studio-file-copy">
+                    <h3 title={item.displayName}>
+                      <label htmlFor={`catalog-select-${item.versionId}`}>
+                        {item.displayName}
+                      </label>
+                    </h3>
+                    <p title={item.relativePath} dir="auto">
+                      {catalogFolder(item)}
+                    </p>
+                  </div>
+                  <div className="studio-file-origin">
+                    {alreadyQueued && (
+                      <span>
+                        <Icon name="check" size={15} />
+                        已在节目单
+                      </span>
+                    )}
+                    {item.sourceState === "missing" && (
+                      <span className="studio-source-missing">源已缺失</span>
+                    )}
+                  </div>
+                  <span className="studio-file-bytes">
+                    {formatBytes(item.bytes)}
+                  </span>
+                  <span className="studio-state" data-state={item.cloudState}>
+                    {cloudStateLabel(item.cloudState)}
+                  </span>
+                </article>
+              );
+            })}
+          </div>
+        )}
+        {catalog.hasNextPage && (
+          <button
+            type="button"
+            className="studio-control load-more-button"
+            disabled={catalog.isFetchingNextPage}
+            onClick={() => void catalog.fetchNextPage()}
+          >
+            <Icon name="chevron-down" size={18} />
+            {catalog.isFetchingNextPage ? "正在载入…" : "加载更多影片"}
+          </button>
+        )}
+      </section>
     </section>
   );
 }
 
-function CloudLibraryView() {
+export function useCacheReplicas(enabled = true) {
+  return useQuery({
+    queryKey: adminQueryKeys.edgeCache,
+    queryFn: ({ signal }) =>
+      api<EdgeCacheReplica[]>("/api/v1/admin/edge/cache", { signal }),
+    enabled,
+    retry: false,
+  });
+}
+
+function CloudLibraryView({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
   const storage = useStorage();
+  const { confirming, confirmHostAction } = useHostConfirmation("cloud");
   const [pendingReplica, setPendingReplica] = useState<string | null>(null);
-  const [message, setMessage] = useState("");
-  const cache = useQuery({
-    queryKey: adminQueryKeys.edgeCache,
-    queryFn: () => api<EdgeCacheReplica[]>("/api/v1/admin/edge/cache"),
-  });
+  const cache = useCacheReplicas();
+  const location = useLocation();
+  const lastFocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      lastFocus.current === location.key ||
+      !cache.data ||
+      !location.hash.startsWith("#replica-")
+    )
+      return;
+    const target = document.getElementById(location.hash.slice(1));
+    if (!target) return;
+    const frame = requestAnimationFrame(() => {
+      lastFocus.current = location.key;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [cache.data, location.hash, location.key]);
   const media = useQuery({
     queryKey: adminQueryKeys.media,
-    queryFn: () => api<MediaItem[]>("/api/v1/media"),
+    queryFn: ({ signal }) => api<MediaItem[]>("/api/v1/media", { signal }),
   });
   const cachedMediaIds = new Set(
     cache.data?.flatMap((replica) =>
@@ -825,147 +1034,187 @@ function CloudLibraryView() {
     );
   }
 
-  function evictReplica(replica: EdgeCacheReplica) {
-    if (
-      !confirm(
-        `安全回收《${replica.displayName}》的云端缓存？系统会先核验家庭原片，再隔离并删除云端副本；家庭原片不受影响。`,
-      )
-    ) {
+  async function evictReplica(replica: EdgeCacheReplica) {
+    if (pendingReplica || replica.state !== "eligible" || replica.pinned)
       return;
-    }
-    void mutateReplica(
-      replica,
-      `/api/v1/admin/edge/cache/${replica.id}/evict`,
-      "POST",
-      {},
-      "已提交安全回收；来源校验和隔离删除将在后台完成",
+    await confirmHostAction(
+      {
+        title: "回收云端缓存？",
+        message: `系统将先核验《${replica.displayName}》的家庭原片，再删除云端副本。家庭原片不受影响。`,
+        confirm: "回收缓存",
+        danger: true,
+      },
+      async () => {
+        const latest = queryClient
+          .getQueryData<EdgeCacheReplica[]>(adminQueryKeys.edgeCache)
+          ?.find((current) => current.id === replica.id);
+        if (
+          !latest ||
+          latest.pinned ||
+          latest.state !== "eligible" ||
+          latest.generation !== replica.generation ||
+          latest.rowVersion !== replica.rowVersion
+        ) {
+          setMessage("缓存状态已更新，请重新选择副本");
+          return;
+        }
+        await mutateReplica(
+          replica,
+          `/api/v1/admin/edge/cache/${replica.id}/evict`,
+          "POST",
+          {},
+          "正在核验家庭原片，核验通过后将回收云端副本",
+        );
+      },
     );
   }
 
   return (
     <section className="admin-workspace" aria-labelledby="cloud-library-title">
-      <WorkspaceHeading
-        eyebrow="CLOUD VAULT / 12 GIB FLOOR"
-        title="云端片库"
-        copy="常驻影片与家庭片库缓存分账显示。安全回收只针对可回收缓存，并在删除前核验家庭来源。"
-      />
+      <WorkspaceHeading title="云端片库" id="cloud-library-title">
+        <Link className="studio-inline-link" to="/admin#media-title">
+          <Icon name="upload" size={18} />
+          上传影片
+        </Link>
+      </WorkspaceHeading>
       <StorageLedger
         storage={storage.data}
         loading={storage.isLoading}
         error={storage.error}
+        onRetry={() => void storage.refetch()}
       />
-      <section className="panel cloud-media-ledger">
-        <div className="panel-title">
-          <span>VAULT</span>
-          <h2>可放映影片</h2>
-          {media.data && <b>{media.data.length} REELS</b>}
-        </div>
-        <QueryNotice
-          loading={media.isLoading}
-          error={media.error}
-          empty={!media.data?.length}
-          emptyCopy="云端片库为空。浏览器、SFTP 或家庭传输完成后，影片会出现在这里。"
-        />
-        {media.data && media.data.length > 0 && (
-          <div className="edge-file-list cloud-media-list" role="list">
-            {media.data.map((item) => (
-              <article key={item.id} role="listitem">
-                <div>
-                  <h3>{item.displayName}</h3>
-                  <code>
-                    {cachedMediaIds.has(item.id) ? "家庭片库缓存" : "常驻入库"}
-                  </code>
-                </div>
-                <span>{formatBytes(item.bytes)}</span>
-                <small data-state={item.state}>
-                  {mediaStateLabel(item.state)}
-                </small>
-              </article>
-            ))}
+      <div className="studio-cloud-shelves">
+        <section className="cloud-media-ledger">
+          <div className="studio-heading">
+            <h2>云端影片</h2>
+            {media.data && (
+              <span className="studio-count">{media.data.length}</span>
+            )}
           </div>
-        )}
-      </section>
-      <section className="panel cloud-replicas">
-        <div className="panel-title">
-          <span>CACHE</span>
-          <h2 id="cloud-library-title">家庭片库副本</h2>
-          {cache.data && <b>{cache.data.length} REPLICAS</b>}
-        </div>
-        <MutationNotice message={message} />
-        <QueryNotice
-          loading={cache.isLoading}
-          error={cache.error}
-          empty={!cache.data?.length}
-          emptyCopy="云端尚无家庭片库缓存。普通浏览器或 SFTP 入库的影片不会被 Edge 自动清理。"
-        />
-        {cache.data && cache.data.length > 0 && (
-          <div className="replica-grid">
-            {cache.data.map((replica) => {
-              const canEvict = replica.state === "eligible" && !replica.pinned;
-              return (
-                <article
-                  key={replica.id}
-                  aria-busy={pendingReplica === replica.id}
-                >
-                  <span className="reel-number">
-                    {replica.pinned ? "PIN" : "REEL"}
-                  </span>
-                  <h3 title={replica.displayName}>{replica.displayName}</h3>
-                  <p>
-                    {formatBytes(replica.bytes)} ·{" "}
-                    {replica.protectedReason ??
-                      replicaStateLabel(replica.state)}
-                  </p>
-                  <small>
-                    GEN {replica.generation} / ROW {replica.rowVersion}
-                  </small>
-                  <small>
-                    来源核验：{formatDate(replica.sourceVerifiedAt)}
-                  </small>
-                  <div className="replica-actions">
-                    <button
-                      type="button"
-                      className="compact-button"
-                      disabled={
-                        Boolean(pendingReplica) || replica.state === "evicted"
-                      }
-                      onClick={() => toggleReplicaPin(replica)}
-                      aria-pressed={replica.pinned}
-                    >
-                      {replica.pinned ? "取消置顶" : "缓存置顶"}
-                    </button>
-                    <button
-                      type="button"
-                      className="compact-button danger"
-                      disabled={Boolean(pendingReplica) || !canEvict}
-                      onClick={() => evictReplica(replica)}
-                      title={
-                        canEvict
-                          ? "核验家庭源后回收云端缓存"
-                          : "仅可回收且未置顶的缓存可操作"
-                      }
-                    >
-                      安全回收
-                    </button>
+          <QueryNotice
+            loading={media.isLoading}
+            error={media.error}
+            onRetry={() => void media.refetch()}
+            empty={!media.data?.length}
+            emptyCopy="云端还没有影片。你可以从设备上传，或从家庭片库选片。"
+          />
+          {media.data && media.data.length > 0 && (
+            <div className="edge-file-list cloud-media-list" role="list">
+              {media.data.map((item) => (
+                <article key={item.id} role="listitem">
+                  <FilmSpine identity={item.id} />
+                  <div className="studio-file-copy">
+                    <h3 title={item.displayName}>{item.displayName}</h3>
+                    <p>
+                      {cache.data && !cache.error
+                        ? cachedMediaIds.has(item.id)
+                          ? "家庭片库缓存"
+                          : "常驻入库"
+                        : "来源待确认"}{" "}
+                      · {formatBytes(item.bytes)}
+                    </p>
                   </div>
+                  <span className="studio-state" data-state={item.state}>
+                    {mediaStateLabel(item.state)}
+                  </span>
                 </article>
-              );
-            })}
+              ))}
+            </div>
+          )}
+        </section>
+        <section className="cloud-replicas">
+          <div className="studio-heading">
+            <h2>家庭片库副本</h2>
+            {cache.data && (
+              <span className="studio-count">{cache.data.length}</span>
+            )}
           </div>
-        )}
-      </section>
+          <QueryNotice
+            loading={cache.isLoading}
+            error={cache.error}
+            onRetry={() => void cache.refetch()}
+            empty={!cache.data?.length}
+            emptyCopy="还没有家庭片库缓存。常驻影片不会被自动清理。"
+          />
+          {cache.data && cache.data.length > 0 && (
+            <div className="replica-grid">
+              {cache.data.map((replica) => {
+                const canEvict =
+                  replica.state === "eligible" && !replica.pinned;
+                return (
+                  <article
+                    key={replica.id}
+                    id={`replica-${replica.id}`}
+                    tabIndex={-1}
+                    aria-busy={pendingReplica === replica.id}
+                  >
+                    <div className="studio-file-copy">
+                      <h3 title={replica.displayName}>{replica.displayName}</h3>
+                      <p>
+                        {formatBytes(replica.bytes)} ·{" "}
+                        {replica.protectedReason ??
+                          replicaStateLabel(replica.state)}
+                      </p>
+                    </div>
+                    <div className="replica-actions">
+                      <button
+                        type="button"
+                        className="studio-control"
+                        disabled={
+                          Boolean(pendingReplica) ||
+                          confirming ||
+                          replica.state === "evicted"
+                        }
+                        onClick={() => toggleReplicaPin(replica)}
+                        aria-pressed={replica.pinned}
+                      >
+                        <Icon name="pin" size={16} />
+                        {replica.pinned ? "取消置顶" : "缓存置顶"}
+                      </button>
+                      <button
+                        type="button"
+                        className="studio-control studio-danger-action"
+                        disabled={
+                          Boolean(pendingReplica) || confirming || !canEvict
+                        }
+                        onClick={() => void evictReplica(replica)}
+                        title={
+                          canEvict
+                            ? "核验家庭源后回收云端缓存"
+                            : "仅可回收且未置顶的缓存可操作"
+                        }
+                      >
+                        安全回收
+                      </button>
+                    </div>
+                    <details className="studio-verification">
+                      <summary>核验记录</summary>
+                      <p>
+                        来源核验：{formatDate(replica.sourceVerifiedAt)} · 第{" "}
+                        {replica.generation} 代 · 版本 {replica.rowVersion}
+                      </p>
+                    </details>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
     </section>
   );
 }
 
-function TransfersView() {
+function TransfersView({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
+  const { confirming, confirmHostAction } = useHostConfirmation("transfers");
+  const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [pendingTransfer, setPendingTransfer] = useState<string | null>(null);
-  const [message, setMessage] = useState("");
   const transfers = useQuery({
     queryKey: adminQueryKeys.edgeTransfers,
-    queryFn: () => api<EdgeTransfer[]>("/api/v1/admin/edge/transfers"),
+    queryFn: ({ signal }) =>
+      api<EdgeTransfer[]>("/api/v1/admin/edge/transfers", { signal }),
     refetchInterval: 15_000,
   });
 
@@ -974,14 +1223,40 @@ function TransfersView() {
     action: "cancel" | "retry",
   ) {
     if (!adminCsrf || pendingTransfer) return;
-    if (
-      action === "cancel" &&
-      !confirm(
-        `取消《${transfer.displayName}》的本次传输？家庭原片不会被删除。`,
-      )
-    ) {
+    if (action === "cancel") {
+      if (!canCancelTransfer(transfer.state)) return;
+      await confirmHostAction(
+        {
+          title: "取消这次传输？",
+          message: `《${transfer.displayName}》将停止上传。家庭原片不会被删除。`,
+          confirm: "取消传输",
+          danger: true,
+        },
+        async () => {
+          const latest = queryClient
+            .getQueryData<EdgeTransfer[]>(adminQueryKeys.edgeTransfers)
+            ?.find((item) => item.id === transfer.id);
+          if (
+            !latest ||
+            !canCancelTransfer(latest.state) ||
+            latest.attempts !== transfer.attempts
+          ) {
+            setMessage("传输状态已变化，未执行取消");
+            return;
+          }
+          await submitTransfer(transfer, "cancel");
+        },
+      );
       return;
     }
+    await submitTransfer(transfer, action);
+  }
+
+  async function submitTransfer(
+    transfer: EdgeTransfer,
+    action: "cancel" | "retry",
+  ) {
+    if (!adminCsrf || pendingTransfer) return;
     setPendingTransfer(transfer.id);
     setMessage("");
     try {
@@ -1005,29 +1280,70 @@ function TransfersView() {
     }
   }
 
+  const visible = transfers.data?.filter(
+    (transfer) =>
+      filter === "all" ||
+      (filter === "active"
+        ? activeTransfers.has(transfer.state)
+        : attentionTransfers.has(transfer.state)),
+  );
   return (
     <section className="admin-workspace" aria-labelledby="transfers-title">
-      <WorkspaceHeading
-        eyebrow="OUTBOUND RELAY / ONE AT A TIME"
-        title="传输"
-        copy="家庭服务器主动连接云端。状态来自任务账本；失败任务可按来源与容量条件重新排队。"
-      />
-      <section className="panel transfer-ledger">
-        <div className="panel-title">
-          <span>QUEUE</span>
-          <h2 id="transfers-title">传输流水</h2>
-          {transfers.data && <b>{transfers.data.length} JOBS</b>}
+      <WorkspaceHeading title="传输" id="transfers-title">
+        <button
+          type="button"
+          className="studio-inline-link"
+          onClick={() => void transfers.refetch()}
+          disabled={transfers.isFetching}
+        >
+          <Icon
+            name="refresh"
+            className={transfers.isFetching ? "studio-rotating" : ""}
+            size={18}
+          />
+          刷新
+        </button>
+      </WorkspaceHeading>
+      <section className="transfer-ledger" aria-label="传输任务">
+        <div className="studio-filter-row">
+          <div
+            className="studio-filter"
+            role="group"
+            aria-label="按传输状态筛选"
+          >
+            {(
+              [
+                ["all", "全部"],
+                ["active", "进行中"],
+                ["attention", "需处理"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                type="button"
+                key={id}
+                aria-pressed={id === filter}
+                onClick={() => setFilter(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {visible && <span>{visible.length} 项任务</span>}
         </div>
-        <MutationNotice message={message} />
         <QueryNotice
           loading={transfers.isLoading}
           error={transfers.error}
-          empty={!transfers.data?.length}
-          emptyCopy="当前没有传输任务。节目单需要的影片会在这里显示校验、上传与处理进度。"
+          onRetry={() => void transfers.refetch()}
+          empty={!visible?.length}
+          emptyCopy={
+            !transfers.data?.length
+              ? "还没有传输任务，加入节目单后会在这里显示。"
+              : "没有符合条件的任务。"
+          }
         />
-        {transfers.data && transfers.data.length > 0 && (
+        {!!visible?.length && (
           <div className="transfer-list" role="list">
-            {transfers.data.map((transfer) => {
+            {visible.map((transfer) => {
               const percent =
                 transfer.declaredBytes > 0
                   ? Math.min(
@@ -1036,60 +1352,78 @@ function TransfersView() {
                         100,
                     )
                   : 0;
-              const cancellable = new Set<EdgeTransfer["state"]>([
-                "queued",
-                "leased",
-                "validating",
-                "uploading",
-              ]).has(transfer.state);
-              const retryable = new Set<EdgeTransfer["state"]>([
-                "blocked_storage",
-                "source_missing",
-                "source_changed",
-                "permission_denied",
-                "failed",
-              ]).has(transfer.state);
+              const cancellable = canCancelTransfer(transfer.state);
+              const retryable = retryableTransfers.has(transfer.state);
               return (
                 <article
                   key={transfer.id}
                   role="listitem"
                   aria-busy={pendingTransfer === transfer.id}
                 >
-                  <div className="transfer-title">
-                    <strong>{transfer.displayName}</strong>
-                    <span>{transferStateLabel(transfer.state)}</span>
+                  <div
+                    className="studio-transfer-icon"
+                    data-error={attentionTransfers.has(transfer.state)}
+                    data-done={transfer.state === "ready"}
+                  >
+                    <Icon
+                      name={
+                        attentionTransfers.has(transfer.state)
+                          ? "alert"
+                          : transfer.state === "ready"
+                            ? "check"
+                            : transfer.state === "cancelled"
+                              ? "x"
+                              : "transfer"
+                      }
+                      size={21}
+                    />
                   </div>
-                  <progress
-                    max={100}
-                    value={percent}
-                    aria-label={`${transfer.displayName} 传输进度`}
-                  />
-                  <div className="transfer-metrics">
-                    <span>{percent.toFixed(1)}%</span>
-                    <span>
-                      {transfer.speedBytesPerSecond
-                        ? `${formatBytes(transfer.speedBytesPerSecond)}/s`
-                        : "—"}
-                    </span>
-                    <span>
-                      {transfer.etaSeconds === null
-                        ? "—"
-                        : `约 ${formatEta(transfer.etaSeconds)}`}
-                    </span>
-                    <span>
-                      尝试 {transfer.attempts} / {transfer.maxAttempts}
-                    </span>
+                  <div className="studio-transfer-info">
+                    <div className="transfer-title">
+                      <strong>{transfer.displayName}</strong>
+                      <span
+                        className="studio-state"
+                        data-state={transfer.state}
+                      >
+                        {transferStateLabel(transfer.state)}
+                      </span>
+                    </div>
+                    <progress
+                      max={100}
+                      value={percent}
+                      aria-label={`${transfer.displayName} 传输进度`}
+                    />
+                    <div className="transfer-metrics">
+                      <span>{percent.toFixed(1)}%</span>
+                      <span>
+                        {formatBytes(transfer.transferredBytes)} /{" "}
+                        {formatBytes(transfer.declaredBytes)}
+                      </span>
+                      {activeTransfers.has(transfer.state) &&
+                        !!transfer.speedBytesPerSecond && (
+                          <span>
+                            {formatBytes(transfer.speedBytesPerSecond)}/s
+                          </span>
+                        )}
+                      {activeTransfers.has(transfer.state) &&
+                        transfer.etaSeconds !== null && (
+                          <span>约 {formatEta(transfer.etaSeconds)}</span>
+                        )}
+                      <span>
+                        尝试 {transfer.attempts} / {transfer.maxAttempts}
+                      </span>
+                    </div>
+                    {transfer.errorMessage && (
+                      <p role="alert">{transfer.errorMessage}</p>
+                    )}
                   </div>
-                  {transfer.errorMessage && (
-                    <p role="alert">{transfer.errorMessage}</p>
-                  )}
                   {(cancellable || retryable) && (
                     <div className="transfer-actions">
                       {cancellable && (
                         <button
                           type="button"
-                          className="compact-button danger"
-                          disabled={Boolean(pendingTransfer)}
+                          className="studio-control studio-danger-action"
+                          disabled={Boolean(pendingTransfer) || confirming}
                           onClick={() =>
                             void mutateTransfer(transfer, "cancel")
                           }
@@ -1100,10 +1434,11 @@ function TransfersView() {
                       {retryable && (
                         <button
                           type="button"
-                          className="compact-button"
-                          disabled={Boolean(pendingTransfer)}
+                          className="studio-control"
+                          disabled={Boolean(pendingTransfer) || confirming}
                           onClick={() => void mutateTransfer(transfer, "retry")}
                         >
+                          <Icon name="refresh" size={16} />
                           重新排队
                         </button>
                       )}
@@ -1119,27 +1454,59 @@ function TransfersView() {
   );
 }
 
+const cancellableTransfers = new Set<EdgeTransfer["state"]>([
+  "queued",
+  "leased",
+  "validating",
+  "uploading",
+]);
+const retryableTransfers = new Set<EdgeTransfer["state"]>([
+  "blocked_storage",
+  "source_missing",
+  "source_changed",
+  "permission_denied",
+  "failed",
+]);
+const activeTransfers = new Set<EdgeTransfer["state"]>([
+  ...cancellableTransfers,
+  "received",
+  "processing",
+  "cancel_requested",
+]);
+const attentionTransfers = new Set<EdgeTransfer["state"]>([
+  ...retryableTransfers,
+  "incompatible",
+]);
+function canCancelTransfer(state: EdgeTransfer["state"]) {
+  return cancellableTransfers.has(state);
+}
+
 function SystemView() {
   const agents = useEdgeAgents();
   const storage = useStorage();
   return (
     <section className="admin-workspace" aria-labelledby="system-title">
-      <WorkspaceHeading
-        eyebrow="PROJECTION BOOTH / TRUTH ONLY"
-        title="系统"
-        copy="汇总家庭 Agent 心跳与云端容量。离线状态不会被伪装成已连接，容量不足也不会绕过安全底线。"
-      />
-      <div className="edge-layout">
-        <section className="panel">
-          <div className="panel-title">
-            <span>EDGE</span>
-            <h2 id="system-title">Agent 状态</h2>
+      <WorkspaceHeading title="系统" id="system-title">
+        <Link
+          to="/diagnostics"
+          state={{ returnTo: "/admin?view=system" }}
+          className="studio-inline-link"
+        >
+          <Icon name="activity" size={18} />
+          连接诊断
+        </Link>
+      </WorkspaceHeading>
+      <div className="studio-system">
+        <section className="studio-system-agents">
+          <div className="studio-heading">
+            <h2>家庭服务器</h2>
           </div>
           <QueryNotice
             loading={agents.isLoading}
             error={agents.error}
+            onRetry={() => void agents.refetch()}
             empty={!agents.data?.length}
-            emptyCopy="尚无 Agent 状态。"
+            emptyCopy="还没有连接家庭服务器。"
           />
           {agents.data?.map((agent) => (
             <AgentLine key={agent.id} agent={agent} />
@@ -1149,9 +1516,19 @@ function SystemView() {
           storage={storage.data}
           loading={storage.isLoading}
           error={storage.error}
+          onRetry={() => void storage.refetch()}
           compact
         />
       </div>
+      <Link
+        className="studio-settings-link"
+        to="/settings"
+        state={{ returnTo: "/admin?view=system" }}
+      >
+        <Icon name="sliders" size={22} />
+        <span>声音与设备</span>
+        <Icon name="chevron-right" size={20} />
+      </Link>
     </section>
   );
 }
@@ -1159,7 +1536,8 @@ function SystemView() {
 function useEdgeAgents() {
   return useQuery({
     queryKey: adminQueryKeys.edgeSummary,
-    queryFn: () => api<EdgeAdminSummary>("/api/v1/admin/edge/summary"),
+    queryFn: ({ signal }) =>
+      api<EdgeAdminSummary>("/api/v1/admin/edge/summary", { signal }),
     select: (summary) => summary.agents,
     refetchInterval: 30_000,
   });
@@ -1168,31 +1546,32 @@ function useEdgeAgents() {
 function useStorage() {
   return useQuery({
     queryKey: adminQueryKeys.edgeSummary,
-    queryFn: () => api<EdgeAdminSummary>("/api/v1/admin/edge/summary"),
+    queryFn: ({ signal }) =>
+      api<EdgeAdminSummary>("/api/v1/admin/edge/summary", { signal }),
     select: (summary) => summary.storage,
     refetchInterval: 30_000,
   });
 }
 
 function WorkspaceHeading({
-  eyebrow,
   title,
-  copy,
+  id,
+  children,
 }: {
-  eyebrow: string;
   title: string;
-  copy: string;
+  id: string;
+  children?: ReactNode;
 }) {
   return (
-    <header className="workspace-heading">
-      <p className="eyebrow">{eyebrow}</p>
-      <h2>{title}</h2>
-      <p>{copy}</p>
+    <header className="studio-workspace-heading">
+      <h1 id={id}>{title}</h1>
+      {children}
     </header>
   );
 }
 
 function QueryNotice({
+  onRetry,
   loading,
   error,
   empty,
@@ -1200,31 +1579,35 @@ function QueryNotice({
 }: {
   loading: boolean;
   error: Error | null;
+  onRetry: () => void;
   empty: boolean;
   emptyCopy: string;
 }) {
   if (loading)
     return (
-      <p className="query-notice loading" aria-live="polite">
-        正在读取服务器记录…
+      <p className="studio-skeleton" role="status">
+        <span className="sr-only">正在读取服务器记录…</span>
+        <i aria-hidden="true" />
+        <i aria-hidden="true" />
       </p>
     );
   if (error)
     return (
       <p className="query-notice error" role="alert">
-        读取失败：{error.message}
+        读取失败，请稍后重试。
+        <button type="button" onClick={onRetry}>
+          重新加载
+        </button>
       </p>
     );
-  if (empty) return <p className="query-notice empty">{emptyCopy}</p>;
+  if (empty)
+    return (
+      <div className="query-notice empty">
+        <Icon name="film" size={24} />
+        <p>{emptyCopy}</p>
+      </div>
+    );
   return null;
-}
-
-function MutationNotice({ message }: { message: string }) {
-  return message ? (
-    <output className="mutation-notice" aria-live="polite">
-      {message}
-    </output>
-  ) : null;
 }
 
 function AgentLine({
@@ -1236,41 +1619,48 @@ function AgentLine({
 }) {
   return (
     <article className="agent-line">
-      <span className={`agent-lamp state-${agent.state}`} aria-hidden="true" />
-      <div>
-        <h3>{agent.displayName}</h3>
-        <p>
-          {agent.state === "online"
-            ? "线路在线"
-            : agent.state === "revoked"
-              ? "凭据已撤销"
-              : "线路离线"}
-        </p>
-      </div>
-      <dl>
+      <div className="studio-agent-summary">
+        <span className="studio-server-icon">
+          <Icon name="server" size={22} />
+        </span>
         <div>
-          <dt>最近心跳</dt>
-          <dd>{formatDate(agent.lastSeenAt)}</dd>
+          <h3>{agent.displayName}</h3>
+          <p>
+            <span className="studio-dot" data-on={agent.state === "online"} />
+            {agent.state === "online"
+              ? "在线"
+              : agent.state === "revoked"
+                ? "凭据已撤销"
+                : agent.state === "stale"
+                  ? "心跳超时"
+                  : "离线"}
+          </p>
+        </div>
+      </div>
+      <dl className="studio-agent-stats">
+        <div>
+          <dt>影片</dt>
+          <dd>{agent.catalogItemCount} 部</dd>
         </div>
         <div>
-          <dt>完整扫描</dt>
+          <dt>最近扫描</dt>
           <dd>{formatDate(agent.lastCompleteScanAt)}</dd>
         </div>
         <div>
-          <dt>影片</dt>
-          <dd>{agent.catalogItemCount}</dd>
+          <dt>最近心跳</dt>
+          <dd>{formatDate(agent.lastSeenAt)}</dd>
         </div>
         <div>
           <dt>凭据到期</dt>
           <dd>{formatCredentialExpiry(agent)}</dd>
         </div>
       </dl>
+      {action}
       {agent.credentialExpiringSoon && (
         <p className="credential-warning" role="status">
-          Edge Agent 凭据将在 14 天内到期，请尽快安排轮换。
+          家庭服务器凭据将在 14 天内到期，请尽快更新。
         </p>
       )}
-      {action}
     </article>
   );
 }
@@ -1289,7 +1679,7 @@ function catalogScanHint(agent: EdgeAgentSummary) {
   if (agent.state === "offline" || agent.state === "stale") {
     return "Agent 当前离线；仍可先排队，恢复在线后会自动领取。";
   }
-  return "任务由家庭 Agent 主动领取，不需要开放家庭服务器入站端口。";
+  return "";
 }
 
 function catalogScanResultCopy(
@@ -1311,53 +1701,77 @@ function catalogScanResultCopy(
 }
 
 function StorageLedger({
+  onRetry,
   storage,
   loading,
   error,
   compact = false,
 }: {
   storage: CloudStorageSummary | undefined;
+  onRetry: () => void;
   loading: boolean;
   error: Error | null;
   compact?: boolean;
 }) {
+  const available = storage
+    ? Math.max(
+        0,
+        Math.min(
+          100,
+          (storage.freeBytes / Math.max(1, storage.capacityBytes)) * 100,
+        ),
+      )
+    : 0;
+  const floor = storage
+    ? Math.min(
+        100,
+        (storage.safetyFloorBytes / Math.max(1, storage.capacityBytes)) * 100,
+      )
+    : 0;
   return (
-    <section className={`panel storage-ledger ${compact ? "compact" : ""}`}>
-      <div className="panel-title">
-        <span>DISK</span>
-        <h2>云端容量账本</h2>
+    <section className={`storage-ledger${compact ? " compact" : ""}`}>
+      <div className="studio-heading">
+        <h2>云端空间</h2>
+        {storage && (
+          <span className="studio-storage-capacity">
+            共 {formatBytes(storage.capacityBytes)}
+          </span>
+        )}
       </div>
       <QueryNotice
         loading={loading}
         error={error}
+        onRetry={onRetry}
         empty={!storage}
         emptyCopy="暂无容量数据。"
       />
       {storage && (
         <>
-          <div
-            className="storage-scale"
-            aria-label={`可用 ${formatBytes(storage.freeBytes)}，安全底线 ${formatBytes(storage.safetyFloorBytes)}`}
-          >
-            <i
-              style={{
-                width: `${Math.min(100, (storage.freeBytes / Math.max(1, storage.capacityBytes)) * 100)}%`,
-              }}
-            />
-            <b
-              style={{
-                left: `${Math.min(100, (storage.safetyFloorBytes / Math.max(1, storage.capacityBytes)) * 100)}%`,
-              }}
-            />
-          </div>
-          <dl>
-            <div>
-              <dt>可用</dt>
-              <dd>{formatBytes(storage.freeBytes)}</dd>
+          <div className="studio-meter" data-low={available <= floor}>
+            <div className="studio-free">
+              <strong>{formatBytes(storage.freeBytes)}</strong>可用
             </div>
+            <div
+              className="storage-scale"
+              role="meter"
+              aria-label="云端可用空间"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(available)}
+              aria-valuetext={`可用 ${formatBytes(storage.freeBytes)}，安全底线 ${formatBytes(storage.safetyFloorBytes)}`}
+            >
+              <i style={{ width: `${available}%` }} />
+              <b style={{ left: `${floor}%` }} />
+            </div>
+            <p>
+              <i />
+              安全底线 {formatBytes(storage.safetyFloorBytes)}
+            </p>
+          </div>
+          <dl className="studio-storage-detail">
             <div>
-              <dt>安全底线</dt>
-              <dd>{formatBytes(storage.safetyFloorBytes)}</dd>
+              <dt>常驻影片</dt>
+              <dd>{formatBytes(storage.permanentMediaBytes)}</dd>
             </div>
             <div>
               <dt>家庭缓存</dt>
@@ -1366,10 +1780,6 @@ function StorageLedger({
             <div>
               <dt>传输预留</dt>
               <dd>{formatBytes(storage.reservedBytes)}</dd>
-            </div>
-            <div>
-              <dt>常驻片库</dt>
-              <dd>{formatBytes(storage.permanentMediaBytes)}</dd>
             </div>
             <div>
               <dt>处理中</dt>
@@ -1416,13 +1826,28 @@ function formatDate(value: string | null) {
 function formatCredentialExpiry(agent: EdgeAgentSummary) {
   if (agent.state === "revoked") return "已撤销";
   if (!agent.credentialExpiresAt) return "未设置到期日";
-  return new Intl.DateTimeFormat("zh-CN", {
+  const expires = new Date(agent.credentialExpiresAt);
+  const date = new Intl.DateTimeFormat("zh-CN", {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
+  }).format(expires);
+  const time = new Intl.DateTimeFormat("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
-  }).format(new Date(agent.credentialExpiresAt));
+  }).format(expires);
+  return (
+    <>
+      <span>{date}</span> <span>{time}</span>
+    </>
+  );
+}
+function catalogFolder(item: EdgeCatalogItem) {
+  // The edge agent already uses the basename as the display name.
+  const path = item.relativePath;
+  const separator = path.lastIndexOf("/");
+  if (path.slice(separator + 1) !== item.displayName) return path;
+  return separator < 0 ? "根目录" : path.slice(0, separator);
 }
 function preparationLabel(value: ProgramItem["preparationState"]) {
   return (

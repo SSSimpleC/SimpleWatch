@@ -3,8 +3,8 @@
   "short_name": "SimpleWatch",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#11100e",
-  "theme_color": "#11100e",
+  "background_color": "#0a101a",
+  "theme_color": "#0a101a",
   "icons": [
     {
       "src": "/icon.svg",

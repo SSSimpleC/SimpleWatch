@@ -174,7 +174,7 @@ async function login(page: Page, username: "Host" | "Simple") {
         ? "player-host-test-password-24-characters"
         : "player-viewer-test-password-24-characters",
     );
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
 }
 
 async function encodingEvidence(page: Page) {
@@ -351,7 +351,7 @@ for (const scenario of matrix) {
         host.getByRole("button", { name: "关闭麦克风", exact: true }),
       ).toBeVisible();
       const unlock = viewerPanel.getByRole("button", {
-        name: /^(启用|恢复)语音声音$/,
+        name: /^(启用|恢复)语音收听$/,
       });
       if (await unlock.isVisible()) await unlock.click();
       await expect

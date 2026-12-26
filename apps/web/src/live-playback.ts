@@ -1,3 +1,5 @@
+import type { LiveViewerStats } from "./live-stats.js";
+
 export interface FreezeObservation {
   readonly generation: string | number;
   readonly atMs: number;
@@ -13,8 +15,59 @@ export class LiveFreezeRecovery {
   private previous: FreezeObservation | null = null;
   private stalledSince: number | null = null;
   private recoveries: number[] = [];
+  private latencyWindow: {
+    generation: number;
+    start: number;
+    last: number;
+    count: number;
+  } | null = null;
+  private triedLiveEdge = false;
+
+  /** One exceptional rejoin per room, never a seek or rate change. Missing
+   * network-floor counters cannot distinguish congestion from avoidable lag.
+   * Consume the normal recovery budget and never cut off an unstable stream. */
+  public shouldReturnToEdge(
+    generation: number,
+    now: number,
+    stats: LiveViewerStats,
+    active: boolean,
+  ) {
+    if (
+      this.triedLiveEdge ||
+      !active ||
+      !stats.videoDataGrowing ||
+      (stats.jitterBufferMs ?? 0) < 1250 ||
+      (stats.minimumBufferMs ?? Infinity) > 350 ||
+      (stats.renderedFramesPerSecond ?? 0) < 15 ||
+      (stats.droppedFramesPerSecond ?? Infinity) > 1 ||
+      (stats.packetLossPercent ?? Infinity) > 0.5 ||
+      (stats.rttMs ?? Infinity) > 180 ||
+      stats.freezes !== 0
+    ) {
+      this.latencyWindow = null;
+      return false;
+    }
+    const window = this.latencyWindow;
+    if (
+      !window ||
+      window.generation !== generation ||
+      now <= window.last ||
+      now - window.last > 2500
+    ) {
+      this.latencyWindow = { generation, start: now, last: now, count: 1 };
+      return false;
+    }
+    window.count++;
+    window.last = now;
+    if (window.count < 5 || now - window.start < 6500) return false;
+    this.latencyWindow = null;
+    if (!this.requestRetry(now)) return false;
+    this.triedLiveEdge = true;
+    return true;
+  }
 
   public shouldRecover(current: FreezeObservation): boolean {
+    if (!current.foreground) this.latencyWindow = null;
     const previous = this.previous;
     this.previous = current;
     const valid =

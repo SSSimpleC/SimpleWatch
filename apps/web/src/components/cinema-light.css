@@ -1,0 +1,121 @@
+.cinema-light {
+  --focus-x: 70%;
+  --focus-y: 48%;
+  --size: min(54vw, 78vh);
+  --tone: 0deg;
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  pointer-events: none;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: inherit;
+  container-type: size;
+  background: radial-gradient(
+    ellipse 78% 138% at 84% 10%,
+    #152c48 0%,
+    #0a1425 54%,
+    #080e18 92%
+  );
+}
+.cinema-light[data-tone="iris"] {
+  --tone: 66deg;
+}
+.cinema-light[data-tone="ember"] {
+  --tone: 171deg;
+}
+.cinema-light__bloom,
+.cinema-light__object,
+.cinema-light__caustic {
+  position: absolute;
+  top: var(--focus-y);
+  left: var(--focus-x);
+  transform: translate(-50%, -50%);
+  width: var(--size);
+  aspect-ratio: 1;
+  filter: hue-rotate(var(--tone));
+  transition: filter 1.05s var(--ease);
+}
+.cinema-light__bloom {
+  width: calc(var(--size) * 1.55);
+  background:
+    radial-gradient(ellipse 38% 33% at 48% 42%, #29bdbf34, transparent 99%),
+    radial-gradient(ellipse 34% 38% at 61% 60%, #3d62c333, transparent 99%);
+}
+.cinema-light__caustic {
+  margin-top: calc(var(--size) * 0.444);
+  width: calc(var(--size) * 0.95);
+  height: calc(var(--size) * 0.11);
+  background:
+    radial-gradient(ellipse 40% 46% at 46% 46%, #6ddbf51a, transparent),
+    radial-gradient(ellipse 17% 27% at 38% 46%, #acaff729, transparent);
+  mix-blend-mode: screen;
+}
+.cinema-light__object {
+  will-change: transform;
+}
+.cinema-light__canvas,
+.cinema-light__vector {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.cinema-light__canvas {
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 360ms var(--ease);
+}
+.cinema-light__canvas[data-ready] {
+  opacity: 1;
+}
+.cinema-light__canvas[data-ready] + svg {
+  opacity: 0;
+  visibility: hidden;
+  animation-play-state: paused;
+  transition:
+    opacity 230ms ease,
+    visibility 0s 230ms;
+}
+.cinema-light__vector {
+  transform: scale(0.9) rotate(-7deg);
+  filter: drop-shadow(16px 22px 28px #02071566);
+  animation: lamp-float 12s ease-in-out infinite alternate;
+  transition: opacity 280ms var(--ease);
+}
+/* Give the small WebGL chunk a head start. A slow or unavailable GPU still
+   gets the moving vector path. Neither path affects layout or the form. */
+@starting-style {
+  .cinema-light__canvas:not([data-ready]) + svg {
+    opacity: 0;
+  }
+}
+.cinema-light__canvas:not([data-ready]) + svg {
+  transition-delay: 140ms;
+}
+.cinema-light__film {
+  animation: lamp-reel 5s linear infinite;
+}
+.cinema-light__specular {
+  animation: lamp-flare 14s linear infinite;
+}
+.cinema-light__canvas[data-ready] + svg *,
+.cinema-light[data-paused="true"] * {
+  animation-play-state: paused !important;
+}
+@keyframes lamp-float {
+  to {
+    transform: scale(0.92) rotate(2deg) translateY(-1.2%);
+  }
+}
+@keyframes lamp-reel {
+  to {
+    stroke-dashoffset: -150;
+  }
+}
+@keyframes lamp-flare {
+  to {
+    stroke-dashoffset: -1350;
+  }
+}

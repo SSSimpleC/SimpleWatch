@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { AudioPreferences } from "./preferences.js";
 import {
   getMicrophoneGain,
   subscribeAudioPreferenceResets,
+  voiceMixSettings,
 } from "./preferences.js";
 import { SESSION_RELEASE_EVENT } from "./session-lifecycle.js";
 import { useSession } from "./store.js";
@@ -12,6 +13,7 @@ import {
   type VoiceBootstrap,
 } from "./voice-credentials.js";
 import type { VoiceSession } from "./voice/session.js";
+import { canStartGlobalPushToTalk } from "./voice/push-to-talk-key.js";
 import {
   trackVoiceOwnerRelease,
   waitForVoiceOwnerRelease,
@@ -20,7 +22,6 @@ import {
   initialVoiceState,
   type VoiceDiagnostics,
   type VoiceMember,
-  type VoiceSettings,
 } from "./voice/types.js";
 
 interface RoomVoiceOptions {
@@ -45,22 +46,18 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   const [released, setReleased] = useState(false);
   const [anyoneSpeaking, setAnyoneSpeaking] = useState(false);
 
-  const settings = (): VoiceSettings => {
-    const value = latest.current;
-    return {
-      masterVolume: value.preferences.callVolume,
-      participantVolumes: {
-        ...value.preferences.participantVolumes,
-        ...value.transientVolumes,
-      },
-      microphoneGain: getMicrophoneGain(
-        value.preferences,
-        state.activeInputDeviceId,
-      ),
-      inputDeviceId: value.preferences.inputDeviceId,
-      mode: value.preferences.mode,
-    };
-  };
+  const settings = () =>
+    voiceMixSettings(
+      latest.current.preferences,
+      latest.current.transientVolumes,
+      state.activeInputDeviceId,
+    );
+  // Validation rebuilds both level maps on every preference write. Compare
+  // the effective voice values, not object identities or program controls.
+  const mixKey = useMemo(
+    () => JSON.stringify(settings()),
+    [options.preferences, options.transientVolumes, state.activeInputDeviceId],
+  );
 
   useEffect(() => {
     setReleased(false);
@@ -155,11 +152,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
 
   useEffect(() => {
     session.current?.updateSettings(settings());
-  }, [
-    options.preferences,
-    options.transientVolumes,
-    state.activeInputDeviceId,
-  ]);
+  }, [mixKey, state.activeInputDeviceId]);
   useEffect(() => {
     session.current?.updateMembers([...options.members]);
   }, [options.members]);
@@ -177,14 +170,8 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   useEffect(() => {
     if (!options.preferences.pushToTalk) return;
     const keyDown = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || event.repeat) return;
-      if (
-        event.target instanceof Element &&
-        event.target.closest(
-          "input, textarea, select, button, [contenteditable], [role=slider]",
-        )
-      )
-        return;
+      // Release remains unconditional in VoiceSession, even if focus moved.
+      if (!canStartGlobalPushToTalk(event)) return;
       const microphone = session.current?.getState().microphone;
       if (microphone !== "armed" && microphone !== "transmitting") return;
       event.preventDefault();

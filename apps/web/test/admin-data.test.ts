@@ -6,8 +6,10 @@ import {
   adminQueryKeysForEvent,
   hasHostControls,
   isAdminQueryKey,
+  observeAdminIdentity,
   purgeAdminQueries,
 } from "../src/admin-data.js";
+import { useSession } from "../src/store.js";
 import {
   adminViewFromSearch,
   buildCatalogScanRequest,
@@ -17,6 +19,47 @@ import {
 } from "../src/pages/admin/AdminEdgeViews.js";
 
 describe("admin data isolation", () => {
+  it("disposes stale requests before the next identity reads the same keys, without losing the new data", async () => {
+    const client = new QueryClient();
+    const key = adminQueryKeys.edgeCatalog;
+    const { clear, setAccount } = useSession.getState();
+    clear();
+    const stop = observeAdminIdentity(client);
+    let resolveOld!: (value: string) => void;
+    try {
+      setAccount({ id: "host-a", username: "Host", role: "host" });
+      let aborted = false;
+      const result = client
+        .fetchQuery({
+          queryKey: key,
+          queryFn: ({ signal }) =>
+            new Promise<string>((resolve) => {
+              resolveOld = resolve;
+              signal.addEventListener("abort", () => {
+                aborted = true;
+              });
+            }),
+        })
+        .catch(() => "cancelled");
+      client.setQueryData(adminQueryKeys.media, "private");
+      setAccount({ id: "viewer", role: "viewer", username: "Simple" });
+      expect(aborted).toBe(true);
+      expect(client.getQueryData(adminQueryKeys.media)).toBeUndefined();
+      setAccount({ id: "host-b", role: "host", username: "Host" });
+      client.setQueryData(key, "new catalog");
+      setAccount({ id: "host-b", role: "host", username: "Host" });
+      resolveOld("old catalog");
+      expect(await result).toBe("cancelled");
+      expect(client.getQueryData(key)).toBe("new catalog");
+      clear();
+      expect(client.getQueryData(key)).toBeUndefined();
+    } finally {
+      stop();
+      clear();
+      client.clear();
+    }
+  });
+
   it("grants host controls only to an authenticated Host holding the host seat", () => {
     const hostMemberId = "019f6555-77a3-753c-bbfd-7c27c1d70f52";
     expect(hasHostControls("host", hostMemberId, hostMemberId)).toBe(true);

@@ -1,0 +1,157 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { ProgramOutput } from "../src/program-output.js";
+
+const mix = { level: 0.4, priming: false };
+const node = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+
+class Stream {
+  constructor(readonly tracks: object[]) {}
+  getAudioTracks() {
+    return this.tracks;
+  }
+}
+
+function setup(mode: "native" | "locked" | "throws") {
+  function media(stream: Stream | null = null) {
+    let volume = 1;
+    return {
+      srcObject: stream,
+      hasAttribute: (key: string) => key === "src" && !stream,
+      currentTime: 37,
+      paused: false,
+      muted: false,
+      get volume() {
+        return volume;
+      },
+      set volume(value: number) {
+        if (mode === "throws") throw new Error("locked");
+        if (mode === "native") volume = value;
+      },
+    } as unknown as HTMLVideoElement;
+  }
+  const gain = {
+    cancelScheduledValues: vi.fn(),
+    setValueAtTime: vi.fn(),
+    setTargetAtTime: vi.fn(),
+    value: 1,
+  };
+  const nodes: ReturnType<typeof node>[] = [];
+  const source = () => {
+    const output = node();
+    nodes.push(output);
+    return output;
+  };
+  const context = {
+    nodes,
+    state: "running",
+    currentTime: 1,
+    destination: {},
+    onstatechange: null as (() => void) | null,
+    createGain: vi.fn(() => ({ ...node(), gain })),
+    createMediaElementSource: vi.fn(source),
+    createMediaStreamSource:
+      vi.fn<(stream: Stream) => ReturnType<typeof node>>(source),
+    close: vi.fn(() => Promise.resolve()),
+    resume: vi.fn(() => {
+      context.state = "running";
+      return Promise.resolve();
+    }),
+  };
+  const opened = vi.fn(function () {
+    return context;
+  });
+  vi.stubGlobal("document", { createElement: () => media() });
+  vi.stubGlobal("MediaStream", Stream);
+  vi.stubGlobal("AudioContext", opened);
+  const report = vi.fn();
+  return {
+    media,
+    opened,
+    context,
+    gain,
+    report,
+    output: new ProgramOutput(report),
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("uses native volume without opening a context or moving playback", () => {
+  const { media, output, opened } = setup("native");
+  const video = media();
+  output.unlock();
+  output.apply(video, mix);
+  expect(video).toMatchObject({ volume: 0.4, muted: false, currentTime: 37 });
+  output.apply(video, { ...mix, level: 0 });
+  expect(video.muted).toBe(true);
+  expect(opened).not.toHaveBeenCalled();
+});
+
+it.each(["locked", "throws"] as const)(
+  "restores %s VOD gain after priming and interruption",
+  async (mode) => {
+    const { media, opened, context, output, gain, report } = setup(mode);
+    const video = media();
+    output.apply(video, mix);
+    expect(opened).not.toHaveBeenCalled();
+    output.unlock();
+    output.apply(video, { ...mix, priming: true });
+    expect(video.muted).toBe(true);
+    expect(gain.setValueAtTime).toHaveBeenCalledWith(0, 1);
+    expect(output.level(video)).toBe(0);
+    output.apply(video, mix);
+    context.state = "interrupted";
+    context.onstatechange?.();
+    expect(report).toHaveBeenLastCalledWith(true);
+    output.unlock();
+    await Promise.resolve();
+    expect(context.resume).toHaveBeenCalledOnce();
+    expect(report).toHaveBeenLastCalledWith(false);
+    expect(opened).toHaveBeenCalledOnce();
+    expect(context.createMediaElementSource).toHaveBeenCalledOnce();
+    expect(context.createGain).toHaveBeenCalledOnce();
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.4, 1, 0.012);
+    expect(video).toMatchObject({
+      currentTime: 37,
+      muted: false,
+      paused: false,
+    });
+    output.release(video);
+    output.apply(video, { ...mix, level: 1 });
+    expect(context.createMediaElementSource).toHaveBeenCalledOnce();
+    expect(context.nodes[0]?.disconnect).toHaveBeenCalledOnce();
+    expect(context.nodes[0]?.connect).toHaveBeenCalledTimes(2);
+    expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(1, 1, 0.012);
+    output.dispose();
+    output.dispose();
+    expect(context.close).toHaveBeenCalledOnce();
+    expect(context.onstatechange).toBeNull();
+  },
+);
+
+it("keeps one live audio path and detaches replaced and released tracks", () => {
+  const { media, output, context } = setup("locked");
+  const stream = new Stream([{}]);
+  const video = media(stream);
+  output.unlock();
+  output.apply(video, mix);
+  output.apply(video, { ...mix, level: 1 });
+  expect(video.muted).toBe(true);
+  expect(output.level(video)).toBe(1);
+  const sources = context.createMediaStreamSource.mock;
+  expect(sources.calls).toHaveLength(1);
+  expect(sources.calls[0]?.[0].tracks[0]).toBe(stream.tracks[0]);
+  stream.tracks[0] = {};
+  output.apply(video, mix);
+  expect(sources.calls).toHaveLength(2);
+  expect(context.nodes[0]?.disconnect).toHaveBeenCalledOnce();
+  expect(context.createMediaElementSource).not.toHaveBeenCalled();
+  output.release(video);
+  context.onstatechange?.();
+  expect(context.nodes[1]?.disconnect).toHaveBeenCalledOnce();
+  expect(sources.calls).toHaveLength(2);
+  expect(video).toMatchObject({ currentTime: 37, muted: true });
+  output.dispose();
+});

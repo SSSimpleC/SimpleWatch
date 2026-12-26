@@ -220,6 +220,18 @@ export class MediaService {
       );
     }
 
+    // A home-library replica has its own protection / pinning and source
+    // verification lifecycle. Never move its bytes via the upload trash path.
+    if (
+      this.database
+        .prepare("SELECT 1 FROM edge_cache_replicas WHERE media_id = ? LIMIT 1")
+        .get(row.id)
+    ) {
+      throw conflict(
+        "MEDIA_IS_CACHE_REPLICA",
+        "这是家庭片库的观看缓存，请在云端片库中释放缓存",
+      );
+    }
     const trashedAt = this.now();
     const source = storedFinalPath(row.probe_json);
     let safeSource: string | null = null;

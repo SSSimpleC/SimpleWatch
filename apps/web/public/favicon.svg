@@ -1,5 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="8" fill="#11100e"/>
-  <circle cx="32" cy="32" r="20" fill="none" stroke="#e8a93f" stroke-width="3"/>
-  <path d="M26 21v22l18-11z" fill="#e9e1d3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">
+  <defs><linearGradient id="a" x1="8" y1="6" x2="33" y2="42" gradientUnits="userSpaceOnUse"><stop stop-color="#edfff9"/><stop offset=".48" stop-color="#9bf4db"/><stop offset="1" stop-color="#62b8f7"/></linearGradient></defs>
+  <rect width="52" height="52" rx="14" fill="#0b1727"/>
+  <g transform="translate(3 4)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.5 11.2C7.5 5.8 12.5 3 17 5.6L36.5 17c4 2.4 4 7.6 0 10L17 38.4c-4.5 2.6-9.5-.2-9.5-5.6V22.3c0-2 1.2-3.9 3-4.9l9.3-5.2" stroke="url(#a)" stroke-width="5.3"/>
+    <path d="M8 29.4l12.8-7.6c1.6-.9 3.5-.9 5.1 0l7.8 4.7" stroke="#e5fff7" stroke-width="4.3"/>
+  </g>
 </svg>

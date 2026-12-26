@@ -1,3 +1,5 @@
+import type { VoiceSettings } from "./voice/types.js";
+
 export type VoiceMode = "dialogue" | "original";
 
 export interface AudioPreferences {
@@ -6,6 +8,7 @@ export interface AudioPreferences {
   inputDeviceId: string;
   pushToTalk: boolean;
   autoDuck: boolean;
+  duckPercent: number;
   mode: VoiceMode;
   participantVolumes: Record<string, number>;
   participantPreviousVolumes: Record<string, number>;
@@ -14,6 +17,7 @@ export interface AudioPreferences {
 
 const legacyKey = "simplewatch.audio-preferences.v1";
 const prefix = "simplewatch.audio-preferences.v2:";
+const defaultDuckPercent = 50;
 const maximumStoredLength = 32_768;
 const maximumEntries = 64;
 const accountPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -30,6 +34,7 @@ export function createDefaultAudioPreferences(): AudioPreferences {
     inputDeviceId: "",
     pushToTalk: false,
     autoDuck: false,
+    duckPercent: defaultDuckPercent,
     mode: "dialogue",
     participantVolumes: {},
     participantPreviousVolumes: {},
@@ -39,13 +44,40 @@ export function createDefaultAudioPreferences(): AudioPreferences {
 
 /** Shared by reactive updates and explicit playback-unlock gestures. */
 export function programOutputVolume(
-  preferences: Pick<AudioPreferences, "programVolume" | "autoDuck">,
+  preferences: Pick<
+    AudioPreferences,
+    "programVolume" | "autoDuck" | "duckPercent"
+  >,
   anyoneSpeaking: boolean,
 ): number {
   const level = Number.isFinite(preferences.programVolume)
     ? clamp(preferences.programVolume, 100) / 100
     : 1;
-  return level * (preferences.autoDuck && anyoneSpeaking ? 0.4 : 1);
+  if (!preferences.autoDuck || !anyoneSpeaking) return level;
+  const reduction = Number.isFinite(preferences.duckPercent)
+    ? clamp(preferences.duckPercent, 100)
+    : defaultDuckPercent;
+  return level * ((100 - reduction) / 100);
+}
+
+/** Only change local output; playback position and transport belong to sync. */
+export function applyProgramOutput(
+  video: Pick<HTMLMediaElement, "volume" | "muted">,
+  { level, priming }: { level: number; priming: boolean },
+): void {
+  // Muting a paused-frame decode is temporary and must not override the
+  // listener's mute. Use muted as well as volume for mobile playback.
+  const muted = priming || level === 0;
+  if (muted && !video.muted) video.muted = true;
+  if (video.volume !== level) {
+    try {
+      video.volume = level;
+    } catch {
+      // Locked-volume browsers still expose mute. The program bus handles
+      // intermediate levels after its user gesture has unlocked Web Audio.
+    }
+  }
+  if (!muted && video.muted) video.muted = false;
 }
 
 export function audioPreferencesKey(accountId: string): string | null {
@@ -197,6 +229,24 @@ export function getMicrophoneGain(
   return preferences.microphoneGains[deviceId] ?? 100;
 }
 
+/** Program-only controls must never reschedule voice or microphone gains. */
+export function voiceMixSettings(
+  preferences: AudioPreferences,
+  transientVolumes: Readonly<Record<string, number>>,
+  activeDeviceId: string,
+): VoiceSettings {
+  return {
+    masterVolume: preferences.callVolume,
+    participantVolumes: {
+      ...preferences.participantVolumes,
+      ...transientVolumes,
+    },
+    microphoneGain: getMicrophoneGain(preferences, activeDeviceId),
+    inputDeviceId: preferences.inputDeviceId,
+    mode: preferences.mode,
+  };
+}
+
 export function isRememberableMicrophoneDevice(deviceId: string): boolean {
   return (
     validDeviceKey(deviceId) &&
@@ -271,8 +321,13 @@ function decodeStoredPreferences(
       !hasOnlyKeys(envelope, ["version", "preferences"])
     )
       return null;
-    if (envelope.version !== 2) return null;
-    return validatePreferences(envelope.preferences);
+    if (envelope.version !== 2 || !isRecord(envelope.preferences)) return null;
+    // Earlier v2 records only stored the switch. Default the new field alone
+    // so missing required fields and unexpected keys are still rejected.
+    return validatePreferences({
+      duckPercent: defaultDuckPercent,
+      ...envelope.preferences,
+    });
   } catch {
     return null;
   }
@@ -287,6 +342,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
       "inputDeviceId",
       "pushToTalk",
       "autoDuck",
+      "duckPercent",
       "mode",
       "participantVolumes",
       "participantPreviousVolumes",
@@ -301,6 +357,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     (value.inputDeviceId !== "" && !validDeviceKey(value.inputDeviceId)) ||
     typeof value.pushToTalk !== "boolean" ||
     typeof value.autoDuck !== "boolean" ||
+    !isFiniteNumber(value.duckPercent) ||
     (value.mode !== "dialogue" && value.mode !== "original")
   )
     return null;
@@ -327,6 +384,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     inputDeviceId: value.inputDeviceId,
     pushToTalk: value.pushToTalk,
     autoDuck: value.autoDuck,
+    duckPercent: clamp(value.duckPercent, 100),
     mode: value.mode,
     participantVolumes,
     participantPreviousVolumes,

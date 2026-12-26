@@ -4,6 +4,7 @@ import {
   test,
   type Browser,
   type BrowserContext,
+  type Locator,
   type Page,
 } from "@playwright/test";
 import { installStableMicrophones } from "./capture-fixture.js";
@@ -167,7 +168,7 @@ async function login(page: Page, username: string) {
         ? "player-host-test-password-24-characters"
         : "player-viewer-test-password-24-characters",
     );
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
 }
 
 async function createRoom(page: Page): Promise<string> {
@@ -179,8 +180,11 @@ async function createRoom(page: Page): Promise<string> {
   const create = page.getByRole("button", { name: /开启放映室/ });
   await expect(create.or(close)).toBeVisible();
   if (await close.isVisible()) {
-    page.once("dialog", (dialog) => dialog.accept());
     await close.click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "关闭放映室", exact: true })
+      .click();
     await expect(create).toBeVisible();
   }
   await create.click();
@@ -199,8 +203,11 @@ async function createRoom(page: Page): Promise<string> {
 async function closeRoom(page: Page) {
   const close = page.getByRole("button", { name: "关闭房间", exact: true });
   if (await close.isVisible()) {
-    page.once("dialog", (dialog) => dialog.accept());
     await close.click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "关闭放映室", exact: true })
+      .click();
     await expect(page).toHaveURL(/\/admin$/);
   }
 }
@@ -435,7 +442,7 @@ async function microphoneDeviceEvidence(page: Page) {
 async function enableVoiceOutput(page: Page) {
   const button = page
     .locator(".voice-panel__desktop")
-    .getByRole("button", { name: /^(启用|恢复)语音声音$/ });
+    .getByRole("button", { name: /^(启用|恢复)语音收听$/ });
   if (await button.isVisible()) await button.click();
 }
 
@@ -546,6 +553,59 @@ async function slider(
   for (let index = 0; index < difference; index += 1)
     await control.press(value > maximum / 2 ? "ArrowLeft" : "ArrowRight");
   await expect(control).toHaveValue(String(value));
+}
+
+function duckingControls(panel: Locator) {
+  return {
+    toggle: panel.getByRole("checkbox", {
+      name: "有人发言时自动压低节目",
+      exact: true,
+    }),
+    slider: panel.getByRole("slider", {
+      name: "节目压低幅度",
+      exact: true,
+    }),
+    input: panel.getByRole("textbox", {
+      name: "精确设置节目压低幅度百分比",
+      exact: true,
+    }),
+  };
+}
+
+async function expectAlignedFaders(panel: Locator) {
+  const faders = panel.locator(
+    ":is(.voice-panel__master, .voice-panel__self, .voice-panel__channel) > .voice-level",
+  );
+  // This fixture contains the viewer and exactly one other member.
+  await expect(faders).toHaveCount(3);
+  const positions = await faders.evaluateAll((rows) =>
+    rows.map((row) => {
+      const track = row.querySelector(".voice-level__track");
+      const input = row.querySelector(".voice-level__readout input");
+      if (!track || !input) throw new Error("Missing track or percentage");
+      const rail = track.getBoundingClientRect();
+      const field = input.getBoundingClientRect();
+      const style = getComputedStyle(input);
+      if (!rail.width || !field.width || style.textAlign !== "right")
+        throw new Error("Expected visible track and right-aligned percentage");
+      return {
+        left: rail.left,
+        right: rail.right,
+        fieldRight: field.right,
+        digitRight:
+          field.right -
+          parseFloat(style.borderRightWidth) -
+          parseFloat(style.paddingRight),
+      };
+    }),
+  );
+  for (const edge of ["left", "right", "fieldRight", "digitRight"] as const) {
+    const values = positions.map((position) => position[edge]);
+    expect(
+      Math.max(...values) - Math.min(...values),
+      `${edge}: ${JSON.stringify(positions)}`,
+    ).toBeLessThanOrEqual(1);
+  }
 }
 
 test("five authenticated seats auto-join receive-only, then publish exactly one microphone and cleanly leave", async ({
@@ -690,6 +750,24 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     ).toBeVisible();
     await slider(viewer.page, "语音总音量", 0, 100);
     await slider(viewer.page, "Host 收听音量", 500, 500);
+    const desktop = viewer.page.locator(".voice-panel__desktop");
+    await expectAlignedFaders(desktop);
+    const options = desktop.getByText("声音与设备选项", { exact: true });
+    await options.click();
+    const duck = duckingControls(desktop);
+    await expect(duck.toggle).not.toBeChecked();
+    await expect(duck.slider).toHaveCount(0);
+    await expect(duck.input).toHaveCount(0);
+    await duck.toggle.check();
+    await expect(duck.slider).toBeVisible();
+    await expect(duck.slider).toHaveAttribute("min", "0");
+    await expect(duck.slider).toHaveAttribute("max", "100");
+    await expect(duck.slider).toHaveValue("50");
+    await expect(duck.input).toHaveValue("50");
+    await duck.slider.fill("63");
+    await expect(duck.input).toHaveValue("63");
+    await options.click();
+    expect(await captureCount(viewer.page)).toBe(0);
     const microphoneGain = viewer.page
       .locator(".voice-panel__desktop")
       .getByRole("slider", { name: "我的麦克风发送增益", exact: true });
@@ -760,6 +838,10 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     ).toHaveValue("500");
     expect(await captureCount(viewer.page)).toBe(0);
     const restoredDevices = await microphoneDeviceEvidence(viewer.page);
+    await options.click();
+    await expect(duck.toggle).toBeChecked();
+    await expect(duck.slider).toHaveValue("63");
+    await options.click();
     expect(restoredDevices.selectedInputAvailable).toBe(true);
     await testInfo.attach("microphone-device-after-refresh", {
       body: JSON.stringify(restoredDevices),
@@ -805,6 +887,7 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     await expect(
       drawer.getByRole("slider", { name: "Host 收听音量", exact: true }),
     ).toHaveValue("500");
+    await expectAlignedFaders(drawer);
     expect(
       await second.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -814,9 +897,72 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
       path: testInfo.outputPath("voice-mobile.png"),
       fullPage: true,
     });
+    await expect(
+      drawer.getByRole("button", { name: "收起语音设置" }),
+    ).toBeFocused();
+    await expect.poll(() => liveCaptureCount(second)).toBe(0);
+    await drawer
+      .getByRole("button", { name: "打开麦克风", exact: true })
+      .click();
+    const stop = drawer.getByRole("button", {
+      name: "关闭麦克风",
+      exact: true,
+    });
+    await expect(stop).toBeVisible();
+    await expect.poll(() => liveCaptureCount(second)).toBeGreaterThan(0);
+    const body = drawer.locator(".voice-panel__sheet-scroll");
+    await body.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await expect(stop).toBeInViewport({ ratio: 1 });
+    await stop.click();
+    await expect.poll(() => liveCaptureCount(second)).toBe(0);
+    await drawer.getByText("声音与设备选项", { exact: true }).click();
+    const mobileDuck = duckingControls(drawer);
+    await expect(mobileDuck.toggle).toBeChecked();
+    await expect(mobileDuck.slider).toHaveValue("63");
+    await mobileDuck.input.fill("73");
+    await mobileDuck.input.press("Enter");
+    await expect(mobileDuck.slider).toHaveValue("73");
+    await mobileDuck.toggle.uncheck();
+    await expect(mobileDuck.slider).toHaveCount(0);
+    await expect(mobileDuck.input).toHaveCount(0);
+    await mobileDuck.toggle.check();
+    await expect(mobileDuck.slider).toHaveValue("73");
     await second.getByRole("button", { name: "收起语音设置" }).click();
     await expect(drawer).not.toBeVisible();
+    await expect(
+      second.getByRole("button", { name: /同场声音/ }),
+    ).toBeFocused();
+    await viewer.page.getByRole("link", { name: "设置", exact: true }).click();
+    const settings = duckingControls(
+      viewer.page.locator(".sound-channel--listen"),
+    );
+    await expect(settings.toggle).toBeChecked();
+    await expect(settings.slider).toHaveValue("73");
+    await viewer.page.reload();
+    await expect(settings.slider).toHaveValue("73");
+    await settings.slider.fill("42");
+    await expect(settings.input).toHaveValue("42");
+    expect(await captureCount(viewer.page)).toBe(0);
     await closeRoom(host.page);
+    await second.close();
+    await viewer.page.getByRole("link", { name: "SimpleWatch 门厅" }).click();
+    await viewer.page.getByRole("button", { name: "退出账户" }).click();
+    await expect(viewer.page.getByLabel("账户名称")).toBeVisible();
+    await login(viewer.page, "Simple");
+    await viewer.page.getByRole("link", { name: "声音与设备" }).click();
+    await expect(settings.toggle).toBeChecked();
+    await expect(settings.slider).toHaveValue("42");
+    await settings.toggle.uncheck();
+    await expect(settings.slider).toHaveCount(0);
+    await expect(settings.input).toHaveCount(0);
+    await viewer.page.reload();
+    await expect(settings.toggle).not.toBeChecked();
+    await expect(settings.slider).toHaveCount(0);
+    await settings.toggle.check();
+    await expect(settings.slider).toHaveValue("42");
+    await expect(
+      viewer.page.getByRole("slider", { name: "语音总音量", exact: true }),
+    ).toHaveValue("0");
   } finally {
     await testInfo.attach("microphone-device-before-cleanup", {
       body: JSON.stringify(await microphoneDeviceEvidence(viewer.page)),

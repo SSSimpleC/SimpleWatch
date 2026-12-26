@@ -1,10 +1,20 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import {
+  type FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { Link, useNavigate } from "react-router";
+import { CinemaLight, type LightTone } from "../components/CinemaLight.js";
+import { Brand, Icon } from "../components/Prism.js";
+import "./admission.css";
 
 import {
   api,
   ApiError,
+  openScreenRequest,
   type AccountDestination,
   type AccountSession,
 } from "../api.js";
@@ -25,9 +35,20 @@ export function HomePage() {
     null,
   );
   const [checking, setChecking] = useState(true);
+  const [connectionFailed, setConnectionFailed] = useState(false);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [takingOver, setTakingOver] = useState(false);
   const [message, setMessage] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [invalidCredentials, setInvalidCredentials] = useState(false);
+  const [capsLock, setCapsLock] = useState(false);
+  const [lobbyState, setLobbyState] = useState<
+    "listening" | "reconnecting" | "closed"
+  >("listening");
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [tone, setTone] = useState<LightTone>("tide");
+  const [paused, setPaused] = useState(false);
   const sourceRef = useRef<EventSource | null>(null);
   const mountedRef = useRef(true);
   const takeoverOperationRef = useRef(0);
@@ -43,7 +64,18 @@ export function HomePage() {
   useEffect(() => {
     takeoverOperationRef.current += 1;
     setTakingOver(false);
+    setShowPassword(false);
+    setCapsLock(false);
   }, [account?.id]);
+
+  useEffect(() => {
+    if (!showPassword) return;
+    const hide = () => {
+      if (document.hidden) setShowPassword(false);
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, [showPassword]);
 
   function acceptSession(session: AccountSession) {
     if (session.account.role !== "host") purgeAdminQueries(queryClient);
@@ -67,51 +99,110 @@ export function HomePage() {
   useEffect(() => {
     let active = true;
     const generation = currentSessionGeneration();
-    const abort = new AbortController();
-    void api<AccountSession>("/api/v1/auth/session", { signal: abort.signal })
+    const request = openScreenRequest<AccountSession>("/api/v1/auth/session");
+    void request.response
       .then((session) => {
-        if (active && generation === currentSessionGeneration())
-          acceptSession(session);
+        if (!active || generation !== currentSessionGeneration()) return;
+        if (session) acceptSession(session);
+        else clear();
       })
-      .catch(() => {
-        if (active && generation === currentSessionGeneration()) clear();
+      .catch((error: unknown) => {
+        if (!active || generation !== currentSessionGeneration()) return;
+        if (error instanceof ApiError && error.status === 401) clear();
+        else setConnectionFailed(true);
       })
       .finally(() => {
         if (active) setChecking(false);
       });
     return () => {
       active = false;
-      abort.abort();
+      request.cancel();
     };
-  }, []);
+  }, [connectionAttempt]);
 
   useEffect(() => {
     sourceRef.current?.close();
     sourceRef.current = null;
-    if (!account || destination?.state !== "waiting") return;
+    if (!account || destination?.state !== "waiting" || submitting || checking)
+      return;
     const source = new EventSource("/api/v1/lobby/events", {
       withCredentials: true,
     });
     sourceRef.current = source;
+    const generation = currentSessionGeneration();
+    let open = true;
+    const valid = () =>
+      open &&
+      sourceRef.current === source &&
+      generation === currentSessionGeneration() &&
+      useSession.getState().account?.id === account.id;
+    source.onopen = () => {
+      if (valid()) setLobbyState("listening");
+    };
+    const disconnect = () => {
+      open = false;
+      source.close();
+      setLobbyState("closed");
+    };
+    source.onerror = () => {
+      if (!valid()) return;
+      if (source.readyState === EventSource.CLOSED) disconnect();
+      else setLobbyState("reconnecting");
+    };
+    // Only a waiting viewer needs to parse these events. Keep the schemas
+    // out of the login path and reject late updates after a session change.
+    let messageSequence = 0;
     source.addEventListener("room-state", (event) => {
-      const next = JSON.parse(
-        (event as MessageEvent<string>).data,
-      ) as AccountDestination;
-      setDestination(next);
-      routeDestination(next);
+      if (!valid()) return;
+      const current = ++messageSequence;
+      void import("@simplewatch/contracts")
+        .then(({ accountRoomEntrySchema }) => {
+          if (!valid() || current !== messageSequence) return;
+          const next = accountRoomEntrySchema.parse(
+            JSON.parse((event as MessageEvent<string>).data),
+          );
+          if (next.state === "admin") return disconnect();
+          setLobbyState("listening");
+          setDestination(next);
+          routeDestination(next);
+        })
+        .catch(() => {
+          if (valid() && current === messageSequence) disconnect();
+        });
     });
     source.addEventListener("session-expired", () => {
+      if (!valid()) return;
+      open = false;
       source.close();
       clear();
       setDestination(null);
       setMessage("登录已过期，请重新验证账户");
     });
-    return () => source.close();
-  }, [account?.id, destination?.state]);
+    return () => {
+      open = false;
+      source.close();
+    };
+  }, [account?.id, destination?.state, submitting, checking]);
+
+  function reconnect() {
+    sourceRef.current?.close();
+    sourceRef.current = null;
+    setMessage("");
+    setDestination(null);
+    setLobbyState("listening");
+    setConnectionFailed(false);
+    setChecking(true);
+    setConnectionAttempt((value) => value + 1);
+  }
 
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submitting) return;
     const form = event.currentTarget;
+    setShowPassword(false);
+    setInvalidCredentials(false);
+    setCapsLock(false);
+    setLobbyState("listening");
     setSubmitting(true);
     setMessage("");
     const data = new FormData(form);
@@ -119,15 +210,26 @@ export function HomePage() {
     try {
       const session = await api<AccountSession>("/api/v1/auth/login", {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           username: data.get("username"),
           password: data.get("password"),
         }),
       });
       form.reset();
-      if (generation === currentSessionGeneration()) acceptSession(session);
+      if (generation === currentSessionGeneration() && mountedRef.current)
+        acceptSession(session);
     } catch (error) {
-      setMessage(error instanceof ApiError ? error.message : "登录失败");
+      if (generation === currentSessionGeneration() && mountedRef.current) {
+        setInvalidCredentials(
+          error instanceof ApiError && error.status === 401,
+        );
+        setMessage(
+          error instanceof ApiError && error.status < 500
+            ? error.message
+            : "暂时无法连接放映室，请稍后重试。",
+        );
+      }
     } finally {
       setSubmitting(false);
       setChecking(false);
@@ -169,12 +271,15 @@ export function HomePage() {
     // An in-flight takeover may finish server-side, but must not navigate away
     // while the user's subsequent logout is being completed.
     takeoverOperationRef.current += 1;
+    sourceRef.current?.close();
+    sourceRef.current = null;
     setTakingOver(false);
     setSubmitting(true);
     setMessage("");
     try {
       await logoutAccount(queryClient);
       setDestination(null);
+      setLobbyState("listening");
     } catch (error) {
       setMessage(
         error instanceof Error
@@ -186,112 +291,342 @@ export function HomePage() {
     }
   }
 
-  const waitingCopy = destination
-    ? waitingText(destination)
-    : { title: "正在核验", body: "请稍候。" };
+  const waitingCopy = destination ? waitingText(destination) : null;
+  const waiting = !!(account && destination && waitingCopy);
+  const queued =
+    destination?.state === "waiting" && destination.reason === "room-full";
+  const listening =
+    destination?.state === "waiting" &&
+    (destination.reason === "no-room" || queued);
   return (
-    <main className="landing auth-landing">
-      <div className="grain" aria-hidden="true" />
-      <header className="masthead">
-        <span className="brand-mark">SW / PRIVATE SCREENING</span>
-        <span className="security-stamp">SECURE SEAT ACCESS</span>
+    <main className="entry" data-tone={tone}>
+      <CinemaLight paused={paused || helpOpen} tone={tone} />
+      <header className="entry-top">
+        <Brand />
+        <button
+          className="entry-help"
+          type="button"
+          aria-haspopup="dialog"
+          onClick={(event) => {
+            event.currentTarget.focus({ preventScroll: true });
+            setShowPassword(false);
+            setHelpOpen(true);
+          }}
+        >
+          <Icon name="help" size={19} />
+          <span>帮助</span>
+        </button>
       </header>
-      <section className="auth-stage">
-        <div className="auth-intro">
-          <p className="eyebrow">PRIVATE SYNCHRONIZED SCREENING</p>
-          <h1>
-            入场凭证，
-            <br />
-            <em>就是你的座位。</em>
-          </h1>
-          <p className="lede">
-            固定账户对应固定席位。登录后，影片、直播与通话会在房间开放时自动接通。
-          </p>
-        </div>
-
+      <div className="entry-stage">
         {checking ? (
-          <section className="ticket-card waiting-card" aria-live="polite">
-            <span className="ticket-number">VERIFYING</span>
-            <h2>正在核验上次入场记录</h2>
-            <div className="waiting-pulse" aria-hidden="true" />
+          <section className="entry-loading" role="status">
+            <ReelPulse />
+            <span>正在连接放映室…</span>
           </section>
-        ) : account && destination ? (
-          <section className="ticket-card waiting-card" aria-live="polite">
-            <span className="ticket-number">SEAT / {account.username}</span>
-            <h2>{waitingCopy.title}</h2>
-            <p>{waitingCopy.body}</p>
-            {destination.state === "waiting" && destination.position && (
-              <strong className="queue-number">
-                等待序号 {destination.position}
-              </strong>
+        ) : connectionFailed ? (
+          <section className="entry-form entry-lobby" role="alert">
+            <h1>暂时无法连接</h1>
+            <p>请检查网络，或查看连接诊断。</p>
+            <button
+              type="button"
+              className="button-primary entry-submit"
+              onClick={reconnect}
+            >
+              <Icon name="refresh" size={19} />
+              重新连接
+            </button>
+            <div className="entry-lobby-actions">
+              <Link to="/diagnostics">
+                <Icon name="activity" size={19} />
+                连接诊断
+              </Link>
+            </div>
+          </section>
+        ) : waiting ? (
+          <section
+            className="entry-form entry-lobby"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <div className="entry-account">
+              <span>{account.username.slice(0, 1).toUpperCase()}</span>
+              {account.username}
+            </div>
+            <h1>{waitingCopy.title}</h1>
+            <p>
+              {destination.state === "waiting" && lobbyState === "closed"
+                ? "候场连接已断开，请重新连接以确认席位。"
+                : waitingCopy.body}
+            </p>
+            {destination.state === "waiting" && lobbyState === "closed" && (
+              <button
+                type="button"
+                className="button-primary entry-submit"
+                disabled={submitting}
+                onClick={reconnect}
+              >
+                <Icon name="refresh" size={19} />
+                重新连接
+              </button>
+            )}
+            {listening && lobbyState !== "closed" && (
+              <div
+                className="entry-queue"
+                data-offline={lobbyState === "reconnecting" || undefined}
+              >
+                {lobbyState === "reconnecting" ? (
+                  <Icon name="refresh" size={19} />
+                ) : (
+                  <ReelPulse />
+                )}
+                <span>
+                  {lobbyState === "reconnecting"
+                    ? "连接中断，正在重连…"
+                    : queued && destination.position
+                      ? `等待序号 ${destination.position}`
+                      : "正在候场"}
+                </span>
+              </div>
             )}
             {destination.state === "taken-over" && (
               <button
                 type="button"
+                className="button-primary entry-submit"
                 disabled={takingOver || submitting}
                 onClick={() => void takeover()}
               >
-                在本设备接管席位
+                {takingOver ? "正在接管…" : "在本设备接管席位"}{" "}
+                <Icon name="arrow-right" size={21} />
               </button>
             )}
-            <button
-              className="text-button"
-              type="button"
-              disabled={submitting}
-              onClick={() => void logout()}
-            >
-              退出账户
-            </button>
-            <output>{message}</output>
+            <div className="entry-lobby-actions">
+              <Link to="/settings">
+                <Icon name="headphones" size={18} />
+                声音与设备
+              </Link>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void logout()}
+              >
+                <Icon name="logout" size={18} />
+                退出账户
+              </button>
+            </div>
+            {message && <output className="entry-error">{message}</output>}
           </section>
         ) : (
-          <form className="ticket-card login-ticket" onSubmit={login}>
-            <span className="ticket-number">ADMIT ONE / ACCOUNT REQUIRED</span>
-            <h2>验证观影席</h2>
-            <label>
-              账户名称
-              <input
-                name="username"
-                required
-                maxLength={64}
-                autoComplete="username"
-                autoCapitalize="none"
-                spellCheck={false}
-                autoFocus
-              />
-            </label>
-            <label>
-              账户密码
-              <input
-                name="password"
-                type="password"
-                required
-                maxLength={128}
-                autoComplete="current-password"
-              />
-            </label>
-            <button type="submit" disabled={submitting}>
-              {submitting ? "正在核验…" : "凭证入场 →"}
+          <form
+            className="entry-form"
+            onSubmit={(event) => void login(event)}
+            aria-labelledby="admission-title"
+            onInput={() => {
+              if (invalidCredentials) {
+                setInvalidCredentials(false);
+                setMessage("");
+              }
+            }}
+          >
+            <h1 id="admission-title">登录放映室</h1>
+            <div className="entry-fields">
+              <div className="entry-field">
+                <Icon name="user" size={21} />
+                <input
+                  id="sw-account"
+                  name="username"
+                  required
+                  maxLength={64}
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder=" "
+                  aria-invalid={invalidCredentials || undefined}
+                  aria-describedby={
+                    invalidCredentials ? "entry-feedback" : undefined
+                  }
+                />
+                <label htmlFor="sw-account">账户名称</label>
+              </div>
+              <div className="entry-field">
+                <Icon name="lock" size={21} />
+                <input
+                  id="sw-password"
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  required
+                  maxLength={128}
+                  autoComplete="current-password"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder=" "
+                  aria-invalid={invalidCredentials || undefined}
+                  aria-describedby={
+                    invalidCredentials ? "entry-feedback" : undefined
+                  }
+                  onKeyUp={(event) =>
+                    setCapsLock(event.getModifierState("CapsLock"))
+                  }
+                  onBlur={() => setCapsLock(false)}
+                />
+                <label htmlFor="sw-password">账户密码</label>
+                <button
+                  className="entry-reveal"
+                  type="button"
+                  aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                  onClick={() => setShowPassword((value) => !value)}
+                >
+                  <Icon name={showPassword ? "eye-off" : "eye"} size={21} />
+                </button>
+              </div>
+            </div>
+            {capsLock && (
+              <p className="entry-caps" role="status">
+                大写锁定已开启
+              </p>
+            )}
+            {message && (
+              <output id="entry-feedback" className="entry-error" role="alert">
+                <Icon name="alert" size={18} />
+                {message}
+              </output>
+            )}
+            <button
+              type="submit"
+              className="entry-submit button-primary"
+              aria-busy={submitting}
+              disabled={submitting}
+            >
+              {submitting ? (
+                <>
+                  <ReelPulse />
+                  正在登录
+                </>
+              ) : (
+                <>
+                  进入放映室
+                  <Icon name="arrow-right" size={21} />
+                </>
+              )}
             </button>
-            <output aria-live="polite">{message}</output>
-            <small>会话闲置 7 日失效，连续使用最长 30 日后重新验证。</small>
           </form>
         )}
-      </section>
-      <footer className="landing-footer">
-        <span>固定账户</span>
-        <span>最多 5 席</span>
-        <span>端到端会话鉴权</span>
-      </footer>
+      </div>
+      <div className="entry-dock glass" role="group" aria-label="背景光效">
+        <button
+          type="button"
+          className="entry-toggle"
+          aria-label={paused ? "继续背景动画" : "暂停背景动画"}
+          title={paused ? "继续背景动画" : "暂停背景动画"}
+          onClick={() => setPaused((value) => !value)}
+        >
+          <Icon name={paused ? "play" : "pause"} size={17} />
+        </button>
+        {tones.map(([key, label]) => (
+          <button
+            type="button"
+            key={key}
+            title={label}
+            aria-label={label}
+            aria-pressed={tone === key}
+            data-swatch={key}
+            onClick={() => setTone(key)}
+          >
+            <i />
+          </button>
+        ))}
+      </div>
+      {helpOpen && <AdmissionHelp onClose={() => setHelpOpen(false)} />}
     </main>
+  );
+}
+
+const tones = [
+  ["tide", "潮汐蓝"],
+  ["iris", "鸢尾紫"],
+  ["ember", "晚霞橙"],
+] as const;
+function ReelPulse() {
+  return (
+    <span className="entry-pulse" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+}
+
+function AdmissionHelp({ onClose }: { onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      className="entry-guide glass"
+      ref={ref}
+      aria-labelledby="entry-guide-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="entry-guide__body">
+        <header>
+          <h2 id="entry-guide-title">观影帮助</h2>
+          <button
+            className="icon-button"
+            type="button"
+            onClick={onClose}
+            aria-label="关闭帮助"
+          >
+            <Icon name="x" size={18} />
+          </button>
+        </header>
+        <div>
+          <Icon name="user" />
+          <section>
+            <h3>如何登录？</h3>
+            <p>使用主持人分配的账户和密码。忘记密码时，请联系主持人重置。</p>
+          </section>
+        </div>
+        <div>
+          <Icon name="film" />
+          <section>
+            <h3>怎样加入放映？</h3>
+            <p>
+              登录后会自动进入已开放的房间。若尚未开场或暂时满员，留在候场页即可。
+            </p>
+          </section>
+        </div>
+        <div>
+          <Icon name="headphones" />
+          <section>
+            <h3>听不到声音？</h3>
+            <p>按页面提示启用声音，并检查设备音量。进房时麦克风默认关闭。</p>
+          </section>
+        </div>
+        <Link className="button-quiet" to="/diagnostics">
+          <Icon name="activity" size={19} />
+          连接诊断
+          <Icon name="chevron-right" size={16} />
+        </Link>
+      </div>
+    </dialog>
   );
 }
 
 function waitingText(destination: AccountDestination) {
   if (destination.state === "taken-over") {
     return {
-      title: "席位正在另一台设备使用",
-      body: "你仍保持登录。需要在这里观看时，请主动接管席位。",
+      title: "正在其他设备观看",
+      body: "接管后，另一台设备将停止播放和通话。",
     };
   }
   if (destination.state !== "waiting") {
@@ -300,7 +635,7 @@ function waitingText(destination: AccountDestination) {
   if (destination.reason === "room-full") {
     return {
       title: "当前五席已满",
-      body: "有席位释放后，本页面会自动为你入场。",
+      body: "有空位时，你会按排队顺序自动入场。",
     };
   }
   if (destination.reason === "removed") {
@@ -317,6 +652,6 @@ function waitingText(destination: AccountDestination) {
   }
   return {
     title: "放映室尚未开放",
-    body: "保持此页即可；Host 开房后会自动入场。",
+    body: "主持人开场后，你会自动进入房间。",
   };
 }

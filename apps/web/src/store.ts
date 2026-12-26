@@ -5,11 +5,11 @@ interface SessionState {
   adminCsrf: string | null;
   roomCsrf: string | null;
   memberId: string | null;
-  setAdminCsrf(value: string | null): void;
+  setAdminCsrf(this: void, value: string | null): void;
   setRoomCsrf(this: void, value: string | null): void;
   setMemberId(this: void, value: string | null): void;
   setAccount(this: void, value: SessionState["account"]): void;
-  clear(): void;
+  clear(this: void): void;
 }
 
 export const useSession = create<SessionState>((set) => ({

@@ -16,10 +16,11 @@ import sys
 import time
 
 BASELINE = Path("/opt/simplewatch/releases/20260801-120900-crossmount-86930ec")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261023-player-961e5f022858/ops/compose.player.json")
-OLD_IMAGE = "sha256:1225dd27251152b47cc368dc5c087c6974f016bd1fe6cb2b9463fde55d06e3b8"
+PLAYER_PAIR = Path("/opt/simplewatch/releases/20261023-player-961e5f022858/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261029-voice-f6f70839b872/ops/compose.player.json")
+OLD_IMAGE = "sha256:3d1e86378caebe5bd0a7e2c77a107930c1b028b71e977abc6af99b2007e371ec"
 release = Path(sys.argv[1]).resolve()
-if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261029-voice-[0-9a-f]{12}", release.name):
+if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261227-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
 source = release / "source"
 ops = release / "ops"
@@ -116,7 +117,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server"), "-f", str(BASELINE / "infra/compose/compose.server-ip.yaml"), "-f", str(PREVIOUS_PAIR)]
+compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server"), "-f", str(BASELINE / "infra/compose/compose.server-ip.yaml"), "-f", str(PLAYER_PAIR), "-f", str(PREVIOUS_PAIR)]
 override = ops / "compose.player.json"
 save(override.name, {"services": {"app": {"image": image}, "worker": {"image": image}}})
 candidate = compose + ["-f", str(override)]
@@ -142,7 +143,10 @@ assert not backup.execute("PRAGMA foreign_key_check").fetchall()
 backup.close()
 db.close()
 before_inventory = inventory()
+previous = before
 before = preflight()
+if before["containers"] != previous["containers"] or before["migrations"] != expected_migrations:
+    raise RuntimeError("Containers or schema changed during candidate verification")
 save("before.json", before)
 save("inventory-before.json", before_inventory)
 

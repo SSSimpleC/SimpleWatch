@@ -590,6 +590,26 @@ describe("voice session privacy and lifetime", () => {
 });
 
 describe("push-to-talk", () => {
+  it("always releases Space even when a different control already consumed keyup", async () => {
+    const session = createSession();
+    await session.connect();
+    await session.openMicrophone(true);
+    session.setPushToTalkPressed(true);
+    await flush();
+    expect(session.getState().microphone).toBe("transmitting");
+
+    const release = Object.assign(new Event("keyup", { cancelable: true }), {
+      code: "Space",
+      shiftKey: true,
+      isComposing: true,
+    });
+    release.preventDefault();
+    browser.window.dispatchEvent(release);
+    await flush();
+    expect(session.getState().microphone).toBe("armed");
+    expect(FakeLocalAudioTrack.instances[0]?.isMuted).toBe(true);
+  });
+
   it("requires explicit arming; release mutes without reacquiring, blur fully stops capture", async () => {
     const session = createSession();
     await session.connect();
@@ -633,6 +653,103 @@ describe("push-to-talk", () => {
     expect(session.getState().microphone).toBe("armed");
     expect(FakeAudioContext.instances[0]?.gains[3]?.gain.value).toBe(0);
     expect(track.isMuted).toBe(true);
+  });
+});
+
+describe("active speakers and program ducking", () => {
+  async function speakingRoom() {
+    const onSpeakers = vi.fn();
+    const session = createSession({ onSpeakers });
+    await session.connect();
+    const room = FakeRoom.instances[0]!;
+    const publication = { trackSid: "voice-a", isMuted: false };
+    const remote = {
+      identity: `v2:${otherId}:${deviceId}:1`,
+      audioTrackPublications: new Map([[publication.trackSid, publication]]),
+    };
+    const track = { kind: "audio", mediaStreamTrack: new FakeMediaTrack() };
+    room.remoteParticipants.set(remote.identity, remote);
+    room.emit("trackSubscribed", track, publication, remote);
+    room.emit("activeSpeakersChanged", [remote]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId]);
+    return { session, room, onSpeakers, remote, track, publication };
+  }
+
+  it.each([
+    "reconnecting",
+    "signalReconnecting",
+    "disconnected",
+    "participantDisconnected",
+    "trackMuted",
+    "trackUnsubscribed",
+    "roster",
+  ])(
+    "clears speech immediately on %s, ignoring stale reports",
+    async (event) => {
+      const { room, session, onSpeakers, remote, track, publication } =
+        await speakingRoom();
+      if (event === "roster") session.updateMembers([]);
+      else if (event === "trackMuted") {
+        publication.isMuted = true;
+        room.emit(event, publication, remote);
+      } else if (event === "trackUnsubscribed") {
+        room.emit(event, track, publication, remote);
+      } else room.emit(event, remote);
+      expect(onSpeakers).toHaveBeenLastCalledWith([]);
+      room.emit("activeSpeakersChanged", [remote]);
+      expect(onSpeakers).toHaveBeenLastCalledWith([]);
+      expect(session.getState().participants.some((p) => p.speaking)).toBe(
+        false,
+      );
+    },
+  );
+
+  it("releases an ended track on the existing meter tick without a final report", async () => {
+    const { track, onSpeakers } = await speakingRoom();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(onSpeakers).toHaveBeenCalledOnce();
+    track.mediaStreamTrack.stop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+  });
+
+  it("waits for fresh speech after reconnect and tracks normal silence again", async () => {
+    const { room, remote, onSpeakers } = await speakingRoom();
+    room.emit("reconnecting");
+    room.emit("reconnected");
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+    room.emit("activeSpeakersChanged", [remote]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId]);
+    room.emit("activeSpeakersChanged", []);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+  });
+
+  it("keeps the other active speaker and releases local speech on PTT up", async () => {
+    const { room, session, remote, onSpeakers } = await speakingRoom();
+    await session.openMicrophone(true);
+    session.setPushToTalkPressed(true);
+    await flush();
+    const local = { identity: memberId };
+    room.emit("activeSpeakersChanged", [remote, local]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId, memberId]);
+    room.emit("participantDisconnected", remote);
+    expect(onSpeakers).toHaveBeenLastCalledWith([memberId]);
+    session.setPushToTalkPressed(false);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+    room.emit("activeSpeakersChanged", [local]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+  });
+
+  it("ignores old track teardown after a replacement with the same SID", async () => {
+    const { room, session, onSpeakers, remote, track, publication } =
+      await speakingRoom();
+    const replacement = { ...track, mediaStreamTrack: new FakeMediaTrack() };
+    room.emit("trackSubscribed", replacement, publication, remote);
+    room.emit("trackUnsubscribed", track, publication, remote);
+    expect(session.getDiagnostics().receivedTrackCount).toBe(1);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId]);
+    room.emit("trackUnsubscribed", replacement, publication, remote);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
   });
 });
 

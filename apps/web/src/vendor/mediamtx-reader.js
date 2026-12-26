@@ -38,14 +38,16 @@ class MediaMTXWebRTCReader {
   constructor(conf) {
     this.retryPause = 2000;
     this.conf = conf;
-    this.state = 'getting_codecs';
+    this.state = 'running';
     this.restartTimeout = null;
     this.pc = null;
     this.offerData = null;
     this.sessionUrl = null;
     this.queuedCandidates = [];
     this.requestAbort = null;
-    this.#getNonAdvertisedCodecs();
+    // The program is H.264 + Opus. Avoid three short-lived peer connections
+    // probing PCM / multichannel codecs that this service never publishes.
+    this.#start();
   }
 
   /**
@@ -76,69 +78,6 @@ class MediaMTXWebRTCReader {
   /** Return the active peer connection for read-only diagnostics. */
   getPeerConnection() {
     return this.pc;
-  }
-
-  static #supportsNonAdvertisedCodec(codec, fmtp) {
-    return new Promise((resolve) => {
-      const pc = new RTCPeerConnection({ iceServers: [] });
-      const mediaType = 'audio';
-      let payloadType = '';
-
-      pc.addTransceiver(mediaType, { direction: 'recvonly' });
-      pc.createOffer()
-        .then((offer) => {
-          if (offer.sdp === undefined) {
-            throw new Error('SDP not present');
-          }
-          if (offer.sdp.includes(` ${codec}`)) { // codec is advertised, there's no need to add it manually
-            throw new Error('already present');
-          }
-
-          const sections = offer.sdp.split(`m=${mediaType}`);
-
-          const payloadTypes = sections.slice(1)
-            .map((s) => s.split('\r\n')[0].split(' ').slice(3))
-            .reduce((prev, cur) => [...prev, ...cur], []);
-          payloadType = this.#reservePayloadType(payloadTypes);
-
-          const lines = sections[1].split('\r\n');
-          lines[0] += ` ${payloadType}`;
-          lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} ${codec}`);
-          if (fmtp !== undefined) {
-            lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} ${fmtp}`);
-          }
-          sections[1] = lines.join('\r\n');
-          offer.sdp = sections.join(`m=${mediaType}`);
-          return pc.setLocalDescription(offer);
-        })
-        .then(() => (
-          pc.setRemoteDescription(new RTCSessionDescription({
-            type: 'answer',
-            sdp: 'v=0\r\n'
-            + 'o=- 6539324223450680508 0 IN IP4 0.0.0.0\r\n'
-            + 's=-\r\n'
-            + 't=0 0\r\n'
-            + 'a=fingerprint:sha-256 0D:9F:78:15:42:B5:4B:E6:E2:94:3E:5B:37:78:E1:4B:54:59:A3:36:3A:E5:05:EB:27:EE:8F:D2:2D:41:29:25\r\n'
-            + `m=${mediaType} 9 UDP/TLS/RTP/SAVPF ${payloadType}\r\n`
-            + 'c=IN IP4 0.0.0.0\r\n'
-            + 'a=ice-pwd:7c3bf4770007e7432ee4ea4d697db675\r\n'
-            + 'a=ice-ufrag:29e036dc\r\n'
-            + 'a=sendonly\r\n'
-            + 'a=rtcp-mux\r\n'
-            + `a=rtpmap:${payloadType} ${codec}\r\n`
-            + ((fmtp !== undefined) ? `a=fmtp:${payloadType} ${fmtp}\r\n` : ''),
-          }))
-        ))
-        .then(() => {
-          resolve(true);
-        })
-        .catch(() => {
-          resolve(false);
-        })
-        .finally(() => {
-          pc.close();
-        });
-    });
   }
 
   static #unquoteCredential(v) {
@@ -182,153 +121,28 @@ class MediaMTXWebRTCReader {
     return ret;
   }
 
-  static #reservePayloadType(payloadTypes) {
-    // everything is valid between 30 and 127, except for interval between 64 and 95
-    // https://chromium.googlesource.com/external/webrtc/+/refs/heads/master/call/payload_type.h#29
-    for (let i = 30; i <= 127; i++) {
-      if ((i <= 63 || i >= 96) && !payloadTypes.includes(i.toString())) {
-        const pl = i.toString();
-        payloadTypes.push(pl);
-        return pl;
+  // RFC 7587: stereo is a receive preference. sprop-stereo describes a
+  // sender; a recvonly offer must not mistake one key for the other.
+  static #editOffer(sdp) {
+    return sdp.split('\r\nm=').map((section) => {
+      if (!section.startsWith('audio ')) return section;
+      const lines = section.split('\r\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const match = /^a=rtpmap:(\d+)\s+opus\/48000\/2\s*$/i.exec(lines[i]);
+        if (!match) continue;
+        const prefix = `a=fmtp:${match[1]} `;
+        const index = lines.findIndex((line) => line.startsWith(prefix));
+        const parameters = index < 0 ? [] : lines[index].slice(prefix.length)
+          .split(';').map((p) => p.trim())
+          .filter((p) => p && !/^(stereo|maxaveragebitrate)\s*=/i.test(p));
+        // This is a ceiling for the decoder, not a claim about the source.
+        parameters.push('stereo=1', 'maxaveragebitrate=510000');
+        const fmtp = prefix + parameters.join(';');
+        if (index < 0) lines.splice(i + 1, 0, fmtp);
+        else lines[index] = fmtp;
       }
-    }
-    throw Error('unable to find a free payload type');
-  }
-
-  static #enableStereoPcmau(payloadTypes, section) {
-    const lines = section.split('\r\n');
-
-    let payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} PCMU/8000/2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} PCMA/8000/2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    return lines.join('\r\n');
-  }
-
-  static #enableMultichannelOpus(payloadTypes, section) {
-    const lines = section.split('\r\n');
-
-    let payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/3`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,2,1;num_streams=2;coupled_streams=1`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/4`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,1,2,3;num_streams=2;coupled_streams=2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/5`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,4,1,2,3;num_streams=3;coupled_streams=2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/6`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,4,1,2,3,5;num_streams=4;coupled_streams=2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/7`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,4,1,2,3,5,6;num_streams=4;coupled_streams=4`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} multiopus/48000/8`);
-    lines.splice(lines.length - 1, 0, `a=fmtp:${payloadType} channel_mapping=0,6,1,4,5,2,3,7;num_streams=5;coupled_streams=4`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    return lines.join('\r\n');
-  }
-
-  static #enableL16(payloadTypes, section) {
-    const lines = section.split('\r\n');
-
-    let payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} L16/8000/2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} L16/16000/2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    payloadType = this.#reservePayloadType(payloadTypes);
-    lines[0] += ` ${payloadType}`;
-    lines.splice(lines.length - 1, 0, `a=rtpmap:${payloadType} L16/48000/2`);
-    lines.splice(lines.length - 1, 0, `a=rtcp-fb:${payloadType} transport-cc`);
-
-    return lines.join('\r\n');
-  }
-
-  static #enableStereoOpus(section) {
-    let opusPayloadFormat = '';
-    const lines = section.split('\r\n');
-
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].startsWith('a=rtpmap:') && lines[i].toLowerCase().includes('opus/')) {
-        opusPayloadFormat = lines[i].slice('a=rtpmap:'.length).split(' ')[0];
-        break;
-      }
-    }
-
-    if (opusPayloadFormat === '') {
-      return section;
-    }
-
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].startsWith(`a=fmtp:${opusPayloadFormat} `)) {
-        if (!lines[i].includes('stereo')) {
-          lines[i] += ';stereo=1';
-        }
-        if (!lines[i].includes('sprop-stereo')) {
-          lines[i] += ';sprop-stereo=1';
-        }
-      }
-    }
-
-    return lines.join('\r\n');
-  }
-
-  static #editOffer(sdp, nonAdvertisedCodecs) {
-    const sections = sdp.split('m=');
-
-    const payloadTypes = sections.slice(1)
-      .map((s) => s.split('\r\n')[0].split(' ').slice(3))
-      .reduce((prev, cur) => [...prev, ...cur], []);
-
-    for (let i = 1; i < sections.length; i++) {
-      if (sections[i].startsWith('audio')) {
-        sections[i] = this.#enableStereoOpus(sections[i]);
-
-        if (nonAdvertisedCodecs.includes('pcma/8000/2')) {
-          sections[i] = this.#enableStereoPcmau(payloadTypes, sections[i]);
-        }
-        if (nonAdvertisedCodecs.includes('multiopus/48000/6')) {
-          sections[i] = this.#enableMultichannelOpus(payloadTypes, sections[i]);
-        }
-        if (nonAdvertisedCodecs.includes('L16/48000/2')) {
-          sections[i] = this.#enableL16(payloadTypes, sections[i]);
-        }
-
-        break;
-      }
-    }
-
-    return sections.join('m=');
+      return lines.join('\r\n');
+    }).join('\r\nm=');
   }
 
   static #generateSdpFragment(od, candidates) {
@@ -389,35 +203,7 @@ class MediaMTXWebRTCReader {
       if (this.conf.onError !== undefined) {
         this.conf.onError(this.conf.autoRetry === false ? String(err) : `${err}, retrying in some seconds`);
       }
-    } else if (this.state === 'getting_codecs') {
-      this.state = 'failed';
-
-      if (this.conf.onError !== undefined) {
-        this.conf.onError(err);
-      }
     }
-  }
-
-  #getNonAdvertisedCodecs() {
-    Promise.all([
-      ['pcma/8000/2'],
-      ['multiopus/48000/6', 'channel_mapping=0,4,1,2,3,5;num_streams=4;coupled_streams=2'],
-      ['L16/48000/2'],
-    ]
-      .map((c) => MediaMTXWebRTCReader.#supportsNonAdvertisedCodec(c[0], c[1]).then((r) => ((r) ? c[0] : false))))
-      .then((c) => c.filter((e) => e !== false))
-      .then((codecs) => {
-        if (this.state !== 'getting_codecs') {
-          throw new Error('closed');
-        }
-
-        this.nonAdvertisedCodecs = codecs;
-        this.state = 'running';
-        this.#start();
-      })
-      .catch((err) => {
-        this.#handleError(err);
-      });
   }
 
   #start() {
@@ -442,10 +228,26 @@ class MediaMTXWebRTCReader {
     return {};
   }
 
+  // AbortSignal.any is not available on every mobile WebRTC engine. Keep
+  // early close and the network deadline independent, including on old Safari.
+  async #fetch(url, options, untilClose = true, timeoutMs = 10000) {
+    const parent = untilClose ? this.requestAbort?.signal : null;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, timeoutMs);
+    if (parent?.aborted) abort();
+    else parent?.addEventListener('abort', abort, { once: true });
+    try {
+      return await fetch(url, { ...options, redirect: 'error', signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', abort);
+    }
+  }
+
   #requestICEServers() {
-    return fetch(this.conf.url, {
+    return this.#fetch(this.conf.url, {
       method: 'OPTIONS',
-      signal: AbortSignal.any([this.requestAbort.signal, AbortSignal.timeout(10000)]),
       headers: {
         ...this.#authHeader(),
       },
@@ -480,7 +282,7 @@ class MediaMTXWebRTCReader {
 
     return this.pc.createOffer()
       .then((offer) => {
-        offer.sdp = MediaMTXWebRTCReader.#editOffer(offer.sdp, this.nonAdvertisedCodecs);
+        offer.sdp = MediaMTXWebRTCReader.#editOffer(offer.sdp);
         this.offerData = MediaMTXWebRTCReader.#parseOffer(offer.sdp);
 
         return this.pc.setLocalDescription(offer)
@@ -493,17 +295,16 @@ class MediaMTXWebRTCReader {
       throw new Error('closed');
     }
 
-    return fetch(this.conf.url, {
+    return this.#fetch(this.conf.url, {
       method: 'POST',
       // Allow a late 201 to return its Location after close, then delete it below.
       // Still bound the handshake so a stalled POST cannot leave the UI connecting forever.
-      signal: AbortSignal.timeout(10000),
       headers: {
         ...this.#authHeader(),
         'Content-Type': 'application/sdp',
       },
       body: offer,
-    })
+    }, false)
       .then((res) => {
         switch (res.status) {
           case 201:
@@ -569,10 +370,10 @@ class MediaMTXWebRTCReader {
 
   #sendLocalCandidates(candidates) {
     if (this.state !== 'running' || this.sessionUrl === null) return;
-    fetch(this.sessionUrl, {
+    this.#fetch(this.sessionUrl, {
       method: 'PATCH',
-      signal: AbortSignal.any([this.requestAbort.signal, AbortSignal.timeout(10000)]),
       headers: {
+        ...this.#authHeader(),
         'Content-Type': 'application/trickle-ice-sdpfrag',
         'If-Match': '*',
       },
@@ -627,11 +428,10 @@ class MediaMTXWebRTCReader {
     const sessionUrl = this.sessionUrl;
     this.sessionUrl = null;
     if (sessionUrl !== null) {
-      void fetch(sessionUrl, {
+      void this.#fetch(sessionUrl, {
         method: 'DELETE',
         headers: this.#authHeader(),
-        signal: AbortSignal.timeout(1500),
-      }).catch(() => { /* Best effort; server also removes a closed peer. */ });
+      }, false, 1500).catch(() => { /* Best effort; server also removes a closed peer. */ });
     }
   }
 }

@@ -272,6 +272,175 @@ describe("player protocol additive compatibility and delivery", () => {
 });
 
 describe("bounded host-only playback observations", () => {
+  const liveStats = {
+    bitrateMbps: 5.42,
+    audioKbps: 131.2,
+    jitterBufferMs: null,
+    packetLossPercent: 0,
+    freezes: 1,
+    decodedFps: 29.9,
+  };
+
+  it("delivers fresh live stats only to the Host without changing the legacy report shape", async () => {
+    const host = await connect(hostToken);
+    const viewer = await connect(viewerToken);
+    const messages: Message[] = [];
+    viewer.on("message", (data) => messages.push(decode(data)));
+    const report = { ...status(), mode: "live", fps: 0 };
+    const first = next(host, "playback.status.summary");
+    send(viewer, "playback.status", { ...report, liveStats });
+    const raw = (await first).payload;
+    // Check wire data too: parsing must not be the step stripping extra keys.
+    expect(raw).toEqual({
+      reports: [
+        {
+          memberId: viewerMemberId,
+          nickname: "Simple",
+          receivedAtMs: currentNow,
+          report,
+          liveStats,
+        },
+      ],
+      serverNowMs: currentNow,
+    });
+    expect(playbackStatusSummarySchema.parse(raw)).toEqual(raw);
+    send(viewer, "room.hello", { playbackStatus: true });
+    await barrier(viewer);
+    expect(
+      messages.some(({ type }) => type === "playback.status.summary"),
+    ).toBe(false);
+
+    currentNow += 2000;
+    const legacy = next(host, "playback.status.summary");
+    send(viewer, "playback.status", report);
+    expect((await legacy).payload).toEqual({
+      reports: [
+        {
+          memberId: viewerMemberId,
+          nickname: "Simple",
+          receivedAtMs: currentNow,
+          report,
+        },
+      ],
+      serverNowMs: currentNow,
+    });
+    const expired = next(host, "playback.status.summary");
+    currentNow += 8000;
+    vi.advanceTimersByTime(2000);
+    expect((await expired).payload).toMatchObject({ reports: [] });
+    expect(built.roomService.getSnapshot(roomId).revision).toBe(0);
+  });
+
+  it("filters each frame by server receipt time without retaining a history", async () => {
+    const host = await connect(hostToken);
+    const viewer = await connect(viewerToken);
+    const report = { ...status(), mode: "live" };
+    const valid = [
+      { rtp: 0xffff_ffff, atMs: currentNow - 6000 },
+      { rtp: 0, atMs: currentNow + 1000 },
+    ];
+    const stale = { rtp: 1234, atMs: currentNow - 6001 };
+    const future = { rtp: 1235, atMs: currentNow + 1001 };
+    const first = next(host, "playback.status.summary");
+    viewer.send(
+      JSON.stringify({
+        v: 1,
+        type: "playback.status",
+        id: uuidv7(),
+        roomId,
+        sentAtMs: currentNow + 10_000,
+        payload: {
+          ...report,
+          liveStats: {
+            ...liveStats,
+            frames: [stale, ...valid, future],
+            clockRttMs: 0,
+          },
+        },
+      }),
+    );
+    const received = playbackStatusSummarySchema.parse((await first).payload);
+    expect(received.reports[0]?.report).toEqual(report);
+    expect(received.reports[0]?.liveStats).toEqual({
+      ...liveStats,
+      frames: valid,
+      clockRttMs: 0,
+    });
+    currentNow += 2000;
+    const second = next(host, "playback.status.summary");
+    send(viewer, "playback.status", {
+      ...report,
+      liveStats: { ...liveStats, frames: [stale], clockRttMs: 12.25 },
+    });
+    const replaced = playbackStatusSummarySchema.parse((await second).payload);
+    expect(replaced.reports[0]?.liveStats).toEqual(liveStats);
+  });
+
+  it("fits 24 frames in an upstream message and parses a full five-seat summary", async () => {
+    const host = await connect(hostToken);
+    const viewer = await connect(viewerToken);
+    const frames = Array.from({ length: 24 }, (_, n) => ({
+      rtp: 0xffff_ffff - n,
+      atMs: currentNow - n * 40,
+    }));
+    const envelope = {
+      v: 1,
+      type: "playback.status",
+      id: uuidv7(),
+      roomId,
+      sentAtMs: currentNow,
+      payload: {
+        ...status(),
+        mode: "live",
+        liveStats: { ...liveStats, frames, clockRttMs: 21.5 },
+      },
+    };
+    const raw = JSON.stringify(envelope);
+    expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(4096);
+    const first = next(host, "playback.status.summary");
+    viewer.send(raw);
+    const received = playbackStatusSummarySchema.parse((await first).payload);
+    expect(received.reports[0]?.liveStats?.frames).toEqual(frames);
+    const summary = {
+      ...received,
+      reports: Array.from({ length: 5 }, () => ({
+        ...received.reports[0],
+        memberId: uuidv7(),
+      })),
+    };
+    const serialized = JSON.stringify(summary);
+    expect(Buffer.byteLength(serialized)).toBeGreaterThan(4096);
+    expect(Buffer.byteLength(serialized)).toBeLessThan(64 * 1024);
+    expect(playbackStatusSummarySchema.parse(JSON.parse(serialized))).toEqual(
+      summary,
+    );
+  });
+
+  it("rejects live stats on VOD, personal fields and out-of-range observations", async () => {
+    const viewer = await connect(viewerToken);
+    const live = { ...status(), mode: "live" };
+    const invalid = [
+      { ...status(), liveStats },
+      ...[
+        { nickname: "Spoof" },
+        { path: "stream" },
+        { bitrateMbps: 1001 },
+        { audioKbps: 2001 },
+        { jitterBufferMs: 60_001 },
+        { packetLossPercent: 101 },
+        { freezes: 0.5 },
+        { decodedFps: -1 },
+      ].map((stats) => ({ ...live, liveStats: { ...liveStats, ...stats } })),
+    ];
+    for (const report of invalid) {
+      const rejected = next(viewer, "playback.status.rejected");
+      send(viewer, "playback.status", report);
+      expect((await rejected).payload).toMatchObject({
+        code: "INVALID_PLAYBACK_STATUS",
+      });
+    }
+  });
+
   it("derives identity, preserves null fields and expires reports after thirty seconds without changing room state", async () => {
     const host = await connect(hostToken);
     const viewer = await connect(viewerToken);

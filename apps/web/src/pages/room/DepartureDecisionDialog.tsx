@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { Icon } from "../../components/Prism.js";
 import type { DepartureDecision } from "../../room-program.js";
 
 export function DepartureDecisionDialog({
@@ -20,17 +21,21 @@ export function DepartureDecisionDialog({
   readonly onCancel: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const primaryRef = useRef<HTMLButtonElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open && !dialog.open) {
       dialog.showModal();
-      window.requestAnimationFrame(() => primaryRef.current?.focus());
+      const frame = window.requestAnimationFrame(() =>
+        cancelRef.current?.focus(),
+      );
+      return () => window.cancelAnimationFrame(frame);
     } else if (!open && dialog.open) {
       dialog.close();
-      window.setTimeout(() => returnFocus?.focus(), 0);
+      const frame = window.requestAnimationFrame(() => returnFocus?.focus());
+      return () => window.cancelAnimationFrame(frame);
     }
   }, [open, returnFocus]);
 
@@ -47,40 +52,36 @@ export function DepartureDecisionDialog({
       }}
     >
       <div className="departure-dialog-mark" aria-hidden="true">
-        90
+        <Icon name="film" size={26} />
       </div>
-      <p className="eyebrow">REEL CHANGE / 观看记录</p>
-      <h2 id="departure-dialog-title">这一集还没有看完。</h2>
+      <h2 id="departure-dialog-title">这一集看完了吗？</h2>
       <p id="departure-dialog-copy">
-        《{currentTitle || "当前影片"}》已记录{" "}
+        《{currentTitle || "当前影片"}》已观看{" "}
         <strong>
           {coveredRatio === null
             ? "不足 90%"
             : Math.round(coveredRatio * 100) + "%"}
         </strong>
-        。现在切到《{targetTitle}》前，请决定如何保存本次观看。
+        。切换到《{targetTitle}》前，请选择如何保存观看进度。
       </p>
       <div className="departure-dialog-choices">
-        <button
-          ref={primaryRef}
-          type="button"
-          onClick={() => onDecision("confirm-complete")}
-        >
+        <button type="button" onClick={() => onDecision("confirm-complete")}>
+          <Icon name="check" size={20} />
           <span>确认已看完并切换</span>
-          <small>把当前影片记为已完成</small>
         </button>
         <button
           type="button"
-          className="secondary-button"
+          className="button-primary"
           onClick={() => onDecision("continue-incomplete")}
         >
+          <Icon name="clock" size={20} />
           <span>保留未完并切换</span>
-          <small>保留进度，稍后还可以回来</small>
         </button>
       </div>
       <button
         type="button"
-        className="text-button departure-dialog-cancel"
+        ref={cancelRef}
+        className="departure-dialog-cancel"
         onClick={onCancel}
       >
         取消，继续当前影片

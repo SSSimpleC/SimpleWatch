@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { LiveStatus } from "../src/api.js";
+import { LiveFreezeRecovery } from "../src/live-playback.js";
 import {
   classifyViewerHealth,
   liveQualityExplanation,
@@ -20,6 +21,39 @@ const healthySource: LiveStatus = {
 };
 
 describe("live quality diagnosis", () => {
+  it("does not reconnect for ordinary jitter, missing measurements, packet loss, stalls or tab suspension", () => {
+    const high = { ...viewerStats(), jitterBufferMs: 1480 };
+    for (const overrides of [
+      { minimumBufferMs: null },
+      { minimumBufferMs: 1400 },
+      { jitterBufferMs: 500 },
+      { rttMs: 260 },
+      { freezes: 1 },
+      { renderedFramesPerSecond: 5 },
+      { packetLossPercent: 2 },
+      { videoDataGrowing: false },
+    ]) {
+      const monitor = new LiveFreezeRecovery();
+      for (let at = 0; at <= 10_000; at += 1000)
+        expect(
+          monitor.shouldReturnToEdge(1, at, { ...high, ...overrides }, true),
+        ).toBe(false);
+    }
+    const monitor = new LiveFreezeRecovery();
+    for (let at = 0; at <= 10_000; at += 1000)
+      expect(monitor.shouldReturnToEdge(1, at, high, at !== 5000)).toBe(false);
+  });
+  it("allows one return to live after persistent excess delay across healthy samples, sharing the retry budget", () => {
+    const monitor = new LiveFreezeRecovery();
+    const high = { ...viewerStats(), jitterBufferMs: 1550 };
+    for (let at = 0; at <= 6000; at += 1000)
+      expect(monitor.shouldReturnToEdge(1, at, high, true)).toBe(false);
+    expect(monitor.shouldReturnToEdge(1, 7000, high, true)).toBe(true);
+    expect(monitor.requestRetry(8200)).toBe(true);
+    expect(monitor.requestRetry(9300)).toBe(false);
+    for (let at = 80_000; at <= 90_000; at += 1000)
+      expect(monitor.shouldReturnToEdge(2, at, high, true)).toBe(false);
+  });
   it("classifies packet loss, latency and render frame rate", () => {
     expect(classifyViewerHealth(0.5, 80, 30)).toBe("good");
     expect(classifyViewerHealth(1.5, 80, 30)).toBe("degraded");
@@ -117,10 +151,13 @@ describe("live quality diagnosis", () => {
 function viewerStats(): LiveViewerStats {
   return {
     bitrateMbps: 3,
+    audioKbps: 192,
+    freezes: 0,
     packetLossPercent: 0,
     rttMs: 80,
     jitterMs: 5,
     jitterBufferMs: 100,
+    minimumBufferMs: 35,
     framesPerSecond: 30,
     receivedFramesPerSecond: 30,
     decodedFramesPerSecond: 30,

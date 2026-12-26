@@ -20,7 +20,7 @@ const offer = [
   "a=rtpmap:96 H264/90000",
   "m=audio 9 UDP/TLS/RTP/SAVPF 111",
   "a=rtpmap:111 opus/48000/2",
-  // Advertised codecs make the initial feature-probe peers finish without a network call.
+  // Unrelated payloads must not receive the Opus stereo preference.
   "a=rtpmap:100 pcma/8000/2",
   "a=rtpmap:101 multiopus/48000/6",
   "a=rtpmap:102 L16/48000/2",
@@ -52,11 +52,16 @@ class FakePeer {
   ]);
 }
 
-function harness(postResponse?: Promise<Response>, deleteFails = false) {
+function harness(
+  postResponse?: Promise<Response>,
+  deleteFails = false,
+  localSdp = offer,
+) {
   const peers: FakePeer[] = [];
   class Peer extends FakePeer {
     public constructor() {
       super();
+      this.createOffer.mockResolvedValue({ sdp: localSdp });
       peers.push(this);
     }
   }
@@ -92,8 +97,10 @@ function harness(postResponse?: Promise<Response>, deleteFails = false) {
       fetch,
       URL,
       AbortController,
-      AbortSignal,
-      clearTimeout: vi.fn(),
+      // The embedded reader must not depend on AbortSignal.any or .timeout.
+      AbortSignal: {},
+      setTimeout,
+      clearTimeout,
     },
   );
   const onTrack = vi.fn();
@@ -109,6 +116,48 @@ function harness(postResponse?: Promise<Response>, deleteFails = false) {
 }
 
 describe("MediaMTX reader single recovery owner", () => {
+  it.each([
+    "",
+    "sprop-stereo=1;useinbandfec=1",
+    "stereo=0;maxaveragebitrate=64000;minptime=10",
+    "sprop-stereo=0; stereo=1;STEREO=0;useinbandfec=1",
+  ])("negotiates stereo Opus in a single peer (%s)", async (parameters) => {
+    const local = offer.replace(
+      "a=rtpmap:100",
+      [
+        ...(parameters ? ["a=fmtp:111 " + parameters] : []),
+        "a=fmtp:101 num_streams=4",
+        "a=rtpmap:100",
+      ].join("\r\n"),
+    );
+    const test = harness(undefined, false, local);
+    await vi.waitFor(() =>
+      expect(
+        test.reader.getPeerConnection()?.setRemoteDescription,
+      ).toHaveBeenCalled(),
+    );
+    expect(test.peers).toHaveLength(1);
+    const posted = test.fetch.mock.calls.find(
+      ([, init]) => init.method === "POST",
+    )?.[1].body;
+    if (typeof posted !== "string") throw new Error("Missing WHEP offer");
+    const configs = posted
+      .split("\r\n")
+      .filter((line) => line.startsWith("a=fmtp:111 "));
+    expect(configs).toHaveLength(1);
+    const values = configs[0]!.slice("a=fmtp:111 ".length).split(";");
+    expect(values.filter((p) => /^stereo=/i.test(p))).toEqual(["stereo=1"]);
+    expect(values.filter((p) => /^maxaveragebitrate=/i.test(p))).toEqual([
+      "maxaveragebitrate=510000",
+    ]);
+    for (const p of parameters
+      .split(";")
+      .filter((p) => /^(sprop|useinband|minptime)/.test(p)))
+      expect(values).toContain(p);
+    expect(posted).toContain("a=fmtp:101 num_streams=4\r\n");
+    test.reader.close();
+  });
+
   it("does not override the browser adaptive jitter buffer", async () => {
     const test = harness();
     await vi.waitFor(() =>

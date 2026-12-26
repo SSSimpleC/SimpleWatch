@@ -47,6 +47,7 @@ export interface VoiceSessionOptions {
 interface RemoteVoice {
   track: RemoteAudioTrack;
   identity: string;
+  publication: { readonly isMuted: boolean };
 }
 
 interface MicrophoneCapture {
@@ -74,7 +75,8 @@ export class VoiceSession {
   private graph: VoiceAudioGraph | null = null;
   private capture: MicrophoneCapture | null = null;
   private readonly remotes = new Map<string, RemoteVoice>();
-  private readonly speaking = new Set<string>();
+  // Member IDs survive device handoff; an active speaker belongs to one RTC identity.
+  private speaking = new Map<string, string>();
   private generation = 0;
   private captureGeneration = 0;
   private disposed = false;
@@ -438,7 +440,10 @@ export class VoiceSession {
     this.pttPressed = pressed;
     const generation = this.captureGeneration;
     // Close synchronously, even if an earlier unmute is still awaiting the SDK lock.
-    if (!pressed) capture.processor.setSending(false);
+    if (!pressed) {
+      capture.processor.setSending(false);
+      this.updateSpeakers();
+    }
     this.microphoneMutation = this.microphoneMutation
       .catch(() => undefined)
       .then(async () => {
@@ -476,6 +481,7 @@ export class VoiceSession {
     this.pttPressed = false;
     const capture = this.capture;
     this.capture = null;
+    this.updateSpeakers();
     this.patch({
       microphone: "off",
       inputLevel: 0,
@@ -562,6 +568,7 @@ export class VoiceSession {
       this.remotes.set(publication.trackSid, {
         track: track as RemoteAudioTrack,
         identity: participant.identity,
+        publication,
       });
       this.graph?.addTrack(
         publication.trackSid,
@@ -570,8 +577,9 @@ export class VoiceSession {
       );
       this.refreshParticipants();
     });
-    room.on(RoomEvent.TrackUnsubscribed, (_track, publication) => {
-      if (!current()) return;
+    room.on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+      if (!current() || this.remotes.get(publication.trackSid)?.track !== track)
+        return;
       this.graph?.removeTrack(publication.trackSid);
       this.remotes.delete(publication.trackSid);
       this.refreshParticipants();
@@ -597,18 +605,16 @@ export class VoiceSession {
     });
     room.on(RoomEvent.ActiveSpeakersChanged, (participants) => {
       if (!current()) return;
-      this.speaking.clear();
-      for (const participant of participants) {
-        const member = memberForIdentity(participant.identity, this.members);
-        if (member) this.speaking.add(member.id);
-      }
-      this.options.onSpeakers?.([...this.speaking]);
-      this.refreshParticipants();
+      this.refreshParticipants(
+        undefined,
+        participants.map((participant) => participant.identity),
+      );
     });
     const reconnecting = () => {
       if (!current()) return;
-      void this.closeMicrophone();
       this.patch({ connection: "reconnecting" });
+      void this.closeMicrophone();
+      this.refreshParticipants();
     };
     room.on(RoomEvent.Reconnecting, reconnecting);
     room.on(RoomEvent.SignalReconnecting, reconnecting);
@@ -645,9 +651,52 @@ export class VoiceSession {
       this.graph?.setTrackVolume(id, this.remoteVolume(remote.identity));
   }
 
-  private refreshParticipants(
-    levels: ReadonlyMap<string, number> = new Map(),
+  // A final empty speaker report is not guaranteed on mute, unsubscribe or leave.
+  // Only a fresh speaker report can add somebody; lifecycle events can only prune.
+  private updateSpeakers(
+    identities: Iterable<string> = this.speaking.values(),
   ): void {
+    const next = new Map<string, string>();
+    if (this.room && this.state.connection !== "reconnecting") {
+      for (const identity of identities) {
+        const member = memberForIdentity(identity, this.members);
+        if (!member) continue;
+        if (member.accountId === this.options.accountId) {
+          if (
+            !this.capture ||
+            this.state.microphone !== "transmitting" ||
+            (this.capture.pushToTalk && !this.pttPressed) ||
+            this.capture.local.isMuted
+          )
+            continue;
+        } else if (
+          ![...this.remotes.values()].some(
+            (remote) =>
+              remote.identity === identity &&
+              !remote.publication.isMuted &&
+              remote.track.mediaStreamTrack.readyState === "live",
+          )
+        )
+          continue;
+        next.set(member.id, identity);
+      }
+    }
+    if (
+      next.size === this.speaking.size &&
+      [...next].every(([id, identity]) => this.speaking.get(id) === identity)
+    )
+      return;
+    this.speaking = next;
+    this.options.onSpeakers?.([...next.keys()]);
+  }
+
+  private refreshParticipants(
+    levels?: ReadonlyMap<string, number>,
+    reportedSpeakers?: readonly string[],
+  ): void {
+    // The existing meter tick can also observe a track ending before unsubscribe.
+    if (reportedSpeakers || this.speaking.size)
+      this.updateSpeakers(reportedSpeakers);
     const participants = this.members
       .filter((member) => member.accountId !== this.options.accountId)
       .map((member) => {
@@ -672,7 +721,7 @@ export class VoiceSession {
           speaking: this.speaking.has(member.id),
           level:
             Math.round(
-              Math.max(0, ...tracks.map(([id]) => levels.get(id) ?? 0)) * 100,
+              Math.max(0, ...tracks.map(([id]) => levels?.get(id) ?? 0)) * 100,
             ) / 100,
         };
       });
@@ -803,6 +852,7 @@ export class VoiceSession {
     graph?.silenceOutput();
     this.room = null;
     this.graph = null;
+    this.refreshParticipants();
     graph?.context.removeEventListener(
       "statechange",
       this.onContextStateChange,
@@ -812,8 +862,6 @@ export class VoiceSession {
     await room?.disconnect().catch(() => undefined);
     await graph?.destroy().catch(() => undefined);
     this.remotes.clear();
-    this.speaking.clear();
-    this.options.onSpeakers?.([]);
     this.accumulator.reset();
     this.stats = { ...emptyVoiceStats };
     this.patch({

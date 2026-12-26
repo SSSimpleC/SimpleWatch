@@ -55,7 +55,7 @@ async function login(page: Page, username: string) {
   await page
     .getByLabel("账户密码")
     .fill(username === "Host" ? hostPassword : viewerPassword);
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
 }
 
 async function voiceJoined(page: Page) {
@@ -75,8 +75,11 @@ async function createRoom(host: Client): Promise<string> {
   const close = host.page.getByRole("button", { name: "强制关闭房间" });
   await expect(create.or(close)).toBeVisible();
   if (await close.isVisible()) {
-    host.page.once("dialog", (dialog) => dialog.accept());
     await close.click();
+    await host.page
+      .getByRole("dialog")
+      .getByRole("button", { name: "关闭放映室", exact: true })
+      .click();
     await expect(create).toBeVisible();
   }
   await create.click();
@@ -158,9 +161,12 @@ async function cannotIssueVoice(context: BrowserContext, roomId: string) {
 }
 
 async function closeRoom(host: Client) {
-  host.page.once("dialog", (dialog) => dialog.accept());
   await host.page
     .getByRole("button", { name: "关闭房间", exact: true })
+    .click();
+  await host.page
+    .getByRole("dialog")
+    .getByRole("button", { name: "关闭放映室", exact: true })
     .click();
   await expect(host.page).toHaveURL(/\/admin$/);
 }
@@ -312,13 +318,17 @@ test("Host kick revokes the exact RTC member, preserves other seats, and room cl
     await voiceJoined(remaining.page);
     const remainingParticipant = await participant(roomId, "FJ233");
 
-    host.page.once("dialog", (dialog) => dialog.accept());
+    await host.page.getByRole("button", { name: "管理同场成员" }).click();
     const kick = host.page
       .locator(".seat-list li")
       .filter({ hasText: "Simple" })
-      .getByRole("button", { name: "移出", exact: true });
+      .getByRole("button", { name: "移出 Simple", exact: true });
     await expect(kick).toBeVisible();
     await kick.click();
+    await host.page
+      .getByRole("dialog")
+      .getByRole("button", { name: "确认移出", exact: true })
+      .click();
     await expect
       .poll(async () =>
         (await participants(roomId!)).some(

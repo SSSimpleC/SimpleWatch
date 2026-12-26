@@ -29,6 +29,25 @@ interface PlaybackObservation {
 }
 
 const OPEN_STATE = 1;
+// Live viewers report every two seconds; stale readings can mask an outage.
+const LIVE_OBSERVATION_TTL_MS = 8_000;
+const VOD_OBSERVATION_TTL_MS = 30_000;
+
+function filterLiveFrames(
+  report: PlaybackStatus,
+  receivedAtMs: number,
+): PlaybackStatus {
+  if (!report.liveStats?.frames) return report;
+  const { frames, clockRttMs, ...stats } = report.liveStats;
+  // Compare against the server's clock, not the client's envelope timestamp.
+  const recent = frames.filter(
+    ({ atMs }) => atMs >= receivedAtMs - 6000 && atMs <= receivedAtMs + 1000,
+  );
+  return {
+    ...report,
+    liveStats: recent.length ? { ...stats, frames: recent, clockRttMs } : stats,
+  };
+}
 
 export class RoomHub {
   private readonly sockets = new Map<string, Set<RoomConnection>>();
@@ -81,8 +100,13 @@ export class RoomHub {
     const reports =
       this.observations.get(roomId) ?? new Map<string, PlaybackObservation>();
     const previous = reports.get(memberId);
-    if (previous && this.now() - previous.receivedAtMs < 1000) return false;
-    reports.set(memberId, { receivedAtMs: this.now(), report, access });
+    const receivedAtMs = this.now();
+    if (previous && receivedAtMs - previous.receivedAtMs < 1000) return false;
+    reports.set(memberId, {
+      receivedAtMs,
+      report: filterLiveFrames(report, receivedAtMs),
+      access,
+    });
     this.observations.set(roomId, reports);
     this.publishPlaybackSummary(roomId);
     return true;
@@ -92,12 +116,17 @@ export class RoomHub {
     this.pruneObservations(roomId);
     const payload: PlaybackStatusSummary = {
       reports: [...(this.observations.get(roomId) ?? [])].map(
-        ([memberId, observation]) => ({
-          memberId,
-          nickname: observation.access.nickname,
-          receivedAtMs: observation.receivedAtMs,
-          report: observation.report,
-        }),
+        ([memberId, observation]) => {
+          // Older hosts strictly validate report, but ignore new sibling keys.
+          const { liveStats, ...report } = observation.report;
+          return {
+            memberId,
+            nickname: observation.access.nickname,
+            receivedAtMs: observation.receivedAtMs,
+            report,
+            ...(liveStats && { liveStats }),
+          };
+        },
       ),
       serverNowMs: this.now(),
     };
@@ -125,8 +154,12 @@ export class RoomHub {
     if (!reports) return false;
     let changed = false;
     for (const [memberId, observation] of reports) {
+      const ttl =
+        observation.report.mode === "live"
+          ? LIVE_OBSERVATION_TTL_MS
+          : VOD_OBSERVATION_TTL_MS;
       if (
-        this.now() - observation.receivedAtMs >= 30_000 ||
+        this.now() - observation.receivedAtMs >= ttl ||
         !observation.access.authorize()
       ) {
         reports.delete(memberId);

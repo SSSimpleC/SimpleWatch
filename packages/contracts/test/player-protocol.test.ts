@@ -59,4 +59,50 @@ describe("additive player protocol contracts", () => {
       ).toBe(false);
     }
   });
+
+  it("pairs bounded frame samples with a clock RTT and rejects extra fields", () => {
+    const sample = { rtp: 0, atMs: 0 };
+    const report = (timing: object) => ({
+      mode: "live",
+      state: "playing",
+      positionSec: null,
+      revision: 0,
+      liveStats: {
+        bitrateMbps: null,
+        audioKbps: null,
+        jitterBufferMs: null,
+        packetLossPercent: null,
+        freezes: null,
+        decodedFps: null,
+        ...timing,
+      },
+    });
+    const valid = report({
+      frames: [sample, { rtp: 0xffff_ffff, atMs: Number.MAX_SAFE_INTEGER }],
+      clockRttMs: 1000,
+    });
+    expect(playbackStatusSchema.parse(valid)).toEqual(valid);
+    for (const invalid of [
+      { frames: [sample] },
+      { clockRttMs: 0 },
+      { frames: [], clockRttMs: 0 },
+      { frames: Array(25).fill(sample), clockRttMs: 1 },
+      { frames: [sample], clockRttMs: -1 },
+      { frames: [sample], clockRttMs: 1001 },
+      ...[
+        { rtp: -1 },
+        { rtp: 0x1_0000_0000 },
+        { rtp: 1.5 },
+        { atMs: -1 },
+        { atMs: 1.5 },
+        { atMs: Number.MAX_SAFE_INTEGER + 1 },
+        { nickname: "viewer" },
+        { address: "example.invalid" },
+      ].map((extra) => ({ frames: [{ ...sample, ...extra }], clockRttMs: 1 })),
+    ]) {
+      expect(playbackStatusSchema.safeParse(report(invalid)).success).toBe(
+        false,
+      );
+    }
+  });
 });

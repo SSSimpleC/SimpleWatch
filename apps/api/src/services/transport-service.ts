@@ -16,6 +16,7 @@ import {
 } from "livekit-server-sdk";
 import { v7 as uuidv7 } from "uuid";
 import { z } from "zod";
+import type { liveStatusSchema } from "@simplewatch/contracts";
 
 import type { AppDatabase } from "../database.js";
 import { forbidden, unauthorized } from "../errors.js";
@@ -53,6 +54,7 @@ export class TransportService {
   private readonly obsEncryptionKey: Buffer;
   private readonly webhookReceiver: WebhookReceiver;
   private readonly liveMetricSamples = new Map<string, SourceMetricSample>();
+  private readonly liveRequests = new Map<string, Promise<LiveStatus>>();
   private pathsRequest: Promise<{ items?: unknown[] }> | null = null;
   private metricsRequest: Promise<{ text: string; atMs: number }> | null = null;
   private metricsCache: { text: string; atMs: number } | null = null;
@@ -220,85 +222,71 @@ export class TransportService {
     };
   }
 
-  public async getLiveStatus(roomId: string): Promise<{
-    readonly state: "offline" | "online" | "unknown";
-    readonly hasVideo: boolean;
-    readonly hasAudio: boolean;
-    readonly videoTrackCount: number;
-    readonly audioTrackCount: number;
-    readonly sourceBitrateMbps: number | null;
-    readonly sourcePacketLossPercent: number | null;
-    readonly sourceHealth: "good" | "degraded" | "poor" | "unknown";
-    readonly checkedAt: string;
-  }> {
-    const checkedAt = new Date(this.now()).toISOString();
+  public async getLiveStatus(roomId: string): Promise<LiveStatus> {
     const path = this.getLivePath(roomId);
+    // Share the whole in-flight observation. A slow metrics response must not
+    // restore a baseline after another poll has already reported a disconnect.
+    const pending = this.liveRequests.get(path);
+    if (pending) return pending;
+    const request = this.readLiveStatus(path);
+    this.liveRequests.set(path, request);
     try {
-      const payload = await this.getLivePaths();
-      const item = (payload.items ?? []).find((candidate) => {
-        if (!candidate || typeof candidate !== "object") return false;
-        return (candidate as { name?: unknown }).name === path;
-      }) as
-        | {
-            readonly ready?: boolean;
-            readonly tracks?: unknown[];
-            readonly source?: unknown;
-          }
-        | undefined;
-      if (!item?.ready || !item.source) {
+      return await request;
+    } finally {
+      this.liveRequests.delete(path);
+    }
+  }
+
+  private async readLiveStatus(path: string): Promise<LiveStatus> {
+    const checkedAt = new Date(this.now()).toISOString();
+    try {
+      const { items } = await this.getLivePaths();
+      if (!Array.isArray(items)) throw new Error("Invalid MediaMTX path list");
+      const item = items.find(
+        (entry): entry is LivePath => (entry as LivePath | null)?.name === path,
+      );
+      const online = item?.online ?? item?.available ?? item?.ready;
+      if (online !== true || item?.available === false || !item?.source) {
         this.liveMetricSamples.delete(path);
         return {
           state: "offline",
-          hasVideo: false,
-          hasAudio: false,
-          videoTrackCount: 0,
-          audioTrackCount: 0,
-          sourceBitrateMbps: null,
-          sourcePacketLossPercent: null,
-          sourceHealth: "unknown",
+          ...liveTracks([]),
+          ...unknownSourceQuality(),
           checkedAt,
         };
       }
-      const tracks = (item.tracks ?? []).map((track) =>
-        (typeof track === "string"
-          ? track
-          : JSON.stringify(track)
-        ).toLowerCase(),
-      );
-      const videoTrackCount = tracks.filter((track) =>
-        track.includes("h264"),
-      ).length;
-      const audioTrackCount = tracks.filter((track) =>
-        track.includes("opus"),
-      ).length;
-      const hasVideo = videoTrackCount > 0;
-      const hasAudio = audioTrackCount > 0;
+      const tracks = liveTracks(item.tracks2 ?? item.tracks ?? []);
+      // An explicit mono feed cannot be repaired by the receive SDP. Keep
+      // legacy publishers without channel metadata distinct from known mono.
+      if (
+        tracks.videoCodec !== "H264" ||
+        tracks.audioCodec !== "Opus" ||
+        tracks.videoTrackCount !== 1 ||
+        tracks.audioTrackCount !== 1 ||
+        (tracks.audioChannelCount !== undefined &&
+          tracks.audioChannelCount !== 2)
+      ) {
+        this.liveMetricSamples.delete(path);
+        return {
+          state: "offline",
+          ...tracks,
+          ...unknownSourceQuality(),
+          checkedAt,
+        };
+      }
       const quality = await this.getSourceQuality(path, item.source).catch(
-        (): SourceQuality => ({
-          sourceBitrateMbps: null,
-          sourcePacketLossPercent: null,
-          sourceHealth: "unknown",
-        }),
+        () => {
+          this.liveMetricSamples.delete(path);
+          return unknownSourceQuality();
+        },
       );
-      return {
-        state: hasVideo && hasAudio ? "online" : "offline",
-        hasVideo,
-        hasAudio,
-        videoTrackCount,
-        audioTrackCount,
-        ...quality,
-        checkedAt,
-      };
+      return { state: "online", ...tracks, ...quality, checkedAt };
     } catch {
+      this.liveMetricSamples.delete(path);
       return {
         state: "unknown",
-        hasVideo: false,
-        hasAudio: false,
-        videoTrackCount: 0,
-        audioTrackCount: 0,
-        sourceBitrateMbps: null,
-        sourcePacketLossPercent: null,
-        sourceHealth: "unknown",
+        ...liveTracks([]),
+        ...unknownSourceQuality(),
         checkedAt,
       };
     }
@@ -322,10 +310,13 @@ export class TransportService {
     }
   }
 
-  private async getMetrics(): Promise<{ text: string; atMs: number }> {
+  private async getMetrics(
+    refresh: boolean,
+  ): Promise<{ text: string; atMs: number }> {
     if (this.metricsRequest) return this.metricsRequest;
     const age = this.metricsCache ? this.now() - this.metricsCache.atMs : -1;
-    if (this.metricsCache && age >= 0 && age < 2_000) return this.metricsCache;
+    if (!refresh && this.metricsCache && age >= 0 && age < 2_000)
+      return this.metricsCache;
     const request = this.fetchMetrics();
     this.metricsRequest = request;
     try {
@@ -338,11 +329,13 @@ export class TransportService {
 
   private async fetchMetrics(): Promise<{ text: string; atMs: number }> {
     const metricsUrl = new URL(this.options.mediamtxControlUrl);
-    metricsUrl.port = "9998";
+    // Native uses 19997/19998, Compose uses 9997/9998.
+    metricsUrl.port = metricsUrl.port === "19997" ? "19998" : "9998";
     metricsUrl.pathname = "/metrics";
     metricsUrl.search = "";
     const response = await fetch(metricsUrl, {
-      signal: AbortSignal.timeout(1500),
+      // Optional diagnostics must not hold up WHEP startup during a stall.
+      signal: AbortSignal.timeout(250),
     });
     if (!response.ok) throw new Error(`MediaMTX metrics ${response.status}`);
     return { text: await response.text(), atMs: this.now() };
@@ -363,7 +356,16 @@ export class TransportService {
       this.liveMetricSamples.delete(path);
       return unknownSourceQuality();
     }
-    const metrics = await this.getMetrics();
+    const previous = this.liveMetricSamples.get(path);
+    const metrics = await this.getMetrics(
+      previous?.publisherId !== publisher.id,
+    );
+    if (
+      previous?.publisherId === publisher.id &&
+      metrics.atMs === previous.atMs
+    )
+      return previous.quality;
+
     const current = {
       publisherId: publisher.id,
       atMs: metrics.atMs,
@@ -386,13 +388,6 @@ export class TransportService {
         publisher.id,
       ),
     };
-    const previous = this.liveMetricSamples.get(path);
-    if (
-      previous?.publisherId === current.publisherId &&
-      current.atMs === previous.atMs
-    )
-      return previous.quality;
-
     let quality = unknownSourceQuality();
     if (
       previous &&
@@ -671,6 +666,57 @@ export class TransportService {
   }
 }
 
+interface LivePath {
+  readonly name: string;
+  readonly source?: unknown;
+  readonly available?: boolean;
+  readonly online?: boolean;
+  readonly tracks2?: unknown[];
+  // Deprecated fields retained for older MediaMTX control API responses.
+  readonly ready?: boolean;
+  readonly tracks?: unknown[];
+}
+
+type LiveStatus = z.infer<typeof liveStatusSchema>;
+
+function liveTracks(tracks: unknown[]) {
+  const video: string[] = [];
+  const audio: string[] = [];
+  let channels: number | undefined;
+  for (const track of tracks) {
+    const entry = track as {
+      codec?: unknown;
+      codecProps?: { channelCount?: unknown };
+    } | null;
+    const name = typeof track === "string" ? track : entry?.codec;
+    if (typeof name !== "string") continue;
+    const codec = name.toUpperCase();
+    if (["H264", "H265", "VP8", "VP9", "AV1"].includes(codec)) {
+      video.push(codec);
+    } else if (codec === "OPUS") {
+      audio.push("Opus");
+      const count = entry?.codecProps?.channelCount;
+      if (typeof count === "number" && Number.isSafeInteger(count) && count > 0)
+        channels = count;
+    } else if (["G711", "G722"].includes(codec)) {
+      audio.push(codec);
+    }
+  }
+  const videoCodec = video.includes("H264") ? "H264" : video[0];
+  const audioCodec = audio.includes("Opus") ? "Opus" : audio[0];
+  return {
+    hasVideo: video.length > 0,
+    hasAudio: audio.length > 0,
+    videoTrackCount: video.length,
+    audioTrackCount: audio.length,
+    ...(videoCodec && { videoCodec }),
+    ...(audioCodec && { audioCodec }),
+    // A declared layout does not prove that the two channels differ.
+    ...(audio.length === 1 &&
+      channels !== undefined && { audioChannelCount: channels }),
+  };
+}
+
 interface SourceQuality {
   readonly sourceBitrateMbps: number | null;
   readonly sourcePacketLossPercent: number | null;
@@ -719,13 +765,13 @@ function publisherMetric(
       labels.get("state") !== "publish"
     )
       continue;
-    const value = Number(
-      line
-        .slice(end + 1)
-        .trim()
-        .split(/\s+/)[0],
-    );
-    if (!Number.isFinite(value) || value < 0 || result !== null) return null;
+    const raw = line
+      .slice(end + 1)
+      .trim()
+      .split(/\s+/)[0];
+    const value = Number(raw);
+    if (!raw || !Number.isSafeInteger(value) || value < 0 || result !== null)
+      return null;
     result = value;
   }
   return result;

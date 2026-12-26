@@ -80,8 +80,8 @@ test("clock-skewed viewers converge after play, seek and a locally ignored seek"
     .toBeLessThan(1);
 
   const progress = host.getByRole("slider", { name: "播放进度" });
-  await progress.fill("20");
-  await progress.dispatchEvent("pointerup");
+  await progress.fill("19.9");
+  await progress.press("ArrowRight");
   await expect
     .poll(() => minimumPosition([host, early, late]), { timeout: 5_000 })
     .toBeGreaterThan(19);
@@ -97,8 +97,11 @@ test("clock-skewed viewers converge after play, seek and a locally ignored seek"
     .toBeLessThan(1);
   await expect(early.getByText(/SYNC .* ms/)).toBeVisible();
 
-  host.once("dialog", (dialog) => void dialog.accept());
   await host.getByRole("button", { name: "关闭房间" }).click();
+  await host
+    .getByRole("dialog")
+    .getByRole("button", { name: "关闭放映室", exact: true })
+    .click();
   await expect(host).toHaveURL(/\/admin$/);
 
   await hostContext.close();
@@ -168,8 +171,11 @@ async function ensureNoActiveRoom(page: Page) {
   const closeButton = page.getByRole("button", { name: "强制关闭房间" });
   await expect(createButton.or(closeButton)).toBeVisible();
   if (await createButton.isVisible()) return;
-  page.once("dialog", (dialog) => void dialog.accept());
   await closeButton.click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "关闭放映室", exact: true })
+    .click();
   await expect(createButton).toBeVisible();
 }
 
@@ -182,7 +188,7 @@ async function loginAccount(page: Page, username: string, password: string) {
   await page.goto("/");
   await page.getByLabel("账户名称").fill(username);
   await page.getByLabel("账户密码").fill(password);
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
 }
 
 async function positions(pages: Page[]): Promise<number[]> {

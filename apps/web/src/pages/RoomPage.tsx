@@ -18,12 +18,19 @@ import {
   type ClockEstimate,
 } from "@simplewatch/sync";
 import { v7 as uuidv7 } from "uuid";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import {
   api,
   ApiError,
+  openScreenRequest,
   type LiveStatus,
   type MediaItem,
   type RoomSnapshot,
@@ -32,6 +39,9 @@ import { adminQueryKeys, hasHostControls } from "../admin-data.js";
 import { decideProgramTrack, replaceRetryTimer } from "../live-program.js";
 import { LiveStatsSampler, type LiveViewerStats } from "../live-stats.js";
 import { LiveFreezeRecovery } from "../live-playback.js";
+import { ProgramOutput } from "../program-output.js";
+import { currentListeners, livePlaybackFields } from "../live-report.js";
+import { LiveFrameClock } from "../live-frame-clock.js";
 import { RoomCommandQueue } from "../room-command-queue.js";
 import {
   MonotonicServerClock,
@@ -41,7 +51,10 @@ import {
 } from "../vod-controller.js";
 import { mediaErrorMessage, vodPhaseLabel } from "../player-ui.js";
 import { PLAYER_BUILD, usePlayerBuild } from "../player-build.js";
-import { serializePlayerReport } from "../player-report.js";
+import {
+  browserReportStorage,
+  serializePlayerReport,
+} from "../player-report.js";
 import {
   allowsVodControl,
   DiagnosticsWriteGate,
@@ -59,7 +72,20 @@ import {
 import { useAudioPreferences } from "../use-audio-preferences.js";
 import { useRoomVoice } from "../use-room-voice.js";
 import type { VoiceBootstrap } from "../voice-credentials.js";
-import { VoicePanel } from "../components/VoicePanel.js";
+import { VoiceAvatar, VoicePanel } from "../components/VoicePanel.js";
+import { Brand, FilmLeader, Icon } from "../components/Prism.js";
+import { Projector } from "../components/Projector.js";
+import { confirmAction } from "../components/ConfirmAction.js";
+import {
+  AudienceMonitor,
+  LiveDirector,
+  PublishControls,
+  sourceIssue,
+} from "./room/LiveDirector.js";
+import { useScreenChrome } from "./room/use-screen-chrome.js";
+import { TransportWake } from "./room/transport-wake.js";
+import { ProgramControls } from "./room/ProgramControls.js";
+import "./room/screening-room.css";
 import { currentSessionGeneration } from "../session-generation.js";
 import {
   buildPlaybackProgress,
@@ -91,7 +117,10 @@ export function RoomPage() {
   } = useSession();
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [joined, setJoined] = useState(false);
+  const [entryAttempt, setEntryAttempt] = useState(0);
+  const [mayRetryEntry, setMayRetryEntry] = useState(false);
   const [error, setError] = useState("");
+  const [liveNotice, setLiveNotice] = useState("");
   const latestPlayerBuild = usePlayerBuild();
   const [reportCopyState, setReportCopyState] = useState("");
   const [reportText, setReportText] = useState("");
@@ -100,7 +129,8 @@ export function RoomPage() {
     useState<PlaybackComparison>("normal");
   const playbackComparisonRef = useRef<PlaybackComparison>("normal");
   const [connected, setConnected] = useState(false);
-  const [theaterMode, setTheaterMode] = useState(false);
+  const [compactAudience, setCompactAudience] = useState(false);
+  const [managingSeats, setManagingSeats] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const screenRef = useRef<HTMLElement | null>(null);
@@ -122,6 +152,12 @@ export function RoomPage() {
     "idle",
   );
   const liveStatsRef = useRef<LiveViewerStats | null>(null);
+  const liveSampleAtRef = useRef(-Infinity);
+  const latestLiveSource = useRef<LiveStatus | undefined>(undefined);
+  const pendingFreezesRef = useRef<number | null>(null);
+  const firstFrameTimer = useRef(0);
+  const liveAccessRequest = useRef<AbortController | null>(null);
+  const liveClockRef = useRef(new LiveFrameClock());
   const frameRef = useRef<{
     mediaTime: number;
     presentedFrames: number;
@@ -140,6 +176,26 @@ export function RoomPage() {
     new MonotonicServerClock(() => performance.now(), Date.now()),
   );
   const vodControllerRef = useRef<VodPlaybackController | null>(null);
+  const [transportWake] = useState(
+    () =>
+      new TransportWake(
+        () => serverClockRef.current.serverNowMs(),
+        () => {
+          const current = latestSnapshotRef.current;
+          if (
+            mountedRef.current &&
+            !document.hidden &&
+            programEnabledRef.current &&
+            allowsVodControl(playbackComparisonRef.current) &&
+            current?.roomId === roomIdRef.current &&
+            current.mode === "vod" &&
+            current.media &&
+            current.media.id === videoRef.current?.dataset.mediaId
+          )
+            vodControllerRef.current?.tick();
+        },
+      ),
+  );
   const vodStatusRef = useRef<VodStatus | null>(null);
   const lastVodUiRef = useRef(0);
   const commandQueueRef = useRef<RoomCommandQueue | null>(null);
@@ -156,7 +212,12 @@ export function RoomPage() {
     lastAction: null as string | null,
   });
   const stallCountRef = useRef(0);
-  const seekingRef = useRef(false);
+  const seekGestureRef = useRef<{
+    pointerId: number;
+    start: number;
+    width: number;
+    duration: number;
+  } | null>(null);
   const seekDraftRef = useRef<number | null>(null);
   const pendingSeekRef = useRef<{
     commandId: string;
@@ -171,6 +232,8 @@ export function RoomPage() {
   const latestIsHostRef = useRef(false);
   const programEnabledRef = useRef(false);
   const [programEnabled, setProgramEnabled] = useState(false);
+  const [programBlocked, setProgramBlocked] = useState(false);
+  const [programOutput] = useState(() => new ProgramOutput(setProgramBlocked));
   const [playheadSec, setPlayheadSec] = useState(0);
   const [bufferedAheadSec, setBufferedAheadSec] = useState(0);
   const [syncDeltaMs, setSyncDeltaMs] = useState<number | null>(null);
@@ -213,6 +276,14 @@ export function RoomPage() {
   });
   const voiceState = voice.state.connection;
   const anyoneSpeaking = voice.anyoneSpeaking;
+  // Keyed video and control elements are replaced on a new film. The local
+  // mix belongs to the listener, not the current media or the WHEP reader.
+  const programMix = useRef({
+    accountId: account?.id,
+    lastAudible: preferences.programVolume || 100,
+    level: programOutputVolume(preferences, anyoneSpeaking),
+    priming: false,
+  });
   const [publishConfig, setPublishConfig] = useState<{
     url: string;
     token: string;
@@ -235,33 +306,48 @@ export function RoomPage() {
   );
   const media = useQuery({
     queryKey: ["room-media", snapshot?.media?.id],
-    queryFn: () => api<MediaItem>(`/api/v1/media/${snapshot?.media?.id ?? ""}`),
+    queryFn: ({ signal }) =>
+      api<MediaItem>(`/api/v1/media/${snapshot?.media?.id ?? ""}`, { signal }),
     enabled: Boolean(snapshot?.media?.id),
   });
   const library = useQuery({
     queryKey: adminQueryKeys.media,
-    queryFn: () => api<MediaItem[]>("/api/v1/media"),
+    queryFn: ({ signal }) => api<MediaItem[]>("/api/v1/media", { signal }),
     enabled: isHost && Boolean(adminCsrf),
   });
   const hostProgramEnabled = shouldLoadHostProgram(isHost, adminCsrf);
   const program = useQuery({
     queryKey: adminQueryKeys.program,
-    queryFn: () => api<ProgramQueue | null>("/api/v1/admin/program"),
+    queryFn: ({ signal }) =>
+      api<ProgramQueue | null>("/api/v1/admin/program", { signal }),
     enabled: hostProgramEnabled,
     refetchInterval: hostProgramEnabled ? 5000 : false,
   });
   const edgeTransfers = useQuery({
     queryKey: adminQueryKeys.edgeTransfers,
-    queryFn: () => api<EdgeTransfer[]>("/api/v1/admin/edge/transfers"),
+    queryFn: ({ signal }) =>
+      api<EdgeTransfer[]>("/api/v1/admin/edge/transfers", { signal }),
     enabled: hostProgramEnabled,
     refetchInterval: hostProgramEnabled ? 5000 : false,
   });
   const liveStatus = useQuery({
     queryKey: ["live-status", roomId],
-    queryFn: () => api<LiveStatus>(`/api/v1/rooms/${roomId}/live/status`),
+    queryFn: ({ signal }) =>
+      api<LiveStatus>(`/api/v1/rooms/${roomId}/live/status`, { signal }),
     enabled: joined && snapshot?.mode === "live",
     refetchInterval: 2000,
+    retry: false,
   });
+  // Failed polling says nothing about the current WebRTC stream. Don't reuse
+  // stale counters or tear down an already working player on this evidence.
+  const liveReading = liveStatus.isError ? undefined : liveStatus.data;
+  const liveIssue = sourceIssue(liveReading);
+  const liveState = liveStatus.isError
+    ? "unknown"
+    : liveIssue
+      ? "offline"
+      : liveReading?.state;
+  latestLiveSource.current = liveReading;
   const durationSec =
     snapshot?.media?.durationSec ?? (media.data?.durationMs ?? 0) / 1000;
   const displayedPositionSec = clamp(
@@ -285,6 +371,25 @@ export function RoomPage() {
       item.mediaId ? [item.mediaId] : [],
     ) ?? [],
   );
+  const isVod = snapshot?.mode === "vod";
+  const isLive = snapshot?.mode === "live";
+  const canWatch = isVod || (isLive && !isHost);
+  const screen = useScreenChrome({
+    roomId,
+    screenRef,
+    active: joined && canWatch,
+    autoHide:
+      programEnabled &&
+      !syncFailed &&
+      vodStatus?.phase !== "autoplay-blocked" &&
+      (isVod
+        ? snapshot?.transport?.state === "playing"
+        : liveProgramState === "playing"),
+    canControl: hostControlsReady && isVod,
+    keyToTalk: preferences.pushToTalk,
+    onTogglePlayback: () => void toggleVodPlayback(),
+    onSkip: (delta) => commitSeek(displayedPositionSec + delta),
+  });
 
   roomIdRef.current = roomId;
   latestProgramRef.current = program.data;
@@ -307,13 +412,21 @@ export function RoomPage() {
     playbackComparisonRef.current = "normal";
     setPlaybackComparison("normal");
     setJoined(false);
+    setMayRetryEntry(false);
     setTransientVoiceVolumes({});
     setSnapshot(null);
     setPlaybackReports(null);
     setReportCopyState("");
     setReportText("");
+    setPublishConfig(null);
+    setPublishConfigError("");
+    setCompactAudience(false);
+    setManagingSeats(false);
+    closingRoomRef.current = false;
+    setError("");
     return () => {
       mountedRef.current = false;
+      transportWake.clear();
       window.clearTimeout(refreshTimerRef.current);
       vodControllerRef.current?.reset();
       commandQueueRef.current?.reset();
@@ -328,10 +441,10 @@ export function RoomPage() {
   useEffect(() => {
     let active = true;
     const generation = currentSessionGeneration();
-    const abort = new AbortController();
-    void api<VoiceBootstrap>(`/api/v1/rooms/${roomId}/bootstrap`, {
-      signal: abort.signal,
-    })
+    const request = openScreenRequest<VoiceBootstrap>(
+      `/api/v1/rooms/${roomId}/bootstrap`,
+    );
+    void request.response
       .then((bootstrap) => {
         if (!active || generation !== currentSessionGeneration()) return;
         setAccount(bootstrap.account);
@@ -342,26 +455,59 @@ export function RoomPage() {
         serverClockRef.current.calibrate(bootstrap.snapshot.serverNowMs);
         setJoined(true);
       })
-      .catch(() => {
-        if (active && generation === currentSessionGeneration())
-          setError("当前设备未持有观影席，请返回门厅重新接管");
+      .catch((reason: unknown) => {
+        if (!active || generation !== currentSessionGeneration()) return;
+        if (
+          reason instanceof ApiError &&
+          [400, 401, 403, 404, 410].includes(reason.status)
+        ) {
+          setError(
+            reason.status === 401 || reason.status === 403
+              ? "登录或席位已失效，请返回门厅确认。"
+              : "这个放映室已关闭或不存在。",
+          );
+          return;
+        }
+        setMayRetryEntry(true);
+        setError("暂时无法连接放映室，请检查网络后重试。");
       });
     return () => {
       active = false;
-      abort.abort();
+      request.cancel();
     };
-  }, [roomId, setAccount, setMemberId, setRoomCsrf]);
+  }, [roomId, setAccount, setMemberId, setRoomCsrf, entryAttempt]);
 
-  useEffect(() => {
-    if (videoRef.current)
-      videoRef.current.volume = programOutputVolume(
-        preferences,
-        anyoneSpeaking,
-      );
+  function applyProgramMix(video: HTMLVideoElement) {
+    programOutput.apply(video, programMix.current);
+  }
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    return () => programOutput.release(video);
+  }, [programOutput, joined, snapshot?.media?.id, snapshot?.mode]);
+
+  useEffect(() => () => programOutput.dispose(), [programOutput, roomId]);
+
+  useLayoutEffect(() => {
+    const mix = programMix.current;
+    if (mix.accountId !== account?.id) {
+      mix.accountId = account?.id;
+      mix.lastAudible = 100;
+    }
+    if (preferences.programVolume > 0)
+      mix.lastAudible = preferences.programVolume;
+    mix.level = programOutputVolume(preferences, anyoneSpeaking);
+    if (videoRef.current) applyProgramMix(videoRef.current);
   }, [
+    account?.id,
     preferences.programVolume,
     preferences.autoDuck,
+    preferences.duckPercent,
     anyoneSpeaking,
+    joined,
+    isHost,
+    playbackComparison,
+    snapshot?.media?.id,
     snapshot?.mode,
   ]);
 
@@ -390,15 +536,19 @@ export function RoomPage() {
   }, [voice.state.microphone]);
 
   useEffect(() => {
-    sessionStorage.setItem(
-      "simplewatch.room-state",
-      JSON.stringify({
-        roomId: roomId.slice(0, 8),
-        connected,
-        voiceState,
-        revision: snapshot?.revision ?? null,
-      }),
-    );
+    try {
+      browserReportStorage()?.setItem(
+        "simplewatch.room-state",
+        JSON.stringify({
+          roomId: roomId.slice(0, 8),
+          connected,
+          voiceState,
+          revision: snapshot?.revision ?? null,
+        }),
+      );
+    } catch {
+      // A blocked or full store must never end playback or a voice call.
+    }
   }, [connected, roomId, snapshot?.revision, voiceState]);
 
   useEffect(() => {
@@ -439,15 +589,19 @@ export function RoomPage() {
   useEffect(() => {
     setSeekDraftSec(null);
     seekDraftRef.current = null;
-    seekingRef.current = false;
+    seekGestureRef.current = null;
     setPlayheadSec(0);
     setBufferedAheadSec(0);
     stallCountRef.current = 0;
   }, [snapshot?.media?.id, snapshot?.mode]);
 
   useEffect(() => {
-    if (!joined || !isHost || snapshot?.mode !== "live" || publishConfig)
+    if (!joined || !isHost || snapshot?.mode !== "live") {
+      setPublishConfig(null);
+      setPublishConfigError("");
       return;
+    }
+    if (publishConfig) return;
     let cancelled = false;
     setPublishConfigError("");
     void api<{ url: string; token: string }>(
@@ -506,9 +660,13 @@ export function RoomPage() {
         window.clearTimeout(refreshTimerRef.current);
         refreshRequestRef.current = null;
         if ([4001, 4003, 4010].includes(event.code)) {
-          closeLiveProgram();
+          stopRoomMedia();
           void voice.disconnect();
-          if (event.code === 4010 && closingRoomRef.current) return;
+          // Room closure is final even if the HTTP acknowledgement is lost.
+          if (event.code === 4010 && closingRoomRef.current) {
+            void navigate("/admin", { replace: true });
+            return;
+          }
           setError(
             event.code === 4003
               ? "你已被主持人移出放映室"
@@ -602,6 +760,11 @@ export function RoomPage() {
           if (stable) {
             clockOffsetMsRef.current = stable.offsetMs;
             serverClockRef.current.calibrate(Date.now() + stable.offsetMs);
+            liveClockRef.current.calibrate(
+              stable.roundTripMs,
+              performance.now(),
+            );
+            transportWake.recalibrate();
             setClockRttMs(Math.round(stable.roundTripMs));
           }
         }
@@ -653,6 +816,10 @@ export function RoomPage() {
       )
         getVodController().setVisible(document.visibilityState !== "hidden");
       if (document.visibilityState === "hidden") {
+        if (latestSnapshotRef.current?.mode === "live") {
+          clearLiveMeasurements();
+          window.clearTimeout(firstFrameTimer.current);
+        }
         liveRecoveryRef.current.shouldRecover({
           generation: liveReaderGenerationRef.current,
           atMs: performance.now(),
@@ -664,6 +831,8 @@ export function RoomPage() {
         });
         return;
       }
+      if (liveStateRef.current === "connecting")
+        watchForLiveFrame(liveReaderGenerationRef.current);
       const socket = socketRef.current;
       if (socket?.readyState === WebSocket.OPEN) {
         scheduleClockBurst(socket);
@@ -756,9 +925,17 @@ export function RoomPage() {
       )
         getVodController().notifyMediaEvent("frame", frameRef.current);
       if (latestSnapshotRef.current?.mode === "live") {
+        liveClockRef.current.observe(
+          metadata.rtpTimestamp,
+          metadata.expectedDisplayTime,
+          _now,
+        );
+        if (!liveHasFrameRef.current)
+          window.clearTimeout(firstFrameTimer.current);
         liveHasFrameRef.current = true;
         if (liveStateRef.current !== "playing") {
           liveStateRef.current = "playing";
+          setLiveNotice("");
           setLiveProgramState("playing");
         }
       }
@@ -790,8 +967,8 @@ export function RoomPage() {
       closeLiveProgram();
       return;
     }
-    if (!programEnabled || liveStatus.data?.state !== "online") {
-      if (liveStatus.data?.state === "offline") closeLiveProgram();
+    if (!programEnabled || liveState !== "online") {
+      if (liveState === "offline") closeLiveProgram();
       return;
     }
     if (
@@ -801,13 +978,7 @@ export function RoomPage() {
       !liveRetryTimerRef.current
     )
       void enableLiveProgram();
-  }, [
-    isHost,
-    liveRetry,
-    liveStatus.data?.state,
-    programEnabled,
-    snapshot?.mode,
-  ]);
+  }, [isHost, liveRetry, liveState, programEnabled, snapshot?.mode]);
 
   useEffect(
     () => () => {
@@ -1009,9 +1180,10 @@ export function RoomPage() {
       frameRef.current = null;
       frameObservedAtMsRef.current = null;
       resetVodEffectCounters();
+      transportWake.clear();
       vodControllerRef.current?.reset();
       seekDraftRef.current = null;
-      seekingRef.current = false;
+      seekGestureRef.current = null;
       setSeekDraftSec(null);
       pendingSeekRef.current = null;
       setPendingSeekSec(null);
@@ -1102,7 +1274,8 @@ export function RoomPage() {
         play: () => videoRef.current?.play(),
         pause: () => videoRef.current?.pause(),
         setPrimingMuted: (muted) => {
-          if (videoRef.current) videoRef.current.muted = muted;
+          programMix.current.priming = muted;
+          if (videoRef.current) applyProgramMix(videoRef.current);
         },
       },
       onStatus: (status) => {
@@ -1160,14 +1333,18 @@ export function RoomPage() {
       socket?.readyState !== WebSocket.OPEN
     )
       return;
+    if (current.mode === "live" && (document.hidden || latestIsHostRef.current))
+      return;
     const phase = vodStatusRef.current?.phase;
     const state: PlaybackStatus["state"] =
       current.mode === "live"
-        ? liveStateRef.current === "playing"
-          ? "playing"
-          : liveStateRef.current === "error"
-            ? "error"
-            : "reconnecting"
+        ? !programEnabledRef.current
+          ? "user-action-required"
+          : liveStateRef.current === "playing"
+            ? "playing"
+            : liveStateRef.current === "error"
+              ? "error"
+              : "reconnecting"
         : phase === "disabled" || phase === "autoplay-blocked"
           ? "user-action-required"
           : phase === "preparing" || !phase
@@ -1185,14 +1362,28 @@ export function RoomPage() {
       revision: current.revision,
       readyState: video.readyState,
       videoFrames: frameRef.current?.presentedFrames ?? null,
-      fps:
-        current.mode === "live"
-          ? (liveStatsRef.current?.renderedFramesPerSecond ?? null)
-          : null,
+      ...(current.mode === "live"
+        ? livePlaybackFields(
+            liveStatsRef.current,
+            performance.now() - liveSampleAtRef.current,
+            state === "playing",
+            pendingFreezesRef.current,
+          )
+        : { fps: null }),
     };
+    if (payload.liveStats && state === "playing") {
+      Object.assign(
+        payload.liveStats,
+        liveClockRef.current.report(
+          performance.now(),
+          serverClockRef.current.serverNowMs(),
+        ),
+      );
+    }
     socket.send(
       JSON.stringify(envelope(roomIdRef.current, "playback.status", payload)),
     );
+    pendingFreezesRef.current = null;
   }
 
   function command(
@@ -1235,7 +1426,7 @@ export function RoomPage() {
     const sequence = nextPlaybackSequence(
       roomId,
       progressSequenceRef.current,
-      window.sessionStorage,
+      browserReportStorage(),
     );
     const videoPosition = videoRef.current?.currentTime;
     const progress = buildPlaybackProgress({
@@ -1265,6 +1456,8 @@ export function RoomPage() {
     const currentProgram = latestProgramRef.current;
     const currentSnapshot = latestSnapshotRef.current;
     if (
+      !hostControlsReady ||
+      playbackComparisonRef.current === "native" ||
       !currentProgram ||
       !currentSnapshot ||
       !item.mediaId ||
@@ -1291,6 +1484,10 @@ export function RoomPage() {
     decision: DepartureDecision | undefined,
   ): void {
     const currentSnapshot = latestSnapshotRef.current;
+    if (!hostControlsReady || playbackComparisonRef.current === "native") {
+      restoreActivationFocus();
+      return;
+    }
     const commandId = command(
       buildProgramActivationCommand(
         { id: activation.programQueueId },
@@ -1391,16 +1588,35 @@ export function RoomPage() {
     });
     controller.setVisible(document.visibilityState !== "hidden");
     controller.setEnabled(programEnabledRef.current);
+    if (programEnabledRef.current)
+      transportWake.schedule(transport.anchoredAtServerMs);
     if (mediaEvent && mediaEvent !== "waiting") {
       controller.notifyMediaEvent(mediaEvent);
     } else if (!mediaEvent) controller.tick();
     if (event !== "periodic") writeProgramDiagnostics(video, event);
   }
 
+  function watchForLiveFrame(generation: number) {
+    window.clearTimeout(firstFrameTimer.current);
+    if (document.hidden) return;
+    firstFrameTimer.current = window.setTimeout(() => {
+      if (
+        generation !== liveReaderGenerationRef.current ||
+        document.hidden ||
+        !programEnabledRef.current ||
+        liveStateRef.current !== "connecting" ||
+        latestSnapshotRef.current?.mode !== "live"
+      )
+        return;
+      scheduleLiveRetry("直播首帧等待超时，正在恢复连接");
+    }, 12_000);
+  }
+
   async function enableLiveProgram() {
     if (
       !roomCsrf ||
       liveReaderRef.current ||
+      liveRetryTimerRef.current ||
       liveConnectingRef.current ||
       liveRetryBlockedRef.current ||
       latestIsHostRef.current
@@ -1410,11 +1626,16 @@ export function RoomPage() {
     liveConnectingRef.current = true;
     liveStateRef.current = "connecting";
     setLiveProgramState("connecting");
+    setLiveNotice("");
+    const request = new AbortController();
+    liveAccessRequest.current = request;
+    watchForLiveFrame(generation);
     try {
       const credential = await api<{ url: string; token: string }>(
         `/api/v1/rooms/${roomId}/credentials`,
         {
           method: "POST",
+          signal: request.signal,
           headers: { "x-csrf-token": roomCsrf },
           body: JSON.stringify({ purpose: "whep" }),
         },
@@ -1469,9 +1690,11 @@ export function RoomPage() {
             { once: true },
           );
           const sourceChanged = video.srcObject !== stream;
-          video.srcObject = stream;
-          if (sourceChanged) startFrameObservation();
-          video.volume = preferences.programVolume / 100;
+          if (sourceChanged) {
+            video.srcObject = stream;
+            startFrameObservation();
+          }
+          applyProgramMix(video);
           writeProgramDiagnostics(video, "live-track-added");
           if (
             stream.getAudioTracks().length !== 1 ||
@@ -1488,6 +1711,7 @@ export function RoomPage() {
                 return;
               if (typeof video.requestVideoFrameCallback !== "function") {
                 liveStateRef.current = "playing";
+                setLiveNotice("");
                 setLiveProgramState("playing");
               }
             })
@@ -1499,16 +1723,16 @@ export function RoomPage() {
                 return;
               liveStateRef.current = "error";
               setLiveProgramState("error");
-              setError(
+              setLiveNotice(
                 reason instanceof Error && reason.name === "NotSupportedError"
                   ? "当前设备无法播放直播编码；服务器不会转码"
-                  : "浏览器未开始播放，请点击“启用节目声音”恢复",
+                  : "浏览器未开始播放，请点击“恢复节目”",
               );
             });
         },
-        onError: (readerError) => {
+        onError: () => {
           if (generation === liveReaderGenerationRef.current)
-            scheduleLiveRetry(`直播信号中断，正在重连：${readerError}`);
+            scheduleLiveRetry("直播信号中断，正在恢复连接");
         },
       });
       if (generation === liveReaderGenerationRef.current)
@@ -1524,7 +1748,7 @@ export function RoomPage() {
         liveRetryBlockedRef.current = true;
         liveStateRef.current = "error";
         setLiveProgramState("error");
-        setError("直播访问权限已失效，请返回门厅确认当前设备席位");
+        setLiveNotice("直播访问权限已失效，请返回门厅确认当前设备席位");
       } else if (generation === liveReaderGenerationRef.current)
         scheduleLiveRetry(
           readerError instanceof Error
@@ -1532,19 +1756,25 @@ export function RoomPage() {
             : "直播连接失败，正在重试",
         );
     } finally {
+      if (liveAccessRequest.current === request)
+        liveAccessRequest.current = null;
       if (generation === liveReaderGenerationRef.current)
         liveConnectingRef.current = false;
     }
   }
 
-  function scheduleLiveRetry(message: string, budgetConsumed = false) {
+  function scheduleLiveRetry(
+    message: string,
+    budgetConsumed = false,
+    delayMs = 2000,
+  ) {
     closeLiveProgram();
     const retry =
       budgetConsumed || liveRecoveryRef.current.requestRetry(performance.now());
     liveRetryBlockedRef.current = !retry;
     liveStateRef.current = "error";
     setLiveProgramState("error");
-    setError(
+    setLiveNotice(
       retry ? message : "直播自动恢复已达到上限，请检查信号后手动重新连接",
     );
     recordPlayerEvent(retry ? "live-recovery" : "live-recovery-stopped");
@@ -1557,11 +1787,24 @@ export function RoomPage() {
         liveRetryTimerRef.current = 0;
         setLiveRetry((value) => value + 1);
       },
-      2000,
+      delayMs,
     );
   }
 
+  function clearLiveMeasurements() {
+    liveClockRef.current.clear();
+    liveSampleAtRef.current = -Infinity;
+    pendingFreezesRef.current = null;
+    liveSamplerRef.current.reset();
+    liveStatsRef.current = null;
+    setLiveStats(null);
+  }
+
   function closeLiveProgram() {
+    setLiveNotice("");
+    liveAccessRequest.current?.abort();
+    liveAccessRequest.current = null;
+    window.clearTimeout(firstFrameTimer.current);
     if (frameModeRef.current === "live") {
       frameCancelRef.current?.();
       frameGenerationRef.current += 1;
@@ -1578,10 +1821,11 @@ export function RoomPage() {
     liveStreamRef.current?.getTracks().forEach((track) => track.stop());
     liveStreamRef.current = null;
     liveTracksRef.current.clear();
-    liveSamplerRef.current.reset();
-    liveStatsRef.current = null;
-    setLiveStats(null);
-    if (videoRef.current?.srcObject) videoRef.current.srcObject = null;
+    clearLiveMeasurements();
+    if (videoRef.current?.srcObject) {
+      programOutput.release(videoRef.current);
+      videoRef.current.srcObject = null;
+    }
     setLiveProgramState("idle");
   }
 
@@ -1594,9 +1838,12 @@ export function RoomPage() {
       document.visibilityState === "hidden"
     )
       return;
+    const sampleAt = performance.now();
+    if (liveStatsRef.current && sampleAt - liveSampleAtRef.current > 3500)
+      clearLiveMeasurements();
     const sample = await liveSamplerRef.current.sample(peer, {
       generation,
-      atMs: performance.now(),
+      atMs: sampleAt,
       renderedFrames: frameRef.current?.presentedFrames ?? null,
     });
     if (
@@ -1606,6 +1853,11 @@ export function RoomPage() {
       document.hidden
     )
       return;
+    if (performance.now() - sampleAt > 3500) return;
+    liveSampleAtRef.current = sampleAt;
+    if (sample.freezes !== null)
+      pendingFreezesRef.current =
+        (pendingFreezesRef.current ?? 0) + sample.freezes;
     liveStatsRef.current = sample;
     setLiveStats(sample);
     try {
@@ -1626,11 +1878,32 @@ export function RoomPage() {
         videoBytesReceived: sample.videoBytesReceived,
         renderedFrames: frameRef.current?.presentedFrames ?? null,
       })
-    )
-      scheduleLiveRetry("持续收包但画面没有推进，正在恢复节目", true);
+    ) {
+      scheduleLiveRetry("持续收包但画面没有推进，正在恢复节目", true, 300);
+      return;
+    }
+    const source = latestLiveSource.current;
+    if (
+      liveRecoveryRef.current.shouldReturnToEdge(
+        generation,
+        performance.now(),
+        sample,
+        liveStateRef.current === "playing" &&
+          programEnabledRef.current &&
+          source?.state === "online" &&
+          source.sourceHealth === "good" &&
+          videoRef.current?.paused === false &&
+          peer.connectionState === "connected",
+      )
+    ) {
+      recordPlayerEvent("live-buffer-rejoin");
+      scheduleLiveRetry("接收缓冲持续积压，正在回到实时画面", true, 100);
+    }
   }
 
   async function enableProgramSound() {
+    programOutput.unlock();
+    setLiveNotice("");
     // Unlock the independent voice graph within the same explicit gesture.
     // This never opens the microphone or changes the VOD timing controller.
     voice.enableAudio();
@@ -1639,8 +1912,7 @@ export function RoomPage() {
     setError("");
     const video = videoRef.current;
     if (video) {
-      video.muted = false;
-      video.volume = programOutputVolume(preferences, anyoneSpeaking);
+      applyProgramMix(video);
       if (
         latestSnapshotRef.current?.mode === "vod" &&
         playbackComparisonRef.current === "native"
@@ -1668,6 +1940,7 @@ export function RoomPage() {
             typeof video.requestVideoFrameCallback !== "function"
           ) {
             liveStateRef.current = "playing";
+            setLiveNotice("");
             setLiveProgramState("playing");
           }
         } catch {
@@ -1676,12 +1949,10 @@ export function RoomPage() {
         }
       }
     }
-    if (
-      !isHost &&
-      snapshot?.mode === "live" &&
-      liveStatus.data?.state === "online"
-    ) {
-      await enableLiveProgram();
+    if (!isHost && snapshot?.mode === "live" && liveState === "online") {
+      if (!video?.srcObject && liveStateRef.current === "error")
+        reconnectLiveProgram();
+      else await enableLiveProgram();
     }
   }
 
@@ -1699,6 +1970,34 @@ export function RoomPage() {
     command({
       kind: current.transport.state === "playing" ? "pause" : "play",
     });
+  }
+
+  function cancelSeekGesture() {
+    seekGestureRef.current = null;
+    seekDraftRef.current = null;
+    setSeekDraftSec(null);
+  }
+
+  // In WebKit, capturing the pointer on a native range can swallow all input
+  // events after the initial press. Use one fixed rail for the whole gesture;
+  // only the release submits a command. Keyboard edits stay native.
+  function previewSeek(pointerId: number, x: number) {
+    const rail = seekGestureRef.current;
+    if (!rail || rail.pointerId !== pointerId) return;
+    // A rounded touch coordinate can miss the endpoint by half a pixel.
+    // On a two-hour film and a phone this would skip several seconds.
+    const offset = x - rail.start;
+    const position =
+      offset <= 0.5
+        ? 0
+        : offset >= rail.width - 0.5
+          ? rail.duration
+          : Math.min(
+              round((offset / rail.width) * rail.duration, 1),
+              rail.duration,
+            );
+    seekDraftRef.current = position;
+    setSeekDraftSec(position);
   }
 
   function commitSeek(positionSec: number) {
@@ -1744,6 +2043,7 @@ export function RoomPage() {
       getCommandQueue().getPendingIds().length
     )
       return;
+    transportWake.clear();
     vodControllerRef.current?.setEnabled(false);
     vodControllerRef.current?.reset();
     vodControllerRef.current = null;
@@ -1752,11 +2052,12 @@ export function RoomPage() {
     programEnabledRef.current = false;
     setProgramEnabled(false);
     setPlaybackComparison(mode);
+    cancelSeekGesture();
     const video = videoRef.current;
     if (video) {
       video.pause();
       video.playbackRate = 1;
-      video.muted = false;
+      applyProgramMix(video);
     }
     vodStatusRef.current = null;
     setVodStatus(null);
@@ -1797,8 +2098,8 @@ export function RoomPage() {
           readyState: video.readyState,
           networkState: video.networkState,
           comparisonMode: playbackComparisonRef.current,
-          muted: video.muted,
-          volume: video.volume,
+          muted: programOutput.level(video) === 0,
+          volume: programOutput.level(video),
           playbackRate: video.playbackRate,
           ...(current?.mode === "vod"
             ? {
@@ -1822,8 +2123,8 @@ export function RoomPage() {
           rejectedLiveTracks: rejectedLiveTracksRef.current,
           syncDeltaMs,
           clockRttMs,
-          serverAudioTracks: liveStatus.data?.audioTrackCount ?? null,
-          serverVideoTracks: liveStatus.data?.videoTrackCount ?? null,
+          serverAudioTracks: liveReading?.audioTrackCount ?? null,
+          serverVideoTracks: liveReading?.videoTrackCount ?? null,
           readerGeneration: liveReaderGenerationRef.current,
         }),
       );
@@ -1850,18 +2151,22 @@ export function RoomPage() {
       controller: vodStatusRef.current,
       program: {
         mode: latestSnapshotRef.current?.mode,
-        codec: media.data?.video.codec,
-        averageBitrateMbps: bitrateMbps,
+        codec: isLive
+          ? liveReading?.videoCodec?.toLowerCase()
+          : media.data?.video.codec,
+        averageBitrateMbps: isLive
+          ? liveStatsRef.current?.bitrateMbps
+          : bitrateMbps,
         currentTimeSec: video?.currentTime,
         durationSec: video?.duration,
         bufferedAheadSec: video ? bufferedAhead(video) : null,
         readyState: video?.readyState,
         networkState: video?.networkState,
         comparisonMode: playbackComparisonRef.current,
-        muted: video?.muted,
+        muted: video ? programOutput.level(video) === 0 : undefined,
         paused: video?.paused,
         seeking: video?.seeking,
-        volume: video?.volume,
+        volume: video ? programOutput.level(video) : undefined,
         playbackRate: video?.playbackRate,
         effects: vodEffectsRef.current,
         positionDriftSec: vodStatusRef.current?.driftSec,
@@ -1898,90 +2203,218 @@ export function RoomPage() {
     }
   }
 
+  // Modal confirmations are asynchronous. An account change, pending device
+  // handoff or room close must not let a stale button operate on a new seat.
+  function guardCurrentSeat() {
+    const generation = currentSessionGeneration();
+    const roomGeneration = roomGenerationRef.current;
+    return () => {
+      const auth = useSession.getState();
+      const current = latestSnapshotRef.current;
+      return Boolean(
+        mountedRef.current &&
+        generation === currentSessionGeneration() &&
+        roomGeneration === roomGenerationRef.current &&
+        current?.roomId === roomId &&
+        current.status === "active" &&
+        auth.account &&
+        auth.account.id === account?.id &&
+        auth.memberId &&
+        auth.memberId === memberId &&
+        current.members.some((entry) => entry.id === memberId) &&
+        latestIsHostRef.current === isHost,
+      );
+    };
+  }
+
   async function removeMember(targetMemberId: string) {
-    if (!roomCsrf || !confirm("确认移出这位成员？对方将立即断开。")) return;
-    const result = await api<RoomSnapshot>(
-      `/api/v1/rooms/${roomId}/members/${targetMemberId}/kick`,
-      {
-        method: "POST",
-        headers: { "x-csrf-token": roomCsrf },
-        body: JSON.stringify({ reason: "host_removed" }),
-      },
+    const target = snapshot?.members.find(
+      (entry) => entry.id === targetMemberId,
     );
-    acceptRoomSnapshot(result);
+    if (!roomCsrf || !isHost || !target || target.id === memberId) return;
+    const current = guardCurrentSeat();
+    if (
+      !(await confirmAction({
+        title: "移出成员？",
+        message: target.nickname + " 将立即断开放映和语音，本场不能再次加入。",
+        confirm: "确认移出",
+        danger: true,
+      }))
+    )
+      return;
+    const csrf = useSession.getState().roomCsrf;
+    if (
+      !current() ||
+      !csrf ||
+      !latestSnapshotRef.current?.members.some(
+        (entry) =>
+          entry.id === targetMemberId && entry.accountId === target.accountId,
+      )
+    )
+      return;
+    try {
+      const result = await api<RoomSnapshot>(
+        `/api/v1/rooms/${roomId}/members/${targetMemberId}/kick`,
+        {
+          method: "POST",
+          headers: { "x-csrf-token": csrf },
+          body: JSON.stringify({ reason: "host_removed" }),
+        },
+      );
+      if (current()) {
+        acceptRoomSnapshot(result);
+        setManagingSeats(false);
+      }
+    } catch (reason) {
+      if (current())
+        setError(reason instanceof Error ? reason.message : "移出成员失败");
+    }
   }
 
   async function requestPublishConfig() {
+    const current = guardCurrentSeat();
+    if (!isHost || !current() || latestSnapshotRef.current?.mode !== "live")
+      return;
     setPublishConfigError("");
     try {
       const result = await api<{ url: string; token: string }>(
         `/api/v1/rooms/${roomId}/live/publish-config`,
         { method: "GET" },
       );
-      setPublishConfig(result);
+      if (current() && latestSnapshotRef.current?.mode === "live")
+        setPublishConfig(result);
     } catch (reason) {
-      setPublishConfigError(
-        reason instanceof Error ? reason.message : "OBS 配置获取失败",
-      );
+      if (current() && latestSnapshotRef.current?.mode === "live")
+        setPublishConfigError(
+          reason instanceof Error ? reason.message : "OBS 配置获取失败",
+        );
     }
   }
 
   async function rotatePublishConfig() {
-    if (!adminCsrf) return;
-    const confirmation = prompt(
-      "这会让正在使用旧配置的 OBS 立即断开。输入“重新生成OBS配置”确认。",
-    );
-    if (confirmation !== "重新生成OBS配置") return;
-    const result = await api<{ url: string; token: string }>(
-      "/api/v1/admin/obs-credentials/rotate",
-      {
-        method: "POST",
-        headers: { "x-csrf-token": adminCsrf },
-        body: JSON.stringify({ confirmation }),
-      },
-    );
-    setPublishConfig(result);
+    if (!adminCsrf || !isHost || !publishConfig) return;
+    const current = guardCurrentSeat();
+    const confirmation = "重新生成OBS配置";
+    if (
+      !(await confirmAction({
+        title: "重新生成 OBS 配置？",
+        message: "旧地址和密钥将立即失效，使用它们的推流会中断。",
+        confirm: "重新生成",
+        requiredText: confirmation,
+        danger: true,
+      }))
+    )
+      return;
+    const csrf = useSession.getState().adminCsrf;
+    if (!current() || !csrf || latestSnapshotRef.current?.mode !== "live")
+      return;
+    setPublishConfigError("");
+    try {
+      const result = await api<{ url: string; token: string }>(
+        "/api/v1/admin/obs-credentials/rotate",
+        {
+          method: "POST",
+          headers: { "x-csrf-token": csrf },
+          body: JSON.stringify({ confirmation }),
+        },
+      );
+      if (current() && latestSnapshotRef.current?.mode === "live")
+        setPublishConfig(result);
+    } catch (reason) {
+      if (current())
+        setPublishConfigError(
+          reason instanceof Error ? reason.message : "重新生成失败",
+        );
+    }
   }
 
   async function leaveRoom() {
-    if (!roomCsrf || !confirm("确认离开放映室？")) return;
-    await api<void>(`/api/v1/rooms/${roomId}/leave`, {
-      method: "POST",
-      headers: { "x-csrf-token": roomCsrf },
-    });
-    closeLiveProgram();
-    await voice.disconnect();
-    setMemberId(null);
-    void navigate("/", { replace: true });
+    if (!roomCsrf || isHost) return;
+    const current = guardCurrentSeat();
+    if (
+      !(await confirmAction({
+        title: "离开放映室？",
+        message: "本场不再自动加入，下次开房时会重新入场。",
+        confirm: "离开放映室",
+        danger: true,
+      }))
+    )
+      return;
+    const csrf = useSession.getState().roomCsrf;
+    if (!current() || !csrf) return;
+    try {
+      await api<void>(`/api/v1/rooms/${roomId}/leave`, {
+        method: "POST",
+        headers: { "x-csrf-token": csrf },
+      });
+      if (!current()) return;
+      stopRoomMedia();
+      await voice.disconnect();
+      if (!current()) return;
+      setMemberId(null);
+      void navigate("/", { replace: true });
+    } catch (reason) {
+      if (current())
+        setError(reason instanceof Error ? reason.message : "离开房间失败");
+    }
   }
 
   async function closeRoom() {
-    if (!roomCsrf || !confirm("确认关闭放映室？所有成员会立即退出。")) return;
+    if (!roomCsrf || !isHost || closingRoomRef.current) return;
+    const current = guardCurrentSeat();
+    if (
+      !(await confirmAction({
+        title: "关闭放映室？",
+        message: "放映和语音会同时结束，所有成员将立即离开。",
+        confirm: "关闭放映室",
+        danger: true,
+      }))
+    )
+      return;
+    const csrf = useSession.getState().roomCsrf;
+    if (!current() || !csrf || closingRoomRef.current) return;
+    const generation = currentSessionGeneration();
+    const currentRoom = () =>
+      mountedRef.current &&
+      roomIdRef.current === roomId &&
+      generation === currentSessionGeneration() &&
+      useSession.getState().account?.id === account?.id;
     closingRoomRef.current = true;
     try {
       await api<void>(`/api/v1/rooms/${roomId}`, {
         method: "DELETE",
-        headers: { "x-csrf-token": roomCsrf },
+        headers: { "x-csrf-token": csrf },
       });
-      closeLiveProgram();
+      if (!currentRoom()) return;
+      stopRoomMedia();
       await voice.disconnect();
-      void navigate("/admin", { replace: true });
+      if (currentRoom()) void navigate("/admin", { replace: true });
     } catch (closeError) {
-      closingRoomRef.current = false;
-      setError(
-        closeError instanceof Error ? closeError.message : "关闭房间失败",
-      );
+      if (currentRoom()) {
+        closingRoomRef.current = false;
+        setError(
+          closeError instanceof Error ? closeError.message : "关闭房间失败",
+        );
+      }
     }
   }
-
-  async function toggleFullscreen() {
-    const screen = screenRef.current;
-    if (!screen) return;
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else await screen.requestFullscreen();
+  function stopRoomMedia() {
+    transportWake.clear();
+    programEnabledRef.current = false;
+    setProgramEnabled(false);
+    vodControllerRef.current?.setEnabled(false);
+    vodControllerRef.current?.reset();
+    const video = videoRef.current;
+    if (video) {
+      video.muted = true;
+      video.pause();
+    }
+    closeLiveProgram();
   }
 
   function reconnectLiveProgram() {
+    programOutput.unlock();
+    setError("");
     closeLiveProgram();
     liveRetryBlockedRef.current = false;
     programEnabledRef.current = true;
@@ -2006,692 +2439,735 @@ export function RoomPage() {
   if (!joined)
     return (
       <main className="room-shell join-room-shell">
-        <Link to="/" className="brand-mark">
-          SW / 门厅
+        <Link to="/" className="room-brand" aria-label="返回门厅">
+          <Brand />
         </Link>
-        <section className="admission-card">
-          <p className="eyebrow">SESSION REQUIRED</p>
-          <h1>这张入场券已经失效。</h1>
-          <p className="muted-copy">
-            请返回门厅。若席位已在另一台设备使用，可以选择在本设备接管。
-          </p>
-          <output>{error}</output>
+        <section className="room-arrival" aria-live="polite">
+          {error ? (
+            <>
+              <span className="room-arrival-icon">
+                <Icon name={mayRetryEntry ? "refresh" : "user"} size={30} />
+              </span>
+              <h1>暂时无法入场</h1>
+              <p>{error}</p>
+              {mayRetryEntry && (
+                <button
+                  type="button"
+                  className="button-primary room-arrival-action"
+                  onClick={() => {
+                    setError("");
+                    setMayRetryEntry(false);
+                    setEntryAttempt((value) => value + 1);
+                  }}
+                >
+                  <Icon name="refresh" size={18} />
+                  重新连接
+                </button>
+              )}
+              <Link
+                to="/"
+                className={
+                  mayRetryEntry
+                    ? "button-quiet room-arrival-action"
+                    : "button-primary room-arrival-action"
+                }
+              >
+                <Icon name="arrow-left" size={18} />
+                返回门厅
+              </Link>
+            </>
+          ) : (
+            <>
+              <FilmLeader />
+              <h1>正在进入放映室</h1>
+            </>
+          )}
         </section>
       </main>
     );
 
+  const appUpdate = latestPlayerBuild && latestPlayerBuild !== PLAYER_BUILD;
+  const native = playbackComparison === "native" && isVod;
+  const playing = snapshot?.transport?.state === "playing";
+  const canRestore =
+    programBlocked ||
+    (vodStatus?.phase === "autoplay-blocked" && isVod) ||
+    (isLive && liveProgramState === "error");
+  const soundButtonLabel = !programEnabled
+    ? "启用节目声音"
+    : canRestore
+      ? "点击恢复节目"
+      : isLive && liveProgramState === "connecting"
+        ? "节目连接中…"
+        : "节目声音已启用";
+  const returnState = { returnTo: "/room/" + roomId };
+  const immersive = screen.theater || screen.fullscreen;
+  const mediaTitle = isLive
+    ? isHost
+      ? "直播控制"
+      : "同步直播"
+    : snapshot?.media?.title;
+  const mediaChoices = library.data?.filter(
+    (item) => item.state === "published" && !programMediaIds.has(item.id),
+  );
+  const activeItem = currentProgramItem(program.data, snapshot?.media?.id);
+  const hostSelection = isHost && (
+    <section className="host-controls" aria-label="主持控制">
+      <strong>主持控制</strong>
+      <label className="room-select-film">
+        <Icon name="film" size={20} />
+        <select
+          aria-label="选择点播影片"
+          disabled={!hostControlsReady}
+          value={isVod && !activeItem ? (snapshot?.media?.id ?? "") : ""}
+          onChange={(event) =>
+            event.target.value &&
+            command({ kind: "select-vod", mediaId: event.target.value })
+          }
+        >
+          <option value="">
+            {isVod || isLive ? "从片库切换" : "选择片库影片"}
+          </option>
+          {mediaChoices?.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.displayName}
+            </option>
+          ))}
+          {library.isLoading && <option disabled>正在读取片库…</option>}
+          {library.isError && <option disabled>片库暂不可用</option>}
+          {mediaChoices?.length === 0 && (
+            <option disabled>暂无可点播的影片</option>
+          )}
+        </select>
+        <Icon name="chevron-down" size={16} />
+      </label>
+      {isLive ? (
+        snapshot?.media && (
+          <button
+            type="button"
+            className="room-source-action"
+            disabled={!hostControlsReady}
+            title="返回服务器影片"
+            onClick={() => command({ kind: "restore-vod" })}
+          >
+            <Icon name="arrow-left" size={18} />
+            返回服务器影片
+          </button>
+        )
+      ) : (
+        <button
+          type="button"
+          className="room-source-action"
+          disabled={!hostControlsReady}
+          onClick={() => command({ kind: "select-live" })}
+        >
+          <Icon name="radio" size={19} />
+          切换直播
+        </button>
+      )}
+      {library.isError && (
+        <button
+          type="button"
+          className="room-light-action"
+          onClick={() => void library.refetch()}
+        >
+          重试片库
+        </button>
+      )}
+    </section>
+  );
+
   return (
-    <main className={`room-shell${theaterMode ? " theater-mode" : ""}`}>
+    <main
+      ref={screenRef}
+      className={`room-shell${screen.theater ? " theater-mode" : ""}${compactAudience ? " room-compact" : ""}`}
+      data-screen-mode={snapshot?.mode ?? "idle"}
+      data-immersive={immersive}
+      data-host={isHost}
+    >
       <header className="room-header">
-        <Link to="/" className="brand-mark">
-          SIMPLEWATCH
-        </Link>
-        <div className="room-code">
-          ROOM <strong>{roomId.slice(0, 8)}</strong>
-        </div>
-        <span className={`signal ${connected ? "online" : ""}`}>
+        <span className="room-brand">
+          <Brand />
+        </span>
+        <span className="room-signal" data-online={connected}>
+          <i aria-hidden="true" />
           {connected ? "同步在线" : "正在重连"}
         </span>
-        <nav className="room-links">
-          {isHost && <Link to="/admin">返回放映控制</Link>}
-          <Link to="/settings">设置</Link>
-          <Link to="/diagnostics">诊断</Link>
-          {isHost ? (
-            <button
-              type="button"
-              className="text-button danger"
-              onClick={() => void closeRoom()}
+        <nav className="room-links" aria-label="放映室操作">
+          {isHost && (
+            <Link
+              to="/admin"
+              className="room-back"
+              aria-label="返回放映控制"
+              title="返回放映控制"
             >
-              关闭房间
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => void leaveRoom()}
-            >
-              退出房间
-            </button>
+              <Icon name="grid" size={19} />
+              <span>放映控制</span>
+            </Link>
           )}
+          <Link
+            to="/settings"
+            className="room-tool"
+            title="设置"
+            aria-label="设置"
+            state={returnState}
+          >
+            <Icon name="settings" size={20} />
+          </Link>
+          <Link
+            to="/diagnostics"
+            className="room-tool room-diagnostic-link"
+            title="诊断"
+            aria-label="诊断"
+            state={returnState}
+          >
+            <Icon name="activity" size={21} />
+          </Link>
+          <button
+            type="button"
+            className="room-roster-toggle"
+            aria-pressed={!compactAudience}
+            aria-controls="room-company"
+            aria-label={compactAudience ? "展开同场侧栏" : "收起同场侧栏"}
+            title={compactAudience ? "展开同场侧栏" : "收起同场侧栏"}
+            onClick={() => {
+              setManagingSeats(false);
+              setCompactAudience((value) => !value);
+            }}
+          >
+            <Icon name="users" size={19} />
+            <span>{onlinePlaybackEndpoints}</span>
+          </button>
+          <button
+            type="button"
+            className="room-exit"
+            aria-label={isHost ? "关闭房间" : "退出房间"}
+            title={isHost ? "关闭房间" : "退出房间"}
+            onClick={() => void (isHost ? closeRoom() : leaveRoom())}
+          >
+            <Icon name="logout" size={19} />
+            <span>{isHost ? "关闭房间" : "退出房间"}</span>
+          </button>
         </nav>
       </header>
-      <div className="program-warning" role="status" aria-label="播放器版本">
-        <span>播放器版本 {PLAYER_BUILD.slice(0, 12)}</span>
-        {latestPlayerBuild && latestPlayerBuild !== PLAYER_BUILD && (
+      <div
+        className={appUpdate ? "room-update" : "sr-only"}
+        role="status"
+        aria-label="播放器版本"
+      >
+        <span className={appUpdate ? "sr-only" : undefined}>
+          播放器版本 {PLAYER_BUILD.slice(0, 12)}
+        </span>
+        {appUpdate && (
           <>
+            <Icon name="refresh" size={18} />
             <span>
-              {" "}
-              · 已有新版 {latestPlayerBuild.slice(0, 12)}
-              ，当前页面尚未更新；不会自动中断播放。
+              已有新版 {latestPlayerBuild.slice(0, 12)}，可在观影结束后更新。
             </span>
-            <button type="button" onClick={() => window.location.reload()}>
+            <button
+              type="button"
+              className="room-light-action"
+              onClick={() => window.location.reload()}
+            >
               刷新更新播放器
             </button>
           </>
         )}
       </div>
+      {screen.notice && (
+        <div className="room-toast" role="status">
+          {screen.notice}
+        </div>
+      )}
       <div className="screen-layout">
-        <section className="screen-frame" ref={screenRef}>
-          <div className="screen-meta">
-            <span>
-              {snapshot?.mode === "vod"
-                ? "VOD PROGRAM"
-                : snapshot?.mode === "live"
-                  ? `LIVE / ${liveLabel(liveStatus.data?.state)}`
-                  : "WAITING FOR REEL"}
-            </span>
-            <span>REV {snapshot?.revision ?? 0}</span>
-            {snapshot?.mode === "vod" && (
-              <span>
-                {playbackComparison === "native"
-                  ? "原生对照 / 不参与同步"
-                  : `SYNC ${syncDeltaMs === null ? "—" : `${syncDeltaMs} ms`}`}{" "}
-                · RTT {clockRttMs === null ? "—" : `${clockRttMs} ms`}
+        <section className="screen-frame" aria-label="放映银幕">
+          <div
+            className="room-player"
+            data-native={native}
+            data-watching={canWatch}
+          >
+            <div className="room-picture">
+              {isLive && !isHost ? (
+                <>
+                  <video
+                    key="live-program"
+                    ref={videoRef}
+                    controls={false}
+                    playsInline
+                    aria-label="直播画面"
+                  />
+                  {liveProgramState !== "playing" && (
+                    <div className="room-live-waiting">
+                      <div className="director-beacon" aria-hidden="true">
+                        <i />
+                        <i />
+                        <i />
+                        <Icon name="radio" size={30} />
+                      </div>
+                      <span>
+                        {liveState === "unknown"
+                          ? "暂时无法确认直播信号，正在重试"
+                          : liveIssue
+                            ? "等待主持人调整推流"
+                            : !liveState
+                              ? "正在检查直播信号"
+                              : liveState === "offline"
+                                ? "等待直播信号"
+                                : !programEnabled
+                                  ? "直播已开始，启用声音加入"
+                                  : liveProgramState === "error"
+                                    ? "直播连接中断"
+                                    : "正在连接直播"}
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : isLive && isHost ? (
+                <LiveDirector status={liveReading} state={liveState} />
+              ) : snapshot?.media ? (
+                <video
+                  key={snapshot.media.id}
+                  aria-label={snapshot.media.title}
+                  ref={videoRef}
+                  data-media-id={snapshot.media.id}
+                  data-comparison-mode={playbackComparison}
+                  src={`/api/v1/media/${snapshot.media.id}/content`}
+                  controls={playbackComparison === "native"}
+                  playsInline
+                  preload="auto"
+                  onLoadedMetadata={(event) => {
+                    updateProgramMetrics(
+                      event.currentTarget,
+                      "loaded-metadata",
+                    );
+                    reconcileVod("loaded-metadata");
+                  }}
+                  onCanPlay={() => reconcileVod("can-play")}
+                  onLoadedData={() => reconcileVod("loaded-data")}
+                  onSeeking={() => reconcileVod("seeking")}
+                  onSeeked={() => reconcileVod("seeked")}
+                  onTimeUpdate={(event) =>
+                    updateProgramMetrics(event.currentTarget, "time-update")
+                  }
+                  onProgress={(event) =>
+                    updateProgramMetrics(event.currentTarget, "progress")
+                  }
+                  onRateChange={(event) => {
+                    recordPlayerEvent("rate-observed");
+                    writeProgramDiagnostics(event.currentTarget, "rate-change");
+                  }}
+                  onStalled={(event) => {
+                    // A stalled download can coexist with playable buffered data.
+                    // Observe it; only waiting invokes playback recovery protection.
+                    recordPlayerEvent("media-stalled");
+                    writeProgramDiagnostics(event.currentTarget, "stalled");
+                  }}
+                  onPlaying={(event) => {
+                    updateProgramMetrics(event.currentTarget, "playing");
+                    reconcileVod("playing");
+                  }}
+                  onPause={(event) => {
+                    updateProgramMetrics(event.currentTarget, "pause");
+                    sendPlaybackProgress(false);
+                  }}
+                  onEnded={(event) => {
+                    updateProgramMetrics(event.currentTarget, "ended");
+                    sendPlaybackProgress(false);
+                  }}
+                  onWaiting={(event) => {
+                    stallCountRef.current += 1;
+                    updateProgramMetrics(event.currentTarget, "waiting");
+                    reconcileVod("waiting");
+                  }}
+                  onError={(event) => {
+                    updateProgramMetrics(event.currentTarget, "error");
+                    reconcileVod("error");
+                    setError(
+                      mediaErrorMessage(
+                        event.currentTarget.error?.code ?? null,
+                        media.data?.video.codec,
+                      ),
+                    );
+                  }}
+                >
+                  {media.data?.subtitles.map((subtitle) => (
+                    <track
+                      key={subtitle.id}
+                      data-caption-id={subtitle.id}
+                      kind="subtitles"
+                      src={`/api/v1/subtitles/${subtitle.id}`}
+                      srcLang={subtitle.language}
+                      label={subtitle.label}
+                    />
+                  ))}
+                </video>
+              ) : (
+                <div className="blank-screen" data-standby={!isHost}>
+                  <Projector />
+                  <h1 className="sr-only">放映室待机</h1>
+                  {isHost && (
+                    <div className="room-idle-content">{hostSelection}</div>
+                  )}
+                </div>
+              )}
+              {seekDraftSec !== null && isVod && !native && (
+                <output aria-live="off" className="room-seek-time">
+                  {formatMediaTime(seekDraftSec)}
+                  <span> / {formatMediaTime(durationSec)}</span>
+                </output>
+              )}
+            </div>
+            {canWatch && (
+              <ProgramControls
+                key={isLive ? "live" : snapshot?.media?.id}
+                videoRef={videoRef}
+                live={isLive}
+                native={native}
+                playing={playing}
+                host={isHost}
+                canControl={hostControlsReady}
+                pending={pendingCommandCount > 0}
+                allowRate={playbackComparison === "normal"}
+                rate={snapshot?.transport?.rate ?? 1}
+                volume={preferences.programVolume}
+                subtitles={media.data?.subtitles}
+                soundButtonLabel={soundButtonLabel}
+                soundUnlocked={programEnabled}
+                canRestore={canRestore}
+                fullscreen={screen.fullscreen}
+                theater={screen.theater}
+                onToggle={() => void toggleVodPlayback()}
+                onSeek={(delta) => commitSeek(displayedPositionSec + delta)}
+                onRate={(rate) => command({ kind: "set-rate", rate })}
+                onVolume={(programVolume) =>
+                  setPreferences((current) => ({ ...current, programVolume }))
+                }
+                onToggleMute={() =>
+                  setPreferences((current) => ({
+                    ...current,
+                    programVolume:
+                      current.programVolume > 0
+                        ? 0
+                        : programMix.current.lastAudible,
+                  }))
+                }
+                onSound={() => void enableProgramSound()}
+                onReconnect={reconnectLiveProgram}
+                onFullscreen={() => void screen.toggleFullscreen()}
+                onTheater={screen.toggleTheater}
+              >
+                <div
+                  className="playback-scrubber"
+                  data-seeking={seekDraftSec !== null}
+                >
+                  <time>
+                    <span aria-hidden="true">
+                      {formatMediaTime(durationSec)}
+                    </span>
+                    <span>{formatMediaTime(displayedPositionSec)}</span>
+                  </time>
+                  <input
+                    key={`${roomId}:${snapshot?.mode}:${snapshot?.media?.id ?? "none"}`}
+                    aria-label="播放进度"
+                    aria-valuetext={
+                      formatMediaTime(displayedPositionSec) +
+                      " / " +
+                      formatMediaTime(durationSec)
+                    }
+                    type="range"
+                    min="0"
+                    max={Math.max(durationSec, 0.1)}
+                    step="0.1"
+                    disabled={!hostControlsReady || durationSec <= 0}
+                    value={displayedPositionSec}
+                    style={
+                      {
+                        "--playhead-percent": `${durationSec ? (displayedPositionSec / durationSec) * 100 : 0}%`,
+                        "--buffered-percent": `${durationSec ? (Math.min(durationSec, playheadSec + bufferedAheadSec) / durationSec) * 100 : 0}%`,
+                      } as CSSProperties
+                    }
+                    onPointerDown={(event) => {
+                      const input = event.currentTarget;
+                      if (
+                        input.disabled ||
+                        !event.isPrimary ||
+                        event.button !== 0 ||
+                        seekGestureRef.current
+                      )
+                        return;
+                      event.preventDefault();
+                      const rect = input.getBoundingClientRect();
+                      const thumb = Number.parseFloat(
+                        getComputedStyle(input).getPropertyValue("--thumb"),
+                      );
+                      if (!(thumb > 0 && rect.width > thumb)) return;
+                      input.focus({ preventScroll: true });
+                      input.setPointerCapture(event.pointerId);
+                      seekGestureRef.current = {
+                        pointerId: event.pointerId,
+                        start: rect.left + thumb / 2,
+                        width: rect.width - thumb,
+                        duration: durationSec,
+                      };
+                      previewSeek(event.pointerId, event.clientX);
+                    }}
+                    onPointerMove={(event) =>
+                      previewSeek(event.pointerId, event.clientX)
+                    }
+                    onChange={(event) => {
+                      if (seekGestureRef.current) return;
+                      seekDraftRef.current = Number(event.currentTarget.value);
+                      setSeekDraftSec(seekDraftRef.current);
+                    }}
+                    onPointerUp={(event) => {
+                      if (seekGestureRef.current?.pointerId !== event.pointerId)
+                        return;
+                      seekGestureRef.current = null;
+                      if (!hostControlsReady || seekDraftRef.current === null)
+                        return cancelSeekGesture();
+                      commitSeek(seekDraftRef.current);
+                    }}
+                    onPointerCancel={(event) => {
+                      if (seekGestureRef.current?.pointerId === event.pointerId)
+                        cancelSeekGesture();
+                    }}
+                    onLostPointerCapture={(event) => {
+                      if (seekGestureRef.current?.pointerId === event.pointerId)
+                        cancelSeekGesture();
+                    }}
+                    onKeyUp={(event) => {
+                      if (
+                        [
+                          "ArrowLeft",
+                          "ArrowRight",
+                          "Home",
+                          "End",
+                          "PageUp",
+                          "PageDown",
+                        ].includes(event.key) &&
+                        !seekGestureRef.current &&
+                        seekDraftRef.current !== null
+                      )
+                        commitSeek(Number(event.currentTarget.value));
+                    }}
+                    onBlur={(event) => {
+                      if (seekGestureRef.current) return cancelSeekGesture();
+                      if (seekDraftRef.current === null) return;
+                      commitSeek(Number(event.currentTarget.value));
+                    }}
+                  />
+                  <time>{formatMediaTime(durationSec)}</time>
+                </div>
+              </ProgramControls>
+            )}
+          </div>
+          <div className="screen-meta" data-idle={!isVod && !isLive}>
+            <div className="room-title">
+              <span className="room-source-type" data-live={isLive}>
+                {isLive
+                  ? `LIVE / ${liveIssue ? "检查信号" : liveLabel(liveState)}`
+                  : isVod
+                    ? "点播"
+                    : "准备放映"}
+              </span>
+              <span className="sr-only">REV {snapshot?.revision ?? 0}</span>
+              {mediaTitle && <h1 title={mediaTitle}>{mediaTitle}</h1>}
+            </div>
+            {isVod && (
+              <div className="room-sync">
+                <span role="status">
+                  {native
+                    ? "原生对照 / 不参与同步"
+                    : vodPhaseLabel(vodStatus?.phase)}
+                </span>
+                <span>
+                  {native
+                    ? ""
+                    : `SYNC ${syncDeltaMs === null ? "—" : `${syncDeltaMs} ms`} · `}
+                  RTT {clockRttMs === null ? "—" : `${clockRttMs} ms`}
+                </span>
+              </div>
+            )}
+            {isLive && !isHost && liveProgramState === "playing" && (
+              <span className="room-sync" data-health={liveStats?.health}>
+                {viewerHealthLabel(liveStats?.health)}
               </span>
             )}
           </div>
-          {syncFailed && snapshot?.mode === "vod" && (
-            <div className="program-warning" role="alert">
-              <strong>本机同步暂未收敛</strong>
-              <span>
-                自动定位已停止，避免反复跳转。请检查网络或媒体错误后重试。
-              </span>
-              <button type="button" onClick={() => reloadVodProgram()}>
+          {syncFailed && isVod && !native && (
+            <div className="room-alert" role="alert">
+              <Icon name="alert" size={21} />
+              <span>暂时无法同步，已停止反复跳转。</span>
+              <button
+                type="button"
+                className="room-light-action"
+                onClick={reloadVodProgram}
+              >
                 重新同步节目
               </button>
             </div>
           )}
-          {media.data?.video.codec === "hevc" && !supportsHevcPlayback() && (
-            <div className="program-warning" role="status">
-              这条影片使用
-              H.265。当前浏览器未声明支持，仍可尝试播放；若出现黑屏或解码错误，请换用支持
-              H.265 的 Safari、Edge 或设备。
-            </div>
-          )}
-          {snapshot?.mode === "vod" && highLoadVod && media.data && (
-            <div className="program-warning high-load-warning" role="status">
-              <strong>原片播放提示</strong>
-              <span>
-                {media.data.video.width ?? "?"}×{media.data.video.height ?? "?"}{" "}
-                · {bitrateMbps.toFixed(1)}
-                Mbps / 播放端
-              </span>
-              <span>
-                当前 {onlinePlaybackEndpoints} 个在线端理论聚合约{" "}
-                {aggregateBitrateMbps.toFixed(1)}{" "}
-                Mbps。服务器不会转码。单端卡顿需要分别核对缓冲、解码和同步控制动作，
-                不能仅凭设备差异认定硬件不足，也不能仅凭 RTT 判断播放是否流畅。
-              </span>
-            </div>
-          )}
-          {snapshot?.mode === "live" && !isHost ? (
-            <video
-              key="live-program"
-              ref={videoRef}
-              controls={false}
-              playsInline
-            />
-          ) : snapshot?.mode === "live" && isHost ? (
-            <div className="live-director-view">
-              <p className="eyebrow">LIVE CONTROL / OBS</p>
-              <h2>{liveLabel(liveStatus.data?.state)}</h2>
-              <p>
-                直播节目只发送给观看者。放映者在此只保留播控与语音，避免回传节目音频造成重复。
-              </p>
-              <p className="live-track-status">
-                节目轨道：视频 {liveStatus.data?.videoTrackCount ?? 0} / 音频{" "}
-                {liveStatus.data?.audioTrackCount ?? 0}
-              </p>
-              <p className="live-track-status">
-                OBS 上行：
-                {liveStatus.data?.sourceBitrateMbps?.toFixed(2) ?? "—"} Mbps ·
-                丢包{" "}
-                {liveStatus.data?.sourcePacketLossPercent?.toFixed(2) ?? "—"}%
-              </p>
-              {liveStatus.data?.state === "online" &&
-                liveStatus.data.audioTrackCount !== 1 && (
-                  <p className="program-warning">
-                    直播应当只有 1 条 Opus 音轨。请先停止推流并检查 OBS
-                    音频来源。
-                  </p>
-                )}
-              <button
-                disabled={!hostControlsReady}
-                onClick={() => command({ kind: "restore-vod" })}
-              >
-                返回服务器影片
-              </button>
-            </div>
-          ) : snapshot?.media ? (
-            <video
-              key={snapshot.media.id}
-              ref={videoRef}
-              data-media-id={snapshot.media.id}
-              data-comparison-mode={playbackComparison}
-              src={`/api/v1/media/${snapshot.media.id}/content`}
-              controls={playbackComparison === "native"}
-              playsInline
-              preload="auto"
-              onLoadedMetadata={(event) => {
-                updateProgramMetrics(event.currentTarget, "loaded-metadata");
-                reconcileVod("loaded-metadata");
-              }}
-              onCanPlay={() => reconcileVod("can-play")}
-              onLoadedData={() => reconcileVod("loaded-data")}
-              onSeeking={() => reconcileVod("seeking")}
-              onSeeked={() => reconcileVod("seeked")}
-              onTimeUpdate={(event) =>
-                updateProgramMetrics(event.currentTarget, "time-update")
-              }
-              onProgress={(event) =>
-                updateProgramMetrics(event.currentTarget, "progress")
-              }
-              onRateChange={(event) => {
-                recordPlayerEvent("rate-observed");
-                writeProgramDiagnostics(event.currentTarget, "rate-change");
-              }}
-              onStalled={(event) => {
-                // A stalled download can coexist with playable buffered data.
-                // Observe it; only waiting invokes playback recovery protection.
-                recordPlayerEvent("media-stalled");
-                writeProgramDiagnostics(event.currentTarget, "stalled");
-              }}
-              onPlaying={(event) => {
-                updateProgramMetrics(event.currentTarget, "playing");
-                reconcileVod("playing");
-              }}
-              onPause={(event) => {
-                updateProgramMetrics(event.currentTarget, "pause");
-                sendPlaybackProgress(false);
-              }}
-              onEnded={(event) => {
-                updateProgramMetrics(event.currentTarget, "ended");
-                sendPlaybackProgress(false);
-              }}
-              onWaiting={(event) => {
-                stallCountRef.current += 1;
-                updateProgramMetrics(event.currentTarget, "waiting");
-                reconcileVod("waiting");
-              }}
-              onError={(event) => {
-                updateProgramMetrics(event.currentTarget, "error");
-                reconcileVod("error");
-                setError(
-                  mediaErrorMessage(
-                    event.currentTarget.error?.code ?? null,
-                    media.data?.video.codec,
-                  ),
-                );
-              }}
-            >
-              {media.data?.subtitles.map((subtitle) => (
-                <track
-                  key={subtitle.id}
-                  kind="subtitles"
-                  src={`/api/v1/subtitles/${subtitle.id}`}
-                  srcLang={subtitle.language}
-                  label={subtitle.label}
-                />
-              ))}
-            </video>
-          ) : (
-            <div className="blank-screen">
-              <i />
-              <p>等待主持人装片</p>
-            </div>
-          )}
-          {snapshot?.mode === "live" && !isHost && (
-            <div
-              className={`live-quality quality-${liveStats?.health ?? "unknown"}`}
-              role="status"
-            >
-              <strong>{viewerHealthLabel(liveStats?.health)}</strong>
-              <span>接收 {liveStats?.bitrateMbps?.toFixed(2) ?? "—"} Mbps</span>
-              <span>
-                呈现 {liveStats?.renderedFramesPerSecond?.toFixed(0) ?? "—"} fps
-                · 解码 {liveStats?.decodedFramesPerSecond?.toFixed(0) ?? "—"}{" "}
-                fps
-              </span>
-              <span>
-                丢包 {liveStats?.packetLossPercent?.toFixed(2) ?? "—"}%
-              </span>
-              <span>
-                RTT {liveStats?.rttMs?.toFixed(0) ?? "—"} ms · 抖动缓冲{" "}
-                {liveStats?.jitterBufferMs?.toFixed(0) ?? "—"}{" "}
-                ms（非端到端延迟）
-              </span>
-              <span>{liveStats?.protocol ?? "—"}</span>
-              {liveQualityExplanation(liveStatus.data, liveStats) && (
-                <small>
-                  {liveQualityExplanation(liveStatus.data, liveStats)}
-                </small>
-              )}
-            </div>
-          )}
-          {snapshot?.mode === "vod" && (
-            <div className="transport-bar">
-              <button
-                disabled={!hostControlsReady || pendingCommandCount > 0}
-                onClick={() => void toggleVodPlayback()}
-              >
-                {snapshot?.transport?.state === "playing" ? "Ⅱ 暂停" : "▶ 播放"}
-              </button>
-              <button
-                disabled={!hostControlsReady}
-                onClick={() => commitSeek(displayedPositionSec - 10)}
-              >
-                −10s
-              </button>
-              <button
-                disabled={!hostControlsReady}
-                onClick={() => commitSeek(displayedPositionSec + 10)}
-              >
-                +10s
-              </button>
-              <div className="playback-scrubber">
-                <input
-                  key={`${roomId}:${snapshot?.mode}:${snapshot?.media?.id ?? "none"}`}
-                  aria-label="播放进度"
-                  type="range"
-                  min="0"
-                  max={Math.max(durationSec, 0.1)}
-                  step="0.1"
-                  disabled={!hostControlsReady || durationSec <= 0}
-                  value={displayedPositionSec}
-                  style={
-                    {
-                      "--playhead-percent": `${durationSec ? (displayedPositionSec / durationSec) * 100 : 0}%`,
-                      "--buffered-percent": `${durationSec ? (Math.min(durationSec, playheadSec + bufferedAheadSec) / durationSec) * 100 : 0}%`,
-                    } as CSSProperties
-                  }
-                  onPointerDown={(event) => {
-                    seekingRef.current = true;
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                  }}
-                  onChange={(event) => {
-                    seekDraftRef.current = Number(event.currentTarget.value);
-                    setSeekDraftSec(seekDraftRef.current);
-                  }}
-                  onPointerUp={(event) => {
-                    if (!seekingRef.current && seekDraftRef.current === null)
-                      return;
-                    seekingRef.current = false;
-                    if (event.currentTarget.hasPointerCapture(event.pointerId))
-                      event.currentTarget.releasePointerCapture(
-                        event.pointerId,
-                      );
-                    commitSeek(Number(event.currentTarget.value));
-                  }}
-                  onPointerCancel={() => {
-                    seekingRef.current = false;
-                    seekDraftRef.current = null;
-                    setSeekDraftSec(null);
-                  }}
-                  onKeyUp={(event) => {
-                    if (
-                      [
-                        "ArrowLeft",
-                        "ArrowRight",
-                        "Home",
-                        "End",
-                        "PageUp",
-                        "PageDown",
-                      ].includes(event.key) &&
-                      seekDraftRef.current !== null
-                    )
-                      commitSeek(Number(event.currentTarget.value));
-                  }}
-                  onBlur={(event) => {
-                    if (seekDraftRef.current === null) return;
-                    seekingRef.current = false;
-                    commitSeek(Number(event.currentTarget.value));
-                  }}
-                />
-                <output aria-live="off">
-                  {formatMediaTime(displayedPositionSec)} /{" "}
-                  {formatMediaTime(durationSec)}
-                </output>
-              </div>
-              <select
-                disabled={!hostControlsReady || playbackComparison !== "normal"}
-                aria-label="播放速度"
-                value={snapshot?.transport?.rate ?? 1}
-                onChange={(event) =>
-                  command({
-                    kind: "set-rate",
-                    rate: Number(event.target.value),
-                  })
-                }
-              >
-                {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
-                  <option key={rate} value={rate}>
-                    {rate}×
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          {(snapshot?.mode === "vod" ||
-            (snapshot?.mode === "live" && !isHost)) && (
-            <div className="program-view-controls">
-              <button type="button" onClick={() => void toggleFullscreen()}>
-                屏幕全屏
-              </button>
+          {(error || liveNotice) && (
+            <div className="room-alert" role="alert">
+              <Icon name="alert" size={20} />
+              <span>{error || liveNotice}</span>
               <button
                 type="button"
-                onClick={() => setTheaterMode((value) => !value)}
+                className="room-tool"
+                aria-label="关闭提示"
+                onClick={() => (error ? setError("") : setLiveNotice(""))}
               >
-                {theaterMode ? "退出网页全屏" : "网页全屏"}
+                <Icon name="x" size={18} />
               </button>
-              {snapshot?.mode === "live" && (
-                <button type="button" onClick={() => reconnectLiveProgram()}>
-                  重新连接节目
-                </button>
-              )}
             </div>
           )}
-          {snapshot?.mode === "vod" && (
-            <div className="program-warning" role="status">
-              <span>
-                {playbackComparison === "native"
-                  ? "原生对照：请点击视频原生播放按钮，不接收房间播放控制。"
-                  : vodPhaseLabel(vodStatus?.phase)}
-              </span>
-              <span>
-                {" · "}当前模式：{playbackComparisonLabel(playbackComparison)}
-              </span>
-              {playbackComparison !== "native" && (
+          {isVod &&
+            media.data?.video.codec === "hevc" &&
+            !supportsHevcPlayback() && (
+              <div className="room-alert" role="status">
+                <Icon name="info" size={20} />
                 <span>
-                  {" · "}
-                  {vodSyncSummary(vodStatus?.driftSec)}
+                  当前浏览器未声明支持 H.265。若出现黑屏，请换用支持 H.265
+                  的设备或浏览器。
                 </span>
-              )}
-              {vodStatus?.frameEvidence === "unavailable" && (
-                <small>此浏览器未提供逐帧证据，同步状态需结合画面确认。</small>
-              )}
-              {isHost && commandState && <span>{commandState}</span>}
-              {vodStatus?.phase === "autoplay-blocked" && (
-                <button type="button" onClick={() => void enableProgramSound()}>
-                  点击恢复播放
-                </button>
-              )}
-            </div>
-          )}
-          <details className="playback-diagnostics">
-            <summary>播放诊断</summary>
-            <p>
-              播放器版本 {PLAYER_BUILD.slice(0, 12)} ·
-              报告只在本机生成，不自动上传。
-            </p>
-            <button type="button" onClick={copyPlaybackReport}>
-              复制当前播放报告（不离开房间）
-            </button>
-            {reportCopyState && <p role="status">{reportCopyState}</p>}
-            {reportText && (
-              <textarea
-                aria-label="脱敏播放报告"
-                readOnly
-                value={reportText}
-                rows={8}
-                style={{ width: "100%" }}
-                onFocus={(event) => event.currentTarget.select()}
-              />
-            )}
-            {snapshot?.mode === "vod" && (
-              <div>
-                <label>
-                  当前页面对照模式
-                  <select
-                    aria-label="当前页面对照模式"
-                    value={playbackComparison}
-                    disabled={!joined || pendingCommandCount > 0}
-                    onChange={(event) =>
-                      changePlaybackComparison(
-                        event.target.value as PlaybackComparison,
-                      )
-                    }
-                  >
-                    <option value="normal">正常同步</option>
-                    <option value="native">A：原生播放（不参与同步）</option>
-                    <option value="host-only">B：固定1×，仅跟随Host指令</option>
-                  </select>
-                </label>
-                <p>
-                  仅当前页面生效，刷新恢复正常；切换后请手动点击播放或启用节目声音。媒体会话、观影权限、签名和
-                  Range 鉴权保持不变。
-                </p>
-                <p>
-                  SYNC =
-                  权威播放位置减本机播放位置，正数表示落后、负数表示超前；RTT =
-                  控制消息往返时间。正在播放不等于已经同步，数值也不代替实际画面验收。
-                </p>
-                {playbackComparison === "normal" && (
-                  <p>
-                    正常同步采用恒速对齐：保持 Host
-                    基准倍速，不持续调速追赶；Host 明确修改倍速时仍会跟随。
-                  </p>
-                )}
-                {playbackComparison === "host-only" && (
-                  <p role="status">
-                    固定1×对照已启用：只做初次对齐和Host明确跳转；关闭速度微调、漂移自动定位、自动补偿及静音解码恢复。请Host保持1×。此模式允许偏差积累，不作为同步验收通过。
-                  </p>
-                )}
-                <p>
-                  本机音频/速度：静音 {videoRef.current?.muted ? "是" : "否"} ·
-                  音量 {Math.round((videoRef.current?.volume ?? 0) * 100)}% ·
-                  实际倍速 {videoRef.current?.playbackRate.toFixed(3) ?? "—"}×
-                </p>
-                <p>
-                  本模式操作计数：速度写入 {vodEffectsRef.current.rateWrites} ·
-                  定位写入 {vodEffectsRef.current.seekWrites}（明确指令{" "}
-                  {vodEffectsRef.current.explicitSeeks} / 自动纠偏{" "}
-                  {vodEffectsRef.current.automaticSeeks} / 初次对齐{" "}
-                  {vodEffectsRef.current.alignmentSeeks}）
-                </p>
-                <p>
-                  最近操作 {vodEffectsRef.current.lastAction ?? "无"} · 前方缓冲{" "}
-                  {bufferedAheadSec.toFixed(2)}s
-                </p>
               </div>
             )}
-            <p>
-              房间版本 {snapshot?.revision ?? "—"} · 目标{" "}
-              {vodStatus?.targetSec?.toFixed(2) ?? "—"}s · 最近呈现{" "}
-              {vodStatus?.presentedTimeSec?.toFixed(2) ?? "—"}s · 定位尝试{" "}
-              {vodStatus?.seekAttempts ?? 0}
-            </p>
-            <p>服务端确认只表示操作已接受，画面是否完成同步以各观看端为准。</p>
-            {isHost &&
-              playbackReports?.reports.map(
-                ({ memberId: id, nickname, report }) => (
-                  <p key={id}>
-                    {nickname} · REV {report.revision} · {report.state} ·{" "}
-                    {report.positionSec?.toFixed(2) ?? "—"}s · 呈现{" "}
-                    {report.fps?.toFixed(0) ?? "—"}fps
-                  </p>
-                ),
+          {isVod && highLoadVod && media.data && (
+            <div className="room-alert room-load" role="status">
+              <Icon name="info" size={20} />
+              <strong>高负载原片</strong>
+              <span>
+                单端约 {bitrateMbps.toFixed(1)} Mbps
+                <span className="room-load-total">
+                  {" "}
+                  · {onlinePlaybackEndpoints} 个在线端合计约{" "}
+                  {aggregateBitrateMbps.toFixed(1)} Mbps
+                </span>
+              </span>
+            </div>
+          )}
+          {isHost && isLive && liveState === "online" && (
+            <AudienceMonitor
+              listeners={currentListeners(
+                playbackReports,
+                snapshot?.revision,
+                memberId,
+                serverClockRef.current.serverNowMs(),
               )}
-          </details>
-          <div className="local-mix">
-            {(!isHost || snapshot?.mode === "vod") && (
-              <button
-                type="button"
-                className={
-                  programEnabled
-                    ? "secondary-button active"
-                    : "secondary-button"
-                }
-                onClick={() => void enableProgramSound()}
-              >
-                {programEnabled
-                  ? vodStatus?.phase === "autoplay-blocked" ||
-                    (snapshot?.mode === "live" && liveProgramState === "error")
-                    ? "点击恢复节目"
-                    : snapshot?.mode === "live" &&
-                        liveProgramState === "connecting"
-                      ? "节目连接中…"
-                      : "节目声音已启用"
-                  : "启用节目声音"}
-              </button>
-            )}
-            <label>
-              节目音量{" "}
-              <input
-                aria-label="节目音量"
-                type="range"
-                min="0"
-                max="100"
-                value={preferences.programVolume}
-                onChange={(event) =>
-                  setPreferences({
-                    ...preferences,
-                    programVolume: Number(event.target.value),
-                  })
-                }
-              />
-            </label>
-          </div>
-          {isHost && (
-            <HostProgramQueue
-              program={program.data}
-              transfers={edgeTransfers.data ?? []}
-              loading={program.isLoading}
-              error={program.error ?? edgeTransfers.error}
-              pendingItemId={pendingProgramItemId}
-              onActivate={activateProgramItem}
             />
           )}
-          {isHost && (
-            <section className="host-controls">
-              <strong>主持控制</strong>
-              <select
-                aria-label="选择点播影片"
-                disabled={!hostControlsReady}
-                value={
-                  snapshot?.mode === "vod" ? (snapshot.media?.id ?? "") : ""
-                }
-                onChange={(event) =>
-                  event.target.value &&
-                  command({ kind: "select-vod", mediaId: event.target.value })
-                }
-              >
-                <option value="">选择片库影片</option>
-                {library.data
-                  ?.filter(
-                    (item) =>
-                      item.state === "published" &&
-                      !programMediaIds.has(item.id),
-                  )
-                  .map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.displayName}
-                    </option>
-                  ))}
-              </select>
-              {snapshot?.mode === "live" ? (
-                <button
-                  disabled={!hostControlsReady}
-                  onClick={() => command({ kind: "restore-vod" })}
-                >
-                  返回服务器影片
-                </button>
-              ) : (
-                <button
-                  disabled={!hostControlsReady}
-                  onClick={() => command({ kind: "select-live" })}
-                >
-                  切换直播
-                </button>
-              )}
-              {snapshot?.mode === "live" && !publishConfig && (
-                <div className="publish-config-loading" role="status">
-                  <span>
-                    {publishConfigError
-                      ? `OBS 配置暂不可用：${publishConfigError}`
-                      : "正在载入长期 OBS 配置…"}
-                  </span>
-                  {publishConfigError && (
-                    <button onClick={() => void requestPublishConfig()}>
-                      重新获取显示
-                    </button>
-                  )}
-                </div>
-              )}
-              {snapshot?.mode === "live" && publishConfig && (
-                <div className="publish-config">
-                  <div className="obs-preset">
-                    <strong>OBS 推荐参数</strong>
-                    <span>1920×1080 · 30 fps · H.264 硬件编码</span>
-                    <span>CBR 3000 Kbps（链路持续绿色后升至 4000–6000）</span>
-                    <span>
-                      Main Profile · 关键帧间隔 1 秒 · B 帧 0 · Opus 48 kHz
-                      立体声 128 Kbps
-                    </span>
-                  </div>
-                  <div className="obs-audio-checklist" role="note">
-                    <strong>推流前音频自检（避免重声）</strong>
-                    <span>
-                      同一系统声音只能保留一个来源：屏幕采集音频或桌面音频，二选一。
-                    </span>
-                    <span>
-                      macOS 屏幕采集若已带声音，请禁用全局“桌面音频”。
-                    </span>
-                    <span>
-                      高级音频属性中的“音频监听”设为“仅输出/监听关闭”，不要“监听并输出”。
-                    </span>
-                    <span>
-                      先在 OBS 本地录制 10
-                      秒试听；本地已重声时，服务器无法从单条 Opus
-                      音轨中分离修复。
-                    </span>
-                  </div>
-                  <code>{publishConfig.url}</code>
-                  <code>{publishConfig.token}</code>
-                  <button
-                    onClick={() =>
-                      void navigator.clipboard.writeText(
-                        `${publishConfig.url}\n${publishConfig.token}`,
-                      )
-                    }
-                  >
-                    复制
-                  </button>
-                  <button
-                    type="button"
-                    className="text-button danger"
-                    onClick={() => void rotatePublishConfig()}
-                  >
-                    重新生成 OBS 配置
-                  </button>
-                </div>
-              )}
-            </section>
+          {isHost && isLive && (
+            <PublishControls
+              config={publishConfig}
+              error={publishConfigError}
+              onRetry={() => void requestPublishConfig()}
+              onRotate={() => void rotatePublishConfig()}
+            />
           )}
         </section>
-        <aside className="audience-panel">
-          <div className="panel-title">
-            <span>SEATS</span>
-            <h2>同场观众</h2>
-          </div>
-          <ol className="seat-list">
-            {snapshot?.members.map((member, index) => (
-              <li key={member.id}>
-                <b>{String(index + 1).padStart(2, "0")}</b>
-                <span>
-                  {member.nickname}
-                  <small>{member.role === "host" ? "放映主持" : "观众"}</small>
+        <aside
+          className="audience-panel"
+          id="room-company"
+          aria-label="同场成员与声音"
+        >
+          <section
+            className="room-roster"
+            aria-labelledby="room-audience-heading"
+          >
+            <header className="room-section-heading">
+              <h2 id="room-audience-heading">
+                <Icon name="users" size={20} />
+                同场观众
+              </h2>
+              <div className="room-seat-actions">
+                <span className="room-online-count">
+                  {onlinePlaybackEndpoints} / 5 在线
                 </span>
-                <i className={member.online ? "present" : ""} />
-                {isHost && member.id !== memberId && (
-                  <span className="member-actions">
-                    <button onClick={() => void removeMember(member.id)}>
-                      移出
-                    </button>
-                  </span>
+                {isHost && (snapshot?.members.length ?? 0) > 1 && (
+                  <button
+                    type="button"
+                    className="room-light-action room-manage-seats"
+                    aria-pressed={managingSeats}
+                    aria-controls="room-seat-list"
+                    aria-label={managingSeats ? "完成成员管理" : "管理同场成员"}
+                    onClick={() => setManagingSeats((value) => !value)}
+                  >
+                    {managingSeats ? "完成" : "管理"}
+                  </button>
                 )}
-              </li>
-            ))}
-          </ol>
+              </div>
+            </header>
+            <ol className="seat-list" id="room-seat-list">
+              {snapshot?.members.map((member) => {
+                const self = member.id === memberId;
+                const participant = voice.state.participants.find(
+                  (entry) => entry.memberId === member.id,
+                );
+                const speaking = self
+                  ? voice.state.microphone === "transmitting" &&
+                    voice.state.inputLevel > 0.015
+                  : Boolean(
+                      participant?.connected &&
+                      participant.speaking &&
+                      !participant.muted,
+                    );
+                return (
+                  <li
+                    key={member.id}
+                    data-online={member.online}
+                    data-speaking={speaking}
+                    data-self={self}
+                    title={[
+                      member.nickname,
+                      self && "我",
+                      member.role === "host" && "主持",
+                      member.online ? (speaking ? "发言中" : "在线") : "离线",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  >
+                    <span className="room-avatar">
+                      <VoiceAvatar
+                        name={member.nickname}
+                        size={38}
+                        speaking={speaking}
+                        level={
+                          self
+                            ? voice.state.inputLevel
+                            : (participant?.level ?? 0)
+                        }
+                      />
+                      <i aria-hidden="true" />
+                    </span>
+                    <strong className="room-seat-name" id={`seat-${member.id}`}>
+                      {member.nickname}
+                      <span className="sr-only">
+                        {self ? "，我" : ""}
+                        {member.role === "host" ? "，主持" : ""}
+                        {member.online
+                          ? speaking
+                            ? "，发言中"
+                            : ""
+                          : "，离线"}
+                      </span>
+                    </strong>
+                    {isHost && !self && managingSeats && (
+                      <button
+                        type="button"
+                        className="room-remove"
+                        title={`移出 ${member.nickname}`}
+                        aria-label={`移出 ${member.nickname}`}
+                        aria-haspopup="dialog"
+                        onClick={() => void removeMember(member.id)}
+                      >
+                        <span aria-hidden="true" />
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
           <VoicePanel
             preferences={preferences}
             onPreferencesChange={setPreferences}
@@ -2770,8 +3246,268 @@ export function RoomPage() {
             onPushToTalk={voice.pressToTalk}
             onParticipantVolumeChange={setParticipantVolume}
           />
-          {error && <output className="room-error">{error}</output>}
         </aside>
+        <div className="room-understage">
+          {(isVod || isLive) && hostSelection}
+          {isHost && (
+            <HostProgramQueue
+              controlsReady={hostControlsReady}
+              program={program.data}
+              transfers={edgeTransfers.data ?? []}
+              loading={program.isLoading}
+              error={program.error ?? edgeTransfers.error}
+              pendingItemId={pendingProgramItemId}
+              onActivate={activateProgramItem}
+            />
+          )}
+          <details className="playback-diagnostics room-disclosure">
+            <summary>
+              <Icon name="activity" size={19} />
+              <span>播放诊断</span>
+              <Icon name="chevron-down" size={17} />
+            </summary>
+            <section className="room-inspector">
+              <header>
+                <div>
+                  <h2>当前播放报告</h2>
+                  <p>仅在本机生成，不自动上传。</p>
+                </div>
+                <button
+                  className="room-light-action"
+                  type="button"
+                  onClick={copyPlaybackReport}
+                  aria-label="复制当前播放报告（不离开房间）"
+                >
+                  <Icon name="copy" size={18} />
+                  复制报告
+                </button>
+              </header>
+              {canWatch && programEnabled && !canRestore && (
+                <button
+                  className="room-light-action room-audio-retry"
+                  type="button"
+                  onClick={() => void enableProgramSound()}
+                >
+                  <Icon name="volume" size={18} />
+                  重新启用节目声音
+                </button>
+              )}
+              {reportCopyState && <p role="status">{reportCopyState}</p>}
+              {reportText && (
+                <textarea
+                  aria-label="脱敏播放报告"
+                  readOnly
+                  value={reportText}
+                  rows={8}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+              )}
+              {isVod && (
+                <>
+                  <label className="room-compare">
+                    当前页面对照模式
+                    <select
+                      aria-label="当前页面对照模式"
+                      value={playbackComparison}
+                      disabled={!joined || pendingCommandCount > 0}
+                      onChange={(event) =>
+                        changePlaybackComparison(
+                          event.target.value as PlaybackComparison,
+                        )
+                      }
+                    >
+                      <option value="normal">正常同步</option>
+                      <option value="native">A：原生播放（不参与同步）</option>
+                      <option value="host-only">
+                        B：固定1×，仅跟随Host指令
+                      </option>
+                    </select>
+                  </label>
+                  <p>切换后请手动启用声音或播放；刷新后恢复正常同步。</p>
+                  {playbackComparison === "host-only" && (
+                    <p role="status">
+                      固定1×对照已启用：只做初次对齐和主持人明确跳转，不自动纠偏。请主持人保持
+                      1×。
+                    </p>
+                  )}
+                  {native && (
+                    <p role="status">
+                      请用视频自带的播放键，当前不跟随房间进度。
+                    </p>
+                  )}
+                  <dl className="room-readings">
+                    <div>
+                      <dt>实际倍速</dt>
+                      <dd>
+                        {videoRef.current?.playbackRate.toFixed(3) ?? "—"}×
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>前方缓冲</dt>
+                      <dd>{bufferedAheadSec.toFixed(2)} s</dd>
+                    </div>
+                    <div>
+                      <dt>当前音量</dt>
+                      <dd>
+                        {videoRef.current &&
+                        programOutput.level(videoRef.current) > 0
+                          ? Math.round(
+                              programOutput.level(videoRef.current) * 100,
+                            ) + "%"
+                          : "静音"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>速度写入</dt>
+                      <dd>{vodEffectsRef.current.rateWrites}</dd>
+                    </div>
+                    <div>
+                      <dt>定位写入</dt>
+                      <dd>{vodEffectsRef.current.seekWrites}</dd>
+                    </div>
+                    <div>
+                      <dt>最近操作</dt>
+                      <dd>{vodEffectsRef.current.lastAction ?? "无"}</dd>
+                    </div>
+                    <div>
+                      <dt>目标进度</dt>
+                      <dd>{vodStatus?.targetSec?.toFixed(2) ?? "—"} s</dd>
+                    </div>
+                    <div>
+                      <dt>最近呈现</dt>
+                      <dd>
+                        {vodStatus?.presentedTimeSec?.toFixed(2) ?? "—"} s
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>定位尝试</dt>
+                      <dd>{vodStatus?.seekAttempts ?? 0}</dd>
+                    </div>
+                    <div>
+                      <dt>明确指令</dt>
+                      <dd>{vodEffectsRef.current.explicitSeeks}</dd>
+                    </div>
+                    <div>
+                      <dt>自动纠偏</dt>
+                      <dd>{vodEffectsRef.current.automaticSeeks}</dd>
+                    </div>
+                    <div>
+                      <dt>初次对齐</dt>
+                      <dd>{vodEffectsRef.current.alignmentSeeks}</dd>
+                    </div>
+                  </dl>
+                  <p>
+                    {playbackComparisonLabel(playbackComparison)}
+                    {!native && " · " + vodSyncSummary(vodStatus?.driftSec)}
+                  </p>
+                  <p>
+                    SYNC 显示播放进度差，正数为落后，负数为超前；RTT
+                    为消息往返时间。
+                  </p>
+                  {vodStatus?.frameEvidence === "unavailable" && (
+                    <p>此浏览器不提供逐帧数据，请结合画面确认同步效果。</p>
+                  )}
+                  {isHost && commandState && <p>最近指令：{commandState}</p>}
+                  {media.data && (
+                    <p>
+                      源文件：{media.data.video.codec?.toUpperCase() ?? "—"} ·{" "}
+                      {media.data.video.width ?? "—"} ×{" "}
+                      {media.data.video.height ?? "—"} ·{" "}
+                      {bitrateMbps.toFixed(1)} Mbps
+                      {highLoadVod &&
+                        ` · ${onlinePlaybackEndpoints} 个在线端合计约 ${aggregateBitrateMbps.toFixed(1)} Mbps`}
+                    </p>
+                  )}
+                </>
+              )}
+              {isLive && !isHost && (
+                <>
+                  <dl className="room-readings">
+                    <div>
+                      <dt>节目音频</dt>
+                      <dd>{liveStats?.audioKbps?.toFixed(0) ?? "—"} kbps</dd>
+                    </div>
+                    <div>
+                      <dt>新增停顿</dt>
+                      <dd>{liveStats?.freezes ?? "—"}</dd>
+                    </div>
+                    <div>
+                      <dt>视频速率</dt>
+                      <dd>{liveStats?.bitrateMbps?.toFixed(2) ?? "—"} Mbps</dd>
+                    </div>
+                    <div>
+                      <dt>呈现帧率</dt>
+                      <dd>
+                        {liveStats?.renderedFramesPerSecond?.toFixed(0) ?? "—"}{" "}
+                        fps
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>解码帧率</dt>
+                      <dd>
+                        {liveStats?.decodedFramesPerSecond?.toFixed(0) ?? "—"}{" "}
+                        fps
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>丢包</dt>
+                      <dd>
+                        {liveStats?.packetLossPercent?.toFixed(2) ?? "—"}%
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>RTT</dt>
+                      <dd>{liveStats?.rttMs?.toFixed(0) ?? "—"} ms</dd>
+                    </div>
+                    <div>
+                      <dt>抖动缓冲</dt>
+                      <dd>{liveStats?.jitterBufferMs?.toFixed(0) ?? "—"} ms</dd>
+                    </div>
+                    <div>
+                      <dt>协议</dt>
+                      <dd>{liveStats?.protocol ?? "—"}</dd>
+                    </div>
+                  </dl>
+                  <p>
+                    抖动缓冲不等于端到端延时。
+                    {liveQualityExplanation(liveReading, liveStats)}
+                  </p>
+                </>
+              )}
+              {isHost &&
+                isVod &&
+                playbackReports?.reports.some(
+                  ({ report }) => report.mode === "vod",
+                ) && (
+                  <div className="room-endpoint-readings">
+                    <h3>观看端状态</h3>
+                    {playbackReports.reports
+                      .filter(({ report }) => report.mode === "vod")
+                      .map(({ memberId: id, nickname, report }) => (
+                        <p key={id}>
+                          <strong>{nickname}</strong>
+                          <span>
+                            REV {report.revision} · {report.state} ·{" "}
+                            {report.positionSec?.toFixed(2) ?? "—"} s ·{" "}
+                            {report.fps?.toFixed(0) ?? "—"} fps
+                          </span>
+                        </p>
+                      ))}
+                  </div>
+                )}
+              <footer>
+                <span>
+                  房间 {roomId.slice(0, 8)} · 版本 {snapshot?.revision ?? "—"}
+                </span>
+                <span>播放器版本 {PLAYER_BUILD.slice(0, 12)}</span>
+                <span>
+                  同步锚点 {snapshot?.transport?.anchoredAtServerMs ?? "—"}
+                </span>
+                <span>会话保护 {roomCsrf ? "已启用" : "不可用"}</span>
+              </footer>
+            </section>
+          </details>
+        </div>
       </div>
       <DepartureDecisionDialog
         open={Boolean(departurePrompt)}
@@ -2782,14 +3518,9 @@ export function RoomPage() {
         onDecision={decideDeparture}
         onCancel={cancelDeparture}
       />
-      <footer className="room-footer">
-        <span>CSRF {roomCsrf ? "ARMED" : "MISSING"}</span>
-        <span>同步锚点 {snapshot?.transport?.anchoredAtServerMs ?? "—"}</span>
-      </footer>
     </main>
   );
 }
-
 function envelope(roomId: string, type: string, payload: unknown) {
   return { v: 1, type, id: uuidv7(), roomId, sentAtMs: Date.now(), payload };
 }
@@ -2880,6 +3611,10 @@ export function liveQualityExplanation(
     (viewer.decodedFramesPerSecond ?? 0) > 0
   )
     return "已解码但画面没有推进，请核对解码或渲染链路与浏览器播放状态。";
+  if ((viewer?.jitterBufferMs ?? 0) >= 500)
+    return "接收缓冲偏高，持续落后时可以重新连接节目。";
+  if ((viewer?.freezes ?? 0) > 0)
+    return "本次采样检测到画面停顿，请对照其他观众的帧率排查。";
   if (
     !viewer ||
     viewer.health === "unknown" ||

@@ -622,6 +622,15 @@ describe("Edge Agent API and transfer pipeline", () => {
       preparationState: "ready",
       mediaId: mediaJob.mediaId,
     });
+    expect(() =>
+      built.mediaService.trashMedia("admin", mediaJob.mediaId),
+    ).toThrow("观看缓存");
+    expect(existsSync(finalPath)).toBe(true);
+    expect(
+      built.database
+        .prepare("SELECT trashed_at FROM media WHERE id = ?")
+        .get(mediaJob.mediaId),
+    ).toEqual({ trashed_at: null });
 
     built.database
       .prepare("UPDATE program_queue_items SET position = 10")

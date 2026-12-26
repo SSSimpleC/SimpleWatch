@@ -24,11 +24,15 @@ test("host controls progress while a kicked member is disconnected", async ({
   await expect(member.getByText("同场观众")).toBeVisible();
   await expect(member.getByRole("slider", { name: "播放进度" })).toBeDisabled();
 
-  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "管理同场成员" }).click();
   await page
     .locator(".seat-list li")
-    .filter({ hasText: "Focused Member" })
+    .filter({ hasText: "Simple" })
     .getByRole("button", { name: "移出" })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "确认移出", exact: true })
     .click();
   await expect(member).toHaveURL("/");
   await expect(
@@ -41,5 +45,5 @@ async function login(page: Page, username: string, password: string) {
   await page.goto("/");
   await page.getByLabel("账户名称").fill(username);
   await page.getByLabel("账户密码").fill(password);
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
 }

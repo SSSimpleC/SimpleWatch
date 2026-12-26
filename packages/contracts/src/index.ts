@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "./schema.js";
 
 import { activateProgramQueueItemCommandSchema } from "./program.js";
 
@@ -194,6 +194,9 @@ export const liveStatusSchema = z.object({
   hasAudio: z.boolean(),
   videoTrackCount: z.number().int().nonnegative(),
   audioTrackCount: z.number().int().nonnegative(),
+  videoCodec: z.string().optional(),
+  audioCodec: z.string().optional(),
+  audioChannelCount: z.number().int().positive().optional(),
   sourceBitrateMbps: z.number().nonnegative().nullable(),
   sourcePacketLossPercent: z.number().min(0).max(100).nullable(),
   sourceHealth: z.enum(["good", "degraded", "poor", "unknown"]),
@@ -275,7 +278,29 @@ export const roomCommandAppliedSchema = z.object({
 export type RoomCommandApplied = z.infer<typeof roomCommandAppliedSchema>;
 
 // Strict, bounded observations only: never accept client identity, paths or free text.
-export const playbackStatusSchema = z.strictObject({
+const livePlaybackFrameSchema = z.strictObject({
+  rtp: z.number().int().min(0).max(0xffff_ffff),
+  atMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+});
+
+const livePlaybackStatsSchema = z
+  .strictObject({
+    bitrateMbps: z.number().min(0).max(1000).nullable(),
+    audioKbps: z.number().min(0).max(2000).nullable(),
+    jitterBufferMs: z.number().min(0).max(60_000).nullable(),
+    packetLossPercent: z.number().min(0).max(100).nullable(),
+    // New freezes in the sample window, not the lifetime counter.
+    freezes: z.number().int().min(0).max(1000).nullable(),
+    decodedFps: z.number().min(0).max(1000).nullable(),
+    frames: z.array(livePlaybackFrameSchema).min(1).max(24).optional(),
+    clockRttMs: z.number().min(0).max(1000).optional(),
+  })
+  .refine(
+    ({ frames, clockRttMs }) =>
+      (frames === undefined) === (clockRttMs === undefined),
+  );
+
+const playbackReportSchema = z.strictObject({
   mode: z.enum(["vod", "live"]),
   mediaId: z.string().uuid().nullable().optional(),
   state: z.enum([
@@ -295,17 +320,26 @@ export const playbackStatusSchema = z.strictObject({
   videoFrames: z.number().int().nonnegative().nullable().optional(),
   fps: z.number().min(0).max(1000).nullable().optional(),
 });
+export const playbackStatusSchema = playbackReportSchema
+  .extend({ liveStats: livePlaybackStatsSchema.optional() })
+  .refine(({ mode, liveStats }) => mode === "live" || liveStats === undefined);
 export type PlaybackStatus = z.infer<typeof playbackStatusSchema>;
 
 export const playbackStatusSummarySchema = z.object({
   reports: z
     .array(
-      z.object({
-        memberId: participantIdSchema,
-        nickname: z.string().min(1).max(24),
-        receivedAtMs: z.number().int().nonnegative(),
-        report: playbackStatusSchema,
-      }),
+      z
+        .object({
+          memberId: participantIdSchema,
+          nickname: z.string().min(1).max(24),
+          receivedAtMs: z.number().int().nonnegative(),
+          report: playbackReportSchema,
+          liveStats: livePlaybackStatsSchema.optional(),
+        })
+        .refine(
+          ({ report, liveStats }) =>
+            report.mode === "live" || liveStats === undefined,
+        ),
     )
     .max(5),
   serverNowMs: z.number().int().nonnegative(),

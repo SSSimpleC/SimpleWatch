@@ -4,7 +4,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 import type { EdgeAdminEvent } from "@simplewatch/contracts";
-import { useEffect, useRef } from "react";
+import { useLayoutEffect } from "react";
 
 import { useSession } from "./store.js";
 
@@ -26,14 +26,9 @@ export function isAdminQueryKey(queryKey: QueryKey): boolean {
 }
 
 export function purgeAdminQueries(queryClient: QueryClient): void {
-  const cancellation = queryClient.cancelQueries({
-    queryKey: adminRootKey,
-    exact: false,
-  });
+  // Removal cancels the matching queries. Never remove by prefix again in a
+  // .finally(): that could destroy the next account's already-mounted queries.
   queryClient.removeQueries({ queryKey: adminRootKey, exact: false });
-  void cancellation.finally(() =>
-    queryClient.removeQueries({ queryKey: adminRootKey, exact: false }),
-  );
 }
 
 /**
@@ -86,19 +81,22 @@ export function hasHostControls(
  * 管理数据只允许跟随当前 Host 身份存活。账户退出、换号，或同一浏览器
  * 切换到 Viewer 后立即中止请求并清空缓存，避免 Edge 元数据留在内存中。
  */
+export function observeAdminIdentity(queryClient: QueryClient) {
+  // Flush at the store transition, before React can mount the new identity's
+  // observers. A passive effect here would also drop their first responses.
+  if (useSession.getState().account?.role !== "host")
+    purgeAdminQueries(queryClient);
+  return useSession.subscribe(({ account }, previous) => {
+    if (
+      account?.id !== previous.account?.id ||
+      account?.role !== previous.account?.role
+    )
+      purgeAdminQueries(queryClient);
+  });
+}
+
 export function AdminDataBoundary() {
   const queryClient = useQueryClient();
-  const account = useSession((state) => state.account);
-  const previousIdentity = useRef<string | null>(null);
-
-  useEffect(() => {
-    const nextIdentity = account ? `${account.id}:${account.role}` : null;
-    const identityChanged = previousIdentity.current !== nextIdentity;
-    if (account?.role !== "host" || identityChanged) {
-      purgeAdminQueries(queryClient);
-    }
-    previousIdentity.current = nextIdentity;
-  }, [account, queryClient]);
-
+  useLayoutEffect(() => observeAdminIdentity(queryClient), [queryClient]);
   return null;
 }

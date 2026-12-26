@@ -1,5 +1,110 @@
 import { expect, test } from "@playwright/test";
 
+test("a closed or malformed waiting feed requests a manual recheck, and logout wins over late room notices", async ({
+  page,
+}) => {
+  const id = "019fa000-0000-7000-8000-000000000001";
+  let checks = 0;
+  let bootstrap = 0;
+  let logoutDone!: () => void;
+  const closing = new Promise<void>((resolve) => {
+    logoutDone = resolve;
+  });
+  await page.addInitScript(() => {
+    const lobby: EventTarget[] = [];
+    class LobbyFeed extends EventTarget {
+      static readonly CLOSED = 2;
+      readyState = 1;
+      onerror: (() => void) | null = null;
+      constructor() {
+        super();
+        lobby.push(this);
+        window.addEventListener("notice", (e) => {
+          if (lobby.at(-1) !== this) return;
+          const data = (e as CustomEvent<string>).detail;
+          if (data === "disconnect" || data === "end") {
+            this.readyState = data === "end" ? 2 : 0;
+            this.onerror?.();
+          } else this.dispatchEvent(new MessageEvent("room-state", { data }));
+        });
+      }
+      close() {
+        this.readyState = 2;
+      }
+    }
+    Object.defineProperty(window, "EventSource", { value: LobbyFeed });
+  });
+  const send = (message: string) =>
+    page.evaluate((data) => {
+      window.dispatchEvent(new CustomEvent("notice", { detail: data }));
+    }, message);
+  await page.route("**/api/v1/auth/session", (route) => {
+    checks++;
+    return route.fulfill({
+      json: {
+        account: { id, role: "viewer", username: "Guest" },
+        csrfToken: "fixture",
+        destination: {
+          state: "waiting",
+          reason: "no-room",
+          position: null,
+          roomId: null,
+        },
+      },
+    });
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    await closing;
+    await route.fulfill({ status: 204 });
+  });
+  await page.route("**/api/v1/rooms/*/bootstrap", (route) => {
+    bootstrap++;
+    return route.fulfill({ status: 401 });
+  });
+  await page.goto("/", { waitUntil: "networkidle" });
+  await expect(page.getByText("正在候场")).toBeVisible();
+  await send("disconnect");
+  await expect(page.getByText("连接中断，正在重连…")).toBeVisible();
+  await send(
+    JSON.stringify({
+      state: "waiting",
+      reason: "room-full",
+      position: 2,
+      roomId: id,
+    }),
+  );
+  await expect(page.getByText("等待序号 2")).toBeVisible();
+  const retry = page.getByRole("button", { name: "重新连接", exact: true });
+  for (const message of [
+    "end",
+    "not a valid message",
+    JSON.stringify({ state: "room", roomId: "not-a-room" }),
+  ]) {
+    await send(message);
+    await expect(retry).toBeVisible();
+    await expect(page.getByText("连接中断，正在重连…")).toHaveCount(0);
+    const previous = checks;
+    await retry.click();
+    await expect(page.getByText("正在候场")).toBeVisible();
+    expect(checks).toBe(previous + 1);
+  }
+  await page.getByRole("button", { name: "退出账户" }).click();
+  await send(
+    JSON.stringify({
+      state: "room",
+      roomId: id,
+      memberId: id,
+      role: "member",
+      nickname: "Guest",
+      tookOver: false,
+    }),
+  );
+  logoutDone();
+  await expect(page.getByLabel("账户名称")).toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
+  expect(bootstrap).toBe(0);
+});
+
 test("a late authenticated restore cannot resurrect a cross-tab logged-out account", async ({
   page,
 }) => {
@@ -44,9 +149,7 @@ test("a late authenticated restore cannot resurrect a cross-tab logged-out accou
   });
   release();
   await expect(page.getByLabel("账户名称")).toBeVisible();
-  await expect(
-    page.getByText("SEAT / Simple", { exact: true }),
-  ).not.toBeVisible();
+  await expect(page.locator(".entry-account")).not.toBeVisible();
   await expect(page).toHaveURL(/\/$/);
 });
 
@@ -141,7 +244,7 @@ for (const outcome of ["success", "failure"] as const) {
     await expect(page).toHaveURL(/\/$/);
     await expect(page.getByLabel("账户名称")).toBeVisible();
     await expect(
-      page.getByRole("button", { name: "凭证入场 →", exact: true }),
+      page.getByRole("button", { name: "进入放映室", exact: true }),
     ).toBeEnabled();
     await expect(page.locator("body")).not.toContainText(
       "迟到接管错误不应进入登录页",

@@ -923,6 +923,290 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
   }
 });
 
+test("blocked tab storage, interrupted live status and recovery keep each user in the same room", async ({
+  browser,
+}) => {
+  const host = await createClient(browser, { serviceWorkers: "block" });
+  const viewer = await createClient(browser, { serviceWorkers: "block" });
+  try {
+    await host.page.addInitScript(() => {
+      const saveLocal = localStorage.setItem.bind(localStorage);
+      Storage.prototype.setItem = function (key: string, value: string) {
+        if (this === sessionStorage) {
+          throw new DOMException("Full", "QuotaExceededError");
+        }
+        saveLocal(key, value);
+      };
+    });
+    await viewer.page.addInitScript(() => {
+      Object.defineProperty(window, "sessionStorage", {
+        get() {
+          throw new DOMException("Private", "SecurityError");
+        },
+      });
+    });
+    await login(host.page, "Host");
+    await closeExistingRoom(host.page);
+    await host.page.getByRole("button", { name: /开启放映室/ }).click();
+    await host.page.getByRole("button", { name: "进入主持房间" }).click();
+    await login(viewer.page, "Simple");
+    const clients = [host, viewer];
+    for (const client of clients)
+      await expect(
+        client.page.getByText("同步在线", { exact: true }),
+      ).toBeVisible();
+    const activeUrl = host.page.url();
+    await expect(viewer.page).toHaveURL(activeUrl);
+    await expect(viewer.page.locator(".room-header a.room-brand")).toHaveCount(
+      0,
+    );
+    await host.page.getByLabel("选择点播影片").selectOption(mediaId);
+    for (const client of clients) {
+      await expect(client.page.locator("video")).toHaveAttribute(
+        "data-media-id",
+        mediaId,
+      );
+      await client.page
+        .getByRole("button", { name: "启用节目声音", exact: true })
+        .click();
+    }
+    await expect(viewer.page.locator(".room-follows")).toBeVisible();
+    await expect(
+      viewer.page.getByRole("button", { name: /▶ 播放|Ⅱ 暂停|−10s|\\+10s/ }),
+    ).toHaveCount(0);
+    await expect(
+      viewer.page.getByRole("slider", { name: "播放进度" }),
+    ).toBeDisabled();
+    await host.page
+      .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    for (const client of clients)
+      await expect
+        .poll(async () => (await latestFrame(client.page))?.mediaTime ?? 0)
+        .toBeGreaterThan(0.4);
+
+    // Only the status read is simulated. No publisher or TURN infrastructure
+    // is created, and the viewer must never attempt a real WHEP subscription.
+    let status: "online" | "lost" | "offline" = "online";
+    let receivingCheckFailed = true;
+    await host.page.route("**/api/v1/rooms/*/live/status", (r) => {
+      if (status === "lost") return r.fulfill({ status: 503, json: {} });
+      const on = status === "online";
+      return r.fulfill({
+        json: {
+          state: status,
+          hasVideo: on,
+          hasAudio: on,
+          videoTrackCount: Number(on),
+          audioTrackCount: Number(on),
+          sourceHealth: on ? "good" : "unknown",
+          sourceBitrateMbps: on ? 5.75 : null,
+          sourcePacketLossPercent: on ? 0 : null,
+          checkedAt: new Date().toISOString(),
+        },
+      });
+    });
+    await viewer.page.route("**/api/v1/rooms/*/live/status", (r) =>
+      receivingCheckFailed
+        ? r.fulfill({ status: 503, json: {} })
+        : r.fulfill({
+            json: {
+              state: "offline",
+              hasVideo: false,
+              hasAudio: false,
+              videoTrackCount: 0,
+              audioTrackCount: 0,
+              sourceHealth: "unknown",
+              sourceBitrateMbps: null,
+              sourcePacketLossPercent: null,
+              checkedAt: new Date().toISOString(),
+            },
+          }),
+    );
+    await host.page.getByRole("button", { name: "切换直播" }).click();
+    const uplink = host.page.locator(".director-readings");
+    await expect(uplink).toContainText("5.75");
+    await expect(viewer.page.getByText(/暂时无法确认直播信号/)).toBeVisible();
+    const stream = viewer.page.locator("video");
+    await stream.evaluate((el) =>
+      el.setAttribute("data-viewer-probe", "stable"),
+    );
+    status = "lost";
+    await expect(
+      host.page.getByText("无法确认直播信号", { exact: true }),
+    ).toBeVisible();
+    await expect(uplink).toHaveCount(0);
+    await expect(host.page.getByText("正在直播", { exact: true })).toHaveCount(
+      0,
+    );
+    status = "offline";
+    receivingCheckFailed = false;
+    await expect(
+      host.page.getByText("等待 OBS 推流", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      viewer.page.getByText("等待直播信号", { exact: true }),
+    ).toBeVisible();
+    await expect(stream).toHaveAttribute("data-viewer-probe", "stable");
+    await host.page.getByRole("button", { name: "返回服务器影片" }).click();
+    for (const client of clients) {
+      await expect(client.page.locator("video")).toHaveAttribute(
+        "data-media-id",
+        mediaId,
+      );
+      await expect(client.page).toHaveURL(activeUrl);
+      expect(client.evidence.pageErrors).toEqual([]);
+    }
+  } finally {
+    await closeExistingRoom(host.page).catch(() => undefined);
+    await host.context.close();
+    await viewer.context.close();
+  }
+});
+
+test.describe("room media recovery", () => {
+  test.skip(
+    ({ browserName }) => browserName !== "chromium",
+    "Chromium network interception",
+  );
+
+  async function withRoom(
+    browser: Browser,
+    check: (host: Page, viewer: Page) => Promise<void>,
+  ) {
+    const host = await createClient(browser, { serviceWorkers: "block" });
+    const viewer = await createClient(browser, { serviceWorkers: "block" });
+    try {
+      await login(host.page, "Host");
+      await closeExistingRoom(host.page);
+      await host.page.getByRole("button", { name: /开启放映室/ }).click();
+      await host.page.getByRole("button", { name: "进入主持房间" }).click();
+      await login(viewer.page, "Simple");
+      for (const { page } of [host, viewer])
+        await expect(page.getByText("同步在线", { exact: true })).toBeVisible();
+      await check(host.page, viewer.page);
+      for (const { evidence } of [host, viewer])
+        expect(evidence.pageErrors).toEqual([]);
+    } finally {
+      await closeExistingRoom(host.page).catch(() => undefined);
+      await Promise.all([host.context.close(), viewer.context.close()]);
+    }
+  }
+
+  test("4010 stops both playing videos without a DELETE acknowledgement", async ({
+    browser,
+  }) => {
+    await withRoom(browser, async (host, viewer) => {
+      await host.getByLabel("选择点播影片").selectOption(mediaId);
+      const videos = [];
+      for (const page of [host, viewer]) {
+        await expect(page.locator("video")).toHaveAttribute(
+          "data-media-id",
+          mediaId,
+        );
+        await page
+          .getByRole("button", { name: "启用节目声音", exact: true })
+          .click();
+        // Retain the actual element: removing a video from the DOM isn't a pause assertion.
+        videos.push(
+          await page
+            .locator("video")
+            .evaluateHandle((video) => video as HTMLVideoElement),
+        );
+      }
+      await host.getByRole("button", { name: "▶ 播放", exact: true }).click();
+      for (const video of videos)
+        await expect
+          .poll(() => video.evaluate((v) => !v.paused && v.currentTime > 0.2))
+          .toBe(true);
+
+      let closed = false;
+      await host.route("**/api/v1/rooms/*", async (route) => {
+        if (route.request().method() !== "DELETE") return route.continue();
+        closed = (await route.fetch()).ok();
+        // Keep the HTTP result from racing ahead of the real server's close frame.
+        await host
+          .waitForURL(/\/admin$/)
+          .finally(() => route.abort("connectionreset"));
+      });
+      await host.getByRole("button", { name: "关闭房间" }).click();
+      await host
+        .getByRole("dialog")
+        .getByRole("button", { name: "关闭放映室" })
+        .click();
+      await expect(host).toHaveURL(/\/admin$/);
+      await expect(viewer).toHaveURL(origin + "/");
+      await expect.poll(() => closed).toBe(true);
+      for (const video of videos)
+        expect(await video.evaluate((v) => v.paused && v.muted)).toBe(true);
+    });
+  });
+
+  for (const status of [401, 403]) {
+    const stall = status === 401;
+    test(`WHEP ${stall ? "timeout aborts stalled request then " : ""}${status} allows explicit recovery`, async ({
+      browser,
+    }) => {
+      await withRoom(browser, async (host, viewer) => {
+        await viewer.route("**/api/v1/rooms/*/live/status", (route) =>
+          route.fulfill({
+            json: {
+              state: "online",
+              hasVideo: true,
+              hasAudio: true,
+              videoTrackCount: 1,
+              audioTrackCount: 1,
+              sourceHealth: "good",
+              sourceBitrateMbps: 5,
+              sourcePacketLossPercent: 0,
+              checkedAt: new Date().toISOString(),
+            },
+          }),
+        );
+        let attempts = 0;
+        let abortedAfterMs = 0;
+        await viewer.route("**/api/v1/rooms/*/credentials", async (route) => {
+          const request = route.request();
+          if (
+            request.method() !== "POST" ||
+            (request.postDataJSON() as { purpose?: string }).purpose !== "whep"
+          )
+            return route.continue();
+          attempts++;
+          if (stall && attempts === 1) {
+            const started = Date.now();
+            await viewer.waitForEvent("requestfailed", {
+              predicate: (failed) => failed === request,
+              timeout: 16_000,
+            });
+            abortedAfterMs = Date.now() - started;
+            return;
+          }
+          await route.fulfill({ status, json: {} });
+        });
+        await host.getByRole("button", { name: "切换直播" }).click();
+        await expect(
+          viewer.getByText("直播已开始，启用声音加入"),
+        ).toBeVisible();
+        await viewer
+          .getByRole("button", { name: "启用节目声音", exact: true })
+          .click();
+        if (stall) {
+          await expect
+            .poll(() => abortedAfterMs, { timeout: 17_000 })
+            .toBeGreaterThan(11_000);
+        }
+        const denied = viewer.getByText(/直播访问权限已失效/);
+        await expect(denied).toBeVisible();
+        expect(attempts).toBe(stall ? 2 : 1);
+        await viewer.getByRole("button", { name: "点击恢复节目" }).click();
+        await expect.poll(() => attempts).toBe(stall ? 3 : 2);
+        await expect(denied).toBeVisible();
+      });
+    });
+  }
+});
+
 async function login(page: Page, username: "Host" | "Simple"): Promise<void> {
   await page.goto("/");
   await page.waitForLoadState("networkidle");
@@ -930,7 +1214,7 @@ async function login(page: Page, username: "Host" | "Simple"): Promise<void> {
   await page
     .getByLabel("账户密码")
     .fill(username === "Host" ? hostPassword : viewerPassword);
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
   await expect(page.getByLabel("账户密码")).not.toBeVisible();
 }
 

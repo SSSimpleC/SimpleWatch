@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  applyProgramOutput,
   audioPreferencesKey,
   clearAudioPreferences,
   createDefaultAudioPreferences,
@@ -12,6 +13,7 @@ import {
   subscribeAudioPreferences,
   subscribeAudioPreferenceResets,
   toggleParticipantVolume,
+  voiceMixSettings,
   withMicrophoneGain,
   withParticipantVolume,
   type AudioPreferences,
@@ -58,24 +60,135 @@ function stored(preferences: AudioPreferences): string {
   return JSON.stringify({ version: 2, preferences });
 }
 
-describe("account-scoped audio preferences", () => {
-  it("preserves voice ducking when program playback is unlocked again", () => {
-    const preferences = { programVolume: 80, autoDuck: true };
-    expect(programOutputVolume(preferences, true)).toBeCloseTo(0.32);
-    expect(programOutputVolume(preferences, true)).toBeCloseTo(0.32);
-    expect(programOutputVolume(preferences, false)).toBe(0.8);
-    expect(programOutputVolume({ ...preferences, autoDuck: false }, true)).toBe(
-      0.8,
-    );
-    expect(
-      programOutputVolume({ ...preferences, programVolume: 0 }, true),
-    ).toBe(0);
+describe("local program ducking", () => {
+  it.each([
+    [0, 0.8],
+    [25, 0.6],
+    [50, 0.4],
+    [100, 0],
+  ])("reduces by %i%% during speech", (duckPercent, expected) => {
+    const prefs = { programVolume: 80, autoDuck: true, duckPercent };
+    expect(programOutputVolume(prefs, true)).toBeCloseTo(expected);
+    expect(programOutputVolume(prefs, false)).toBe(0.8);
+    expect(programOutputVolume({ ...prefs, autoDuck: false }, true)).toBe(0.8);
   });
 
+  it("updates a playing program without touching sync, microphone or voice gains", () => {
+    const prefs = {
+      ...withParticipantVolume(loadPreferences(owner), member, 220),
+      autoDuck: true,
+      programVolume: 80,
+      callVolume: 35,
+      microphoneGains: { mic: 123 },
+    };
+    const video = {
+      volume: 0.8,
+      muted: false,
+      currentTime: 14.5,
+      playbackRate: 1.25,
+      paused: false,
+      play: vi.fn(),
+      pause: vi.fn(),
+    };
+    const update = (speaking: boolean, priming = false) => {
+      const level = programOutputVolume(prefs, speaking);
+      applyProgramOutput(video, { level, priming });
+    };
+    update(true);
+    expect(video.volume).toBeCloseTo(0.4);
+    prefs.duckPercent = 100;
+    update(true);
+    expect(video).toMatchObject({ muted: true, volume: 0 });
+    prefs.duckPercent = 75;
+    update(true);
+    expect(video).toMatchObject({ muted: false, volume: 0.2 });
+    prefs.programVolume = 40;
+    update(true);
+    expect(video.volume).toBeCloseTo(0.1);
+    prefs.autoDuck = false;
+    update(true);
+    expect(video.volume).toBeCloseTo(0.4);
+    prefs.autoDuck = true;
+    update(true, true);
+    expect(video).toMatchObject({ muted: true, volume: 0.1 });
+    update(true);
+    expect(video).toMatchObject({ muted: false, volume: 0.1 });
+    update(false);
+    expect(video).toMatchObject({ muted: false, volume: 0.4 });
+    expect(prefs).toMatchObject({
+      programVolume: 40,
+      callVolume: 35,
+      participantVolumes: { [member]: 220 },
+      microphoneGains: { mic: 123 },
+    });
+    expect(video).toMatchObject({
+      currentTime: 14.5,
+      playbackRate: 1.25,
+      paused: false,
+    });
+    expect(video.play).not.toHaveBeenCalled();
+    expect(video.pause).not.toHaveBeenCalled();
+  });
+
+  it("keeps a manual program mute through speech, unlock and disabling ducking", () => {
+    const video = { volume: 1, muted: false };
+    const prefs = { programVolume: 0, autoDuck: true, duckPercent: 50 };
+    for (const speaking of [true, false]) {
+      for (const priming of [true, false]) {
+        const level = programOutputVolume(prefs, speaking);
+        applyProgramOutput(video, { level, priming });
+        expect(video).toEqual({ muted: true, volume: 0 });
+      }
+      prefs.autoDuck = false;
+    }
+  });
+
+  it("does not reschedule voice gains when only program controls change", () => {
+    const initial = withMicrophoneGain(
+      withParticipantVolume(loadPreferences(owner), member, 215),
+      145,
+      "mic-a",
+    );
+    const guests = { "member:guest": 70 };
+    const before = voiceMixSettings(initial, guests, "mic-a");
+    savePreferences(
+      { ...initial, programVolume: 0, autoDuck: true, duckPercent: 100 },
+      owner,
+    );
+    const current = loadPreferences(owner);
+    expect(current.participantVolumes).not.toBe(initial.participantVolumes);
+    const after = voiceMixSettings(current, guests, "mic-a");
+    expect(JSON.stringify(after)).toBe(JSON.stringify(before));
+    expect(after).toEqual({
+      masterVolume: 50,
+      participantVolumes: { [member]: 215, ...guests },
+      microphoneGain: 145,
+      inputDeviceId: "",
+      mode: "dialogue",
+    });
+    const muted = toggleParticipantVolume(current, member);
+    const changed = voiceMixSettings(
+      { ...muted, callVolume: 0, inputDeviceId: "mic-b", mode: "original" },
+      { "member:guest": 0 },
+      "mic-b",
+    );
+    expect(changed).toEqual({
+      masterVolume: 0,
+      participantVolumes: { [member]: 0, "member:guest": 0 },
+      microphoneGain: 100,
+      inputDeviceId: "mic-b",
+      mode: "original",
+    });
+  });
+});
+
+describe("account-scoped audio preferences", () => {
   it("starts at 50% master and 100% input gain without a persisted open-mic flag", () => {
     const preferences = loadPreferences(owner);
     expect(preferences.callVolume).toBe(50);
     expect(preferences.programVolume).toBe(100);
+    expect(preferences.autoDuck).toBe(false);
+    expect(preferences.duckPercent).toBe(50);
     expect(preferences.mode).toBe("dialogue");
     expect(getMicrophoneGain(preferences)).toBe(100);
     expect(
@@ -83,6 +196,64 @@ describe("account-scoped audio preferences", () => {
         /enabled|armed|token|session/i.test(key),
       ),
     ).toBe(false);
+  });
+
+  it("migrates an older v2 switch without resetting local mix or device gains", () => {
+    const previous = {
+      ...withParticipantVolume(loadPreferences(otherOwner), member, 260),
+      inputDeviceId: "mic",
+      microphoneGains: { mic: 156 },
+      autoDuck: true,
+      programVolume: 72,
+      callVolume: 0,
+    };
+    const key = audioPreferencesKey(owner)!;
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        version: 2,
+        preferences: { ...previous, duckPercent: undefined },
+      }),
+    );
+    const migrated = loadPreferences(owner);
+    expect(migrated).toEqual({ ...previous, duckPercent: 50 });
+    expect(programOutputVolume(migrated, true)).toBeCloseTo(0.36);
+    purgeNonAudioStorage();
+    expect(localStorage.getItem(key)).toBe(stored(migrated));
+  });
+
+  it.each([0, 64, 100])("persists %i%% per account", (duckPercent) => {
+    const key = audioPreferencesKey(owner)!;
+    savePreferences(
+      { ...loadPreferences(owner), autoDuck: true, duckPercent },
+      owner,
+    );
+    savePreferences({ ...loadPreferences(owner), autoDuck: false }, owner);
+    purgeNonAudioStorage();
+    const unsubscribe = subscribeAudioPreferences(() => undefined);
+    try {
+      // Evict the cached record and read the actual persisted envelope.
+      window.dispatchEvent(
+        Object.assign(new Event("storage"), {
+          key,
+          newValue: localStorage.getItem(key),
+        }),
+      );
+      const reloaded = loadPreferences(owner);
+      expect(reloaded).toMatchObject({ autoDuck: false, duckPercent });
+      expect(loadPreferences(otherOwner).duckPercent).toBe(50);
+      savePreferences({ ...reloaded, autoDuck: true }, owner);
+      expect(programOutputVolume(loadPreferences(owner), true)).toBeCloseTo(
+        (100 - duckPercent) / 100,
+      );
+      clearAudioPreferences();
+      expect(loadPreferences(owner)).toMatchObject({
+        autoDuck: false,
+        duckPercent: 50,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("does not inspect storage before authentication or adopt legacy shared data", () => {
@@ -192,6 +363,7 @@ describe("account-scoped audio preferences", () => {
       ...createDefaultAudioPreferences(),
       callVolume: 999,
       programVolume: -1,
+      duckPercent: 135,
       participantVolumes: { [member]: 900 },
       microphoneGains: { device: -100 },
     };
@@ -199,6 +371,7 @@ describe("account-scoped audio preferences", () => {
     const preferences = loadPreferences(owner);
     expect(preferences.callVolume).toBe(100);
     expect(preferences.programVolume).toBe(0);
+    expect(preferences.duckPercent).toBe(100);
     expect(preferences.participantVolumes[member]).toBe(500);
     expect(preferences.microphoneGains.device).toBe(0);
     savePreferences(
@@ -235,6 +408,13 @@ describe("account-scoped audio preferences", () => {
       owner,
     );
     expect(loadPreferences(owner).callVolume).toBe(50);
+    savePreferences({ ...loadPreferences(owner), duckPercent: -5 }, owner);
+    expect(loadPreferences(owner).duckPercent).toBe(0);
+    savePreferences(
+      { ...loadPreferences(owner), duckPercent: Number.NaN },
+      owner,
+    );
+    expect(loadPreferences(owner).duckPercent).toBe(0);
   });
 
   it("keeps validated settings in memory when browser storage fails", () => {

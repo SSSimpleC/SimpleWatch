@@ -44,6 +44,7 @@ const events = new Set([
   "snapshot-stale",
   "snapshot-accepted",
   "live-recovery",
+  "live-buffer-rejoin",
   "live-recovery-stopped",
   "media-stalled",
   ...[
@@ -249,10 +250,13 @@ export function buildPlayerReport(input: PlayerReportInput, at = new Date()) {
     live: {
       ...numbers(live, [
         "bitrateMbps",
+        "audioKbps",
+        "freezes",
         "packetLossPercent",
         "rttMs",
         "jitterMs",
         "jitterBufferMs",
+        "minimumBufferMs",
         "framesPerSecond",
         "receivedFramesPerSecond",
         "decodedFramesPerSecond",
@@ -302,7 +306,10 @@ export function readPlayerReportStorage(
   };
 }
 
-export function browserReportStorage(): ReportStorage | null {
+export function browserReportStorage(): Pick<
+  Storage,
+  "getItem" | "setItem"
+> | null {
   try {
     return window.sessionStorage;
   } catch {

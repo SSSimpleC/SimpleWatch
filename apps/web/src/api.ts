@@ -25,14 +25,32 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     const payload = (await response.json().catch(() => null)) as {
       error?: { code?: string; message?: string };
     } | null;
+    const code = payload?.error?.code ?? "HTTP_ERROR";
     throw new ApiError(
       response.status,
-      payload?.error?.code ?? "HTTP_ERROR",
-      payload?.error?.message ?? `请求失败（${response.status}）`,
+      code,
+      code === "CSRF_INVALID"
+        ? "登录状态已更新，请刷新页面后重新确认操作。"
+        : (payload?.error?.message ?? `请求失败（${response.status}）`),
     );
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+/** Bounded, cancellable initial reads, never an automatic retry of a user action. */
+export function openScreenRequest<T>(path: string) {
+  const abort = new AbortController();
+  const timeout = window.setTimeout(() => abort.abort(), 12_000);
+  return {
+    response: api<T>(path, { signal: abort.signal }).finally(() =>
+      window.clearTimeout(timeout),
+    ),
+    cancel() {
+      window.clearTimeout(timeout);
+      abort.abort();
+    },
+  };
 }
 
 export interface MediaItem {
@@ -71,6 +89,9 @@ export interface LiveStatus {
   hasAudio: boolean;
   videoTrackCount: number;
   audioTrackCount: number;
+  videoCodec?: string | undefined;
+  audioCodec?: string | undefined;
+  audioChannelCount?: number | undefined;
   sourceBitrateMbps: number | null;
   sourcePacketLossPercent: number | null;
   sourceHealth: "good" | "degraded" | "poor" | "unknown";

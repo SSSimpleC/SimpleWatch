@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { classifyViewerHealth, LiveStatsSampler } from "../src/live-stats.js";
+import { livePlaybackFields } from "../src/live-report.js";
 
 function report(
   atMs: number,
@@ -22,6 +23,7 @@ function report(
         framesDecoded: 20 + atMs * 0.024,
         framesDropped: 0,
         jitterBufferDelay: 20 + atMs * 0.0012,
+        jitterBufferMinimumDelay: 5 + atMs * 0.00048,
         jitterBufferEmittedCount: 100 + atMs * 0.024,
         jitter: 0.005,
         transportId: "transport",
@@ -54,6 +56,50 @@ function context(
 }
 
 describe("live statistics windows", () => {
+  it("measures audio separately and reports frame freezes only as window deltas", async () => {
+    const sampler = new LiveStatsSampler();
+    function withAudio(at: number, ssrc = 1) {
+      const map = report(at, {
+        freezeCount: Math.floor(at / 1000),
+      }) as unknown as Map<string, unknown>;
+      map.set("audio", {
+        id: "opus",
+        kind: "audio",
+        type: "inbound-rtp",
+        timestamp: at,
+        ssrc,
+        bytesReceived: 1000 + at * 24,
+      });
+      return map as unknown as RTCStatsReport;
+    }
+    const peer = {
+      getStats: vi
+        .fn()
+        .mockResolvedValueOnce(withAudio(0))
+        .mockResolvedValueOnce(withAudio(1000))
+        .mockResolvedValueOnce(withAudio(2000, 2)),
+    };
+    expect(await sampler.sample(peer, context(0))).toMatchObject({
+      audioKbps: null,
+      freezes: null,
+    });
+    const measured = await sampler.sample(peer, context(1000));
+    expect(measured).toMatchObject({
+      audioKbps: 192,
+      freezes: 1,
+      health: "degraded",
+    });
+    expect(livePlaybackFields(measured, 990, true, 1)).toMatchObject({
+      fps: 24,
+      liveStats: { audioKbps: 192, freezes: 1, decodedFps: 24 },
+    });
+    expect(livePlaybackFields(measured, 3600, true, 1)).toEqual({ fps: null });
+    expect(livePlaybackFields(measured, 200, false, 1)).toEqual({ fps: null });
+    expect(await sampler.sample(peer, context(2000))).toMatchObject({
+      audioKbps: null,
+      bitrateMbps: 4,
+    });
+  });
   it("starts unknown, computes deltas and keeps healthy 24fps sources healthy", async () => {
     const sampler = new LiveStatsSampler();
     const peer = {
@@ -68,7 +114,9 @@ describe("live statistics windows", () => {
       framesPerSecond: null,
       health: "unknown",
     });
-    expect(await sampler.sample(peer, context(1000))).toMatchObject({
+    const result = await sampler.sample(peer, context(1000));
+    expect(result?.minimumBufferMs).toBeCloseTo(20, 2);
+    expect(result).toMatchObject({
       bitrateMbps: 4,
       packetLossPercent: 0,
       receivedFramesPerSecond: 24,

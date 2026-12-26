@@ -1,0 +1,106 @@
+.studio-light {
+  --flare-1: #61cff7;
+  --flare-2: #93f9e4;
+  --flare-3: #b4acff;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse at 96% 0%, #1e3760, transparent 60%),
+    linear-gradient(105deg, #0d192c 10%, #0d2137 88%);
+}
+.studio-light[data-mode="closed"] {
+  --flare-1: #588fdf;
+  --flare-2: #82c9fd;
+  --flare-3: #9887fb;
+}
+.studio-light[data-mode="live"] {
+  --flare-1: #838fff;
+  --flare-2: #ffb4c4;
+  --flare-3: #ffd0af;
+}
+.studio-light[data-mode="idle"] {
+  --flare-1: #72bff4;
+  --flare-2: #a3b2ff;
+  --flare-3: #a5f3ec;
+}
+.studio-light::before,
+.studio-light::after {
+  position: absolute;
+  content: "";
+  width: 77%;
+  height: 160%;
+  top: -45%;
+  left: 34%;
+  border-radius: 50%;
+  mix-blend-mode: screen;
+  background: radial-gradient(
+    ellipse 38% 22% at 60% 54%,
+    color-mix(in srgb, var(--flare-2) 32%, transparent),
+    transparent
+  );
+  transform: rotate(-23deg);
+  animation: studio-dawn 14s ease-in-out infinite alternate;
+}
+.studio-light::after {
+  left: 46%;
+  top: -37%;
+  background: radial-gradient(
+    ellipse 32% 27% at 50% 44%,
+    color-mix(in srgb, var(--flare-3) 25%, transparent),
+    transparent
+  );
+  animation-delay: -9s;
+}
+.studio-light svg {
+  position: absolute;
+  width: 84%;
+  height: 110%;
+  right: -3%;
+  top: -4%;
+  overflow: visible;
+}
+.studio-trace {
+  transform-origin: 72% 50%;
+  animation: studio-wake 18s ease-in-out infinite alternate;
+}
+.studio-trace--1 {
+  opacity: 0.73;
+  animation: studio-wake 15s -12s ease-in-out infinite alternate-reverse;
+}
+@keyframes studio-dawn {
+  to {
+    transform: translate(-7%, 7%) rotate(8deg);
+  }
+}
+@keyframes studio-wake {
+  from {
+    transform: translate(3%, -3%) rotate(7deg) scale(1.08, 0.89);
+  }
+  to {
+    transform: translate(-6%, 5%) rotate(-12deg) scale(1, 1.16);
+  }
+}
+@media (max-width: 850px) {
+  .studio-light svg {
+    opacity: 0.78;
+    width: 100%;
+    right: -18%;
+    height: 96%;
+    top: 8%;
+  }
+}
+@media (max-width: 600px) {
+  .studio-light svg {
+    opacity: 0.66;
+    width: 116%;
+    right: -24%;
+    top: 28%;
+  }
+  .studio-light::before,
+  .studio-light::after {
+    top: -10%;
+  }
+}

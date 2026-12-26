@@ -57,11 +57,12 @@ export function registerTransportRoutes(
         },
       },
     },
-    (request) => {
+    (request, reply) => {
       roomService.authenticate(
         request.cookies["__Host-sw_session"],
         request.params.roomId,
       );
+      reply.header("Cache-Control", "private, no-store");
       return transportService.getLiveStatus(request.params.roomId);
     },
   );
@@ -107,11 +108,12 @@ export function registerTransportRoutes(
         response: { 200: credentialResponseSchema },
       },
     },
-    (request) => {
+    (request, reply) => {
       const identity = roomService.authenticate(
         request.cookies["__Host-sw_session"],
         request.params.roomId,
       );
+      reply.header("Cache-Control", "private, no-store");
       return transportService.getStablePublishCredential(identity);
     },
   );

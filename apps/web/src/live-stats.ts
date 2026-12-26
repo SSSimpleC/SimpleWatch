@@ -2,10 +2,14 @@ export type LiveHealth = "good" | "degraded" | "poor" | "unknown";
 
 export interface LiveViewerStats {
   readonly bitrateMbps: number | null;
+  /** Audio RTP payload delivered to this browser, not the OBS encoder setting. */
+  readonly audioKbps: number | null;
+  readonly freezes: number | null;
   readonly packetLossPercent: number | null;
   readonly rttMs: number | null;
   readonly jitterMs: number | null;
   readonly jitterBufferMs: number | null;
+  readonly minimumBufferMs: number | null;
   /** Actual render rate when available, otherwise decoded rate; never an assumed source FPS. */
   readonly framesPerSecond: number | null;
   readonly receivedFramesPerSecond: number | null;
@@ -36,7 +40,15 @@ interface Sample {
   readonly dropped: number | null;
   readonly rendered: number | null;
   readonly bufferDelay: number | null;
+  readonly minimumDelay: number | null;
   readonly emitted: number | null;
+  readonly freezes: number | null;
+}
+
+interface AudioSample {
+  readonly id: string;
+  readonly atMs: number;
+  readonly bytes: number | null;
 }
 
 type StatsPeer = Pick<RTCPeerConnection, "getStats">;
@@ -49,6 +61,7 @@ export class LiveStatsSampler {
   private epoch = 0;
   private busy = false;
   private previous: Sample | null = null;
+  private previousAudio: AudioSample | null = null;
   private attemptedAtMs: number | null = null;
 
   public reset(): void {
@@ -56,6 +69,7 @@ export class LiveStatsSampler {
     this.peer = null;
     this.generation = null;
     this.previous = null;
+    this.previousAudio = null;
     this.attemptedAtMs = null;
   }
 
@@ -83,7 +97,10 @@ export class LiveStatsSampler {
       if (epoch !== this.epoch) return null;
       return this.consume(report, context);
     } catch {
-      if (epoch === this.epoch) this.previous = null;
+      if (epoch === this.epoch) {
+        this.previous = null;
+        this.previousAudio = null;
+      }
       return null;
     } finally {
       this.busy = false;
@@ -95,18 +112,18 @@ export class LiveStatsSampler {
     context: LiveSampleContext,
   ): LiveViewerStats | null {
     const videos: ReportEntry[] = [];
+    const audios: ReportEntry[] = [];
     report.forEach((raw) => {
       const entry = raw as ReportEntry;
-      if (
-        entry.type === "inbound-rtp" &&
-        (entry.kind === "video" || entry.mediaType === "video") &&
-        entry.isRemote !== true
-      )
-        videos.push(entry);
+      if (entry.type !== "inbound-rtp" || entry.isRemote === true) return;
+      const kind = entry.kind ?? entry.mediaType;
+      if (kind === "video") videos.push(entry);
+      if (kind === "audio") audios.push(entry);
     });
     // The program carries exactly one video track. An ambiguous report is not evidence.
     if (videos.length !== 1) {
       this.previous = null;
+      this.previousAudio = null;
       return null;
     }
     const video = videos[0]!;
@@ -122,8 +139,20 @@ export class LiveStatsSampler {
       dropped: finite(video.framesDropped),
       rendered: finite(context.renderedFrames),
       bufferDelay: finite(video.jitterBufferDelay),
+      minimumDelay: finite(video.jitterBufferMinimumDelay),
       emitted: finite(video.jitterBufferEmittedCount),
+      freezes: finite(video.freezeCount),
     };
+    const audio = audios.length === 1 ? audios[0] : undefined;
+    const lastAudio = this.previousAudio;
+    const currentAudio = audio
+      ? {
+          id: `${audio.id}:${typeof audio.ssrc === "number" || typeof audio.ssrc === "string" ? audio.ssrc : ""}`,
+          atMs: finite(audio.timestamp) ?? context.atMs,
+          bytes: finite(audio.bytesReceived),
+        }
+      : null;
+    this.previousAudio = currentAudio;
     const previous = this.previous;
     this.previous = sample;
     const elapsed = previous ? (sample.atMs - previous.atMs) / 1000 : 0;
@@ -141,11 +170,23 @@ export class LiveStatsSampler {
     const delta = (key: keyof Omit<Sample, "id" | "atMs" | "renderedAtMs">) =>
       valid ? counterDelta(sample[key], previous[key]) : null;
     const bytes = delta("bytes");
+    const audioElapsedMs =
+      currentAudio && lastAudio ? currentAudio.atMs - lastAudio.atMs : 0;
+    const audioBytes =
+      valid &&
+      lastAudio &&
+      currentAudio &&
+      currentAudio.id === lastAudio.id &&
+      audioElapsedMs > 0 &&
+      audioElapsedMs <= 5000
+        ? counterDelta(currentAudio.bytes, lastAudio.bytes)
+        : null;
     const received = delta("packets");
     const lost = delta("lost");
     const decodedFramesPerSecond = rate(delta("decoded"), elapsed);
     const renderedFramesPerSecond = rate(delta("rendered"), elapsedRender);
     const bufferDelay = delta("bufferDelay");
+    const minimumDelay = delta("minimumDelay");
     const emitted = delta("emitted");
     const pair = selectedPair(report, video);
     const candidateId = pair?.localCandidateId;
@@ -166,14 +207,22 @@ export class LiveStatsSampler {
     const framesPerSecond = renderedFramesPerSecond ?? decodedFramesPerSecond;
     const dropped = delta("dropped");
     const decoded = delta("decoded");
+    const freezes = delta("freezes");
+    const bufferMs =
+      emitted !== null && emitted > 0 && bufferDelay !== null
+        ? (bufferDelay / emitted) * 1000
+        : null;
     return {
       bitrateMbps: bytes === null ? null : (bytes * 8) / elapsed / 1_000_000,
+      audioKbps: audioBytes === null ? null : (audioBytes * 8) / audioElapsedMs,
+      freezes,
       packetLossPercent,
       rttMs: rtt === null ? null : rtt * 1000,
       jitterMs: jitter === null ? null : jitter * 1000,
-      jitterBufferMs:
-        emitted !== null && emitted > 0 && bufferDelay !== null
-          ? (bufferDelay / emitted) * 1000
+      jitterBufferMs: bufferMs,
+      minimumBufferMs:
+        emitted !== null && emitted > 0 && minimumDelay !== null
+          ? (minimumDelay / emitted) * 1000
           : null,
       framesPerSecond,
       receivedFramesPerSecond: rate(delta("received"), elapsed),
@@ -190,6 +239,8 @@ export class LiveStatsSampler {
         dropped !== null && decoded !== null && decoded + dropped > 0
           ? dropped / (decoded + dropped)
           : null,
+        freezes,
+        bufferMs,
       ),
     };
   }
@@ -201,17 +252,23 @@ export function classifyViewerHealth(
   rttMs: number | null,
   framesPerSecond: number | null,
   droppedFraction: number | null = null,
+  freezes: number | null = null,
+  bufferMs: number | null = null,
 ): LiveHealth {
   if (
     (loss !== null && loss > 3) ||
     (rttMs !== null && rttMs > 400) ||
     framesPerSecond === 0 ||
+    (freezes !== null && freezes > 1) ||
+    (bufferMs !== null && bufferMs >= 1000) ||
     (droppedFraction !== null && droppedFraction > 0.2)
   )
     return "poor";
   if (
     (loss !== null && loss > 1) ||
     (rttMs !== null && rttMs > 250) ||
+    (freezes !== null && freezes > 0) ||
+    (bufferMs !== null && bufferMs >= 500) ||
     (droppedFraction !== null && droppedFraction > 0.05)
   )
     return "degraded";

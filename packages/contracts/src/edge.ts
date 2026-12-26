@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "./schema.js";
 
 export const edgeSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 export const edgeIdSchema = z.string().uuid();

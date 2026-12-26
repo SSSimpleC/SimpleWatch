@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 
-import { api, type AccountSession } from "../api.js";
+import { ApiError, openScreenRequest, type AccountSession } from "../api.js";
+import { confirmAction } from "../components/ConfirmAction.js";
+import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import {
   AudioLevelControl,
+  ProgramDucking,
   SystemAudioHelp,
+  VoiceAvatar,
+  VoiceDeviceSelect,
+  VoiceModeSelect,
+  VoiceSwitch,
 } from "../components/VoicePanel.js";
 import {
   getMicrophoneGain,
@@ -14,6 +21,93 @@ import {
 import { currentSessionGeneration } from "../session-generation.js";
 import { useSession } from "../store.js";
 import { useAudioPreferences } from "../use-audio-preferences.js";
+import "./sound-space.css";
+
+const roomRoute = /^\/room\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+export function SoundNavigation() {
+  const location = useLocation();
+  const { pathname } = location;
+  const entry: unknown = location.state;
+  const state = typeof entry === "object" && entry !== null ? entry : {};
+  // A direct visit or a stale/foreign history entry always goes to our lobby.
+  const from = "returnTo" in state ? state.returnTo : null;
+  const previousTab = "soundTab" in state ? state.soundTab : null;
+  const room = typeof from === "string" && roomRoute.test(from) ? from : null;
+  const system = from === "/admin?view=system";
+  const returnTo = system ? "/admin?view=system" : room;
+  const tab =
+    pathname.replace(/\/$/, "") === "/settings" ? "settings" : "diagnostics";
+  const nextState = { returnTo, soundTab: tab };
+  return (
+    <header className="sound-navigation">
+      <Link
+        to="/"
+        className="sound-navigation__home"
+        aria-label="SimpleWatch 门厅"
+      >
+        <Brand />
+      </Link>
+      <nav
+        className="sound-navigation__rail glass"
+        aria-label="声音和诊断"
+        data-tab={tab}
+        data-switch={
+          (previousTab === "diagnostics" || previousTab === "settings") &&
+          previousTab !== tab
+            ? "true"
+            : undefined
+        }
+      >
+        <Link
+          to="/settings"
+          state={nextState}
+          replace
+          aria-current={tab === "settings" ? "page" : undefined}
+        >
+          <Icon name="sliders" size={18} />
+          声音与设备
+        </Link>
+        <Link
+          to="/diagnostics"
+          state={nextState}
+          replace
+          aria-current={tab === "diagnostics" ? "page" : undefined}
+        >
+          <Icon name="activity" size={18} />
+          连接诊断
+        </Link>
+      </nav>
+      <Link className="sound-navigation__back" to={returnTo ?? "/"} replace>
+        <Icon name="arrow-left" size={18} />
+        {system ? "返回系统" : room ? "返回放映室" : "返回门厅"}
+      </Link>
+    </header>
+  );
+}
+
+/** The two contours preview the relative program / conversation settings.
+ * These are not live microphone samples; this page never starts a capture. */
+function MixPreview({ program, call }: { program: number; call: number }) {
+  const contour = (level: number, phase: number) =>
+    Array.from({ length: 105 }, (_, i) => {
+      const t = i / 104;
+      const envelope = Math.sin(Math.PI * t) ** 1.4;
+      const y = Math.sin(4 * Math.PI * t + phase) * envelope * 32;
+      return `${i ? "L" : "M"}${i * 3},${(36 - (y * level) / 100).toFixed(2)}`;
+    }).join(" ");
+  return (
+    <svg
+      className="sound-preview"
+      viewBox="0 0 312 72"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      <path d={contour(program, 0)} stroke="var(--accent)" />
+      <path d={contour(call, Math.PI * 0.77)} stroke="#88bfff" />
+    </svg>
+  );
+}
 
 export function SettingsPage() {
   const { account, setAccount, setAdminCsrf } = useSession();
@@ -21,7 +115,14 @@ export function SettingsPage() {
     useAudioPreferences(account?.id);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [checking, setChecking] = useState(!account);
+  const [connectionFailed, setConnectionFailed] = useState(false);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     if (account) {
@@ -30,23 +131,30 @@ export function SettingsPage() {
     }
     let active = true;
     const generation = currentSessionGeneration();
-    void api<AccountSession>("/api/v1/auth/session")
+    const request = openScreenRequest<AccountSession>("/api/v1/auth/session");
+    void request.response
       .then((session) => {
-        if (!active || generation !== currentSessionGeneration()) return;
+        if (!active || !session || generation !== currentSessionGeneration())
+          return;
         setAccount(session.account);
         setAdminCsrf(session.csrfToken);
       })
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (!active || generation !== currentSessionGeneration()) return;
+        if (!(error instanceof ApiError && error.status === 401))
+          setConnectionFailed(true);
+      })
       .finally(() => {
         if (active) setChecking(false);
       });
     return () => {
       active = false;
+      request.cancel();
     };
-  }, [account, setAccount, setAdminCsrf]);
+  }, [account, setAccount, setAdminCsrf, connectionAttempt]);
 
   useEffect(() => {
-    if (!account || !navigator.mediaDevices) return;
+    if (!account || !navigator.mediaDevices?.enumerateDevices) return;
     let active = true;
     const refreshDevices = () => {
       void navigator.mediaDevices
@@ -60,189 +168,216 @@ export function SettingsPage() {
         });
     };
     refreshDevices();
-    navigator.mediaDevices.addEventListener("devicechange", refreshDevices);
+    navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
     return () => {
       active = false;
-      navigator.mediaDevices.removeEventListener(
+      navigator.mediaDevices.removeEventListener?.(
         "devicechange",
         refreshDevices,
       );
     };
   }, [account]);
 
-  function resetPreferences() {
+  async function resetPreferences() {
+    const owner = account?.id;
     if (
-      !window.confirm(
-        "清除这个浏览器中所有账户保存的声音设置？不会删除账户或影片。",
-      )
+      !owner ||
+      !(await confirmAction({
+        title: "清除本机声音设置？",
+        message:
+          "此浏览器中所有账户的声音设置都会恢复默认，已开启的麦克风将关闭。不会删除账户或影片。",
+        confirm: "清除设置",
+        danger: true,
+      })) ||
+      useSession.getState().account?.id !== owner
     )
       return;
     clearAudioPreferences();
-    setNotice("本机声音设置已清除。语音总音量恢复为 50%，麦克风不会自动开启。");
+    setNotice("设置已清除，语音总音量恢复为 50%。");
   }
 
   if (!account)
     return (
-      <main className="console-shell settings-shell">
-        <Link to="/" className="brand-mark">
-          SW / 门厅
-        </Link>
-        <section className="panel settings-panel">
-          <p className="eyebrow">LOCAL SOUND</p>
+      <main className="sound-space settings-shell">
+        <SoundNavigation />
+        <section className="sound-gate">
+          {checking ? (
+            <FilmLeader />
+          ) : (
+            <span className="sound-icon">
+              <Icon name={connectionFailed ? "refresh" : "lock"} size={26} />
+            </span>
+          )}
           <h1>声音与设备</h1>
           <p role="status">
             {checking
               ? "正在核验登录状态…"
-              : "请先登录，再读取本账户的声音设置。"}
+              : connectionFailed
+                ? "暂时无法核验账户，请检查网络后重试。"
+                : "请先登录，再读取本账户的声音设置。"}
           </p>
-          {!checking && (
-            <Link to="/" className="text-link">
-              返回门厅登录
+          {!checking && connectionFailed && (
+            <button
+              type="button"
+              className="button-primary"
+              onClick={() => {
+                setChecking(true);
+                setConnectionFailed(false);
+                setConnectionAttempt((value) => value + 1);
+              }}
+            >
+              <Icon name="refresh" size={18} />
+              重新连接
+            </button>
+          )}
+          {!checking && !connectionFailed && (
+            <Link to="/" className="button-primary">
+              返回门厅登录 <Icon name="arrow-right" size={18} />
             </Link>
           )}
         </section>
       </main>
     );
 
+  const deviceKnown = isRememberableMicrophoneDevice(preferences.inputDeviceId);
+  const microphoneGain = getMicrophoneGain(preferences);
+
   return (
-    <main className="console-shell settings-shell">
-      <Link to="/" className="brand-mark">
-        SW / 门厅
-      </Link>
-      <section className="panel settings-panel voice-settings">
-        <p className="eyebrow">LOCAL PLAYBACK</p>
-        <h1>声音与设备</h1>
-        <p className="voice-panel__hint">
-          {account.username} ·
-          仅当前浏览器。正常登出后保留音量，重新入房仍关闭麦克风。
-        </p>
-        <AudioLevelControl
-          id="settings-program-volume"
-          label="节目音量"
-          value={preferences.programVolume}
-          maximum={100}
-          onChange={(programVolume) =>
-            setPreferences({ ...preferences, programVolume })
-          }
-        />
-        <AudioLevelControl
-          id="settings-call-volume"
-          label="语音总音量"
-          value={preferences.callVolume}
-          maximum={100}
-          onChange={(callVolume) =>
-            setPreferences({ ...preferences, callVolume })
-          }
-        />
-        <label>
-          输入设备
-          <select
-            value={preferences.inputDeviceId}
-            onChange={(event) =>
-              setPreferences({
-                ...preferences,
-                inputDeviceId: event.target.value,
-              })
-            }
+    <main className="sound-space settings-shell">
+      <SoundNavigation />
+      <section
+        key={account.id}
+        className="sound-inner voice-settings"
+        aria-labelledby="audio-title"
+      >
+        <header className="sound-heading">
+          <h1 id="audio-title">声音与设备</h1>
+          <div className="sound-owner">
+            <VoiceAvatar name={account.username} size={32} />
+            <span>
+              <strong>{account.username}</strong> · 仅此浏览器
+            </span>
+          </div>
+        </header>
+        <div className="sound-desk">
+          <section
+            className="sound-channel sound-channel--listen settings-panel voice-settings"
+            aria-labelledby="sound-listen-title"
           >
-            <option value="">系统默认麦克风</option>
-            {preferences.inputDeviceId &&
-              !devices.some(
-                (device) => device.deviceId === preferences.inputDeviceId,
-              ) && (
-                <option value={preferences.inputDeviceId}>
-                  之前的麦克风（当前不可用）
-                </option>
+            <header className="sound-channel__head">
+              <span className="sound-icon">
+                <Icon name="headphones" size={23} />
+              </span>
+              <h2 id="sound-listen-title">收听</h2>
+            </header>
+            <MixPreview
+              program={preferences.programVolume}
+              call={preferences.callVolume}
+            />
+            <div className="sound-channel__faders">
+              <AudioLevelControl
+                id="settings-program-volume"
+                label="节目音量"
+                value={preferences.programVolume}
+                maximum={100}
+                onChange={(programVolume) =>
+                  setPreferences((current) => ({ ...current, programVolume }))
+                }
+              />
+              <AudioLevelControl
+                id="settings-call-volume"
+                label="语音总音量"
+                value={preferences.callVolume}
+                maximum={100}
+                onChange={(callVolume) =>
+                  setPreferences((current) => ({ ...current, callVolume }))
+                }
+              />
+            </div>
+            <ProgramDucking
+              id="settings-duck-percent"
+              preferences={preferences}
+              onChange={(update) =>
+                setPreferences((current) => ({ ...current, ...update }))
+              }
+            />
+          </section>
+
+          <section
+            className="sound-channel sound-channel--send settings-panel voice-settings"
+            aria-labelledby="sound-mic-title"
+          >
+            <header className="sound-channel__head">
+              <span className="sound-icon">
+                <Icon name="mic" size={22} />
+              </span>
+              <h2 id="sound-mic-title">麦克风</h2>
+            </header>
+            <VoiceDeviceSelect
+              id="settings-microphone-device"
+              value={preferences.inputDeviceId}
+              devices={devices}
+              onChange={(inputDeviceId) =>
+                setPreferences((current) => ({ ...current, inputDeviceId }))
+              }
+            />
+            <div className="sound-channel__gain">
+              <AudioLevelControl
+                key={preferences.inputDeviceId}
+                id="settings-microphone-gain"
+                label="麦克风发送增益"
+                value={microphoneGain}
+                maximum={200}
+                disabled={!deviceKnown}
+                hint={
+                  deviceKnown ? undefined : "选择具体的输入设备后可调节增益"
+                }
+                onChange={(gain) =>
+                  setPreferences((current) => withMicrophoneGain(current, gain))
+                }
+              />
+              {microphoneGain === 0 && (
+                <p className="sound-note" role="status">
+                  增益设为 0% 不会关闭麦克风。
+                </p>
               )}
-            {devices
-              .filter((device) =>
-                isRememberableMicrophoneDevice(device.deviceId),
-              )
-              .map((device, index) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `麦克风 ${index + 1}`}
-                </option>
-              ))}
-          </select>
-        </label>
-        <p className="voice-panel__hint">
-          这里只选择设备，不申请麦克风权限。新设备从 100%
-          开始；系统默认设备需在房间首次开麦后确认，才可调节发送增益。未授权时设备名称可能不可见。
-        </p>
-        <AudioLevelControl
-          id="settings-microphone-gain"
-          label="麦克风发送增益"
-          value={getMicrophoneGain(preferences)}
-          maximum={200}
-          disabled={!isRememberableMicrophoneDevice(preferences.inputDeviceId)}
-          onChange={(gain) =>
-            setPreferences(withMicrophoneGain(preferences, gain))
-          }
-        />
-        <p className="voice-panel__hint">
-          发送增益为应用内数字放大，不改变系统硬件音量。0%
-          不是关闭采集；开关麦克风请在房间内操作。
-        </p>
-        <label>
-          麦克风处理模式
-          <select
-            value={preferences.mode}
-            onChange={(event) =>
-              setPreferences({
-                ...preferences,
-                mode:
-                  event.target.value === "original" ? "original" : "dialogue",
-              })
-            }
+            </div>
+            <VoiceModeSelect
+              id="settings-microphone-mode"
+              value={preferences.mode}
+              onChange={(mode) =>
+                setPreferences((current) => ({ ...current, mode }))
+              }
+            />
+            <VoiceSwitch
+              label="按键说话"
+              checked={preferences.pushToTalk}
+              onChange={(pushToTalk) =>
+                setPreferences((current) => ({ ...current, pushToTalk }))
+              }
+            />
+            {preferences.pushToTalk && (
+              <p className="sound-note sound-note--armed">
+                进房后手动启用。待命时仍在采集，失焦或切到后台即关闭。
+              </p>
+            )}
+          </section>
+        </div>
+
+        <div className="sound-tools">
+          <SystemAudioHelp />
+          <button
+            type="button"
+            className="voice-settings__reset"
+            onClick={() => void resetPreferences()}
           >
-            <option value="dialogue">对话优先（回声消除、降噪）</option>
-            <option value="original">原声（建议佩戴耳机）</option>
-          </select>
-        </label>
-        <p className="voice-panel__hint">
-          两种模式的 Opus 编码目标均为 96
-          kbps。支持时保留实际双声道，否则回退单声道；原声模式仍保留软峰值保护。
-        </p>
-        <label className="voice-panel__check">
-          <input
-            type="checkbox"
-            checked={preferences.pushToTalk}
-            onChange={(event) =>
-              setPreferences({
-                ...preferences,
-                pushToTalk: event.target.checked,
-              })
-            }
-          />
-          按键说话
-        </label>
-        <label className="voice-panel__check">
-          <input
-            type="checkbox"
-            checked={preferences.autoDuck}
-            onChange={(event) =>
-              setPreferences({ ...preferences, autoDuck: event.target.checked })
-            }
-          />
-          有人发言时自动压低节目
-        </label>
-        <p className="voice-panel__hint">
-          按键说话需每次主动启用。待命时麦克风仍在使用；失焦或进入后台将关闭采集。
-        </p>
-        <SystemAudioHelp />
-        <p className="voice-panel__hint">
-          每位成员的 0–500%
-          收听音量在房间的“同场声音”中调整，按成员身份跨房间记忆。
-        </p>
-        <button
-          type="button"
-          className="voice-settings__reset"
-          onClick={resetPreferences}
-        >
-          清除本机声音设置
-        </button>
+            <Icon name="refresh" size={17} />
+            清除本机声音设置
+          </button>
+        </div>
         {notice && (
-          <p className="voice-panel__hint" role="status">
+          <p className="sound-notice" role="status">
+            <Icon name="check" size={17} />
             {notice}
           </p>
         )}

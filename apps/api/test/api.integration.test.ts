@@ -446,6 +446,7 @@ describe("SimpleWatch API", () => {
       headers: authHeaders,
     });
     expect(publish.statusCode).toBe(200);
+    expect(publish.headers["cache-control"]).toBe("private, no-store");
     expect(publish.json()).toMatchObject({ purpose: "whip" });
   });
 
@@ -466,7 +467,10 @@ describe("SimpleWatch API", () => {
               name: livePath,
               ready: true,
               source: { type: "webRTCSession" },
-              tracks: [{ codec: "H264" }, "Opus"],
+              tracks2: [
+                { codec: "H264" },
+                { codec: "Opus", codecProps: { channelCount: 2 } },
+              ],
             },
           ],
         }),
@@ -496,14 +500,22 @@ describe("SimpleWatch API", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(
-      built.transportService.getLiveStatus(room.roomId),
-    ).resolves.toEqual({
+    const liveStatus = await built.app.inject({
+      method: "GET",
+      url: `/api/v1/rooms/${room.roomId}/live/status`,
+      headers: { cookie: room.roomCookie },
+    });
+    expect(liveStatus.statusCode).toBe(200);
+    expect(liveStatus.headers["cache-control"]).toBe("private, no-store");
+    expect(liveStatus.json()).toEqual({
       state: "online",
       hasVideo: true,
       hasAudio: true,
       videoTrackCount: 1,
       audioTrackCount: 1,
+      videoCodec: "H264",
+      audioCodec: "Opus",
+      audioChannelCount: 2,
       sourceBitrateMbps: null,
       sourcePacketLossPercent: null,
       sourceHealth: "unknown",

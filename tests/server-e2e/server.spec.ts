@@ -26,7 +26,7 @@ test("public server supports upload, room admission and two-party voice", async 
       response.url().endsWith("/api/v1/auth/login") &&
       response.request().method() === "POST",
   );
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
   let { csrfToken: adminCsrfToken } = (await (
     await loginResponsePromise
   ).json()) as { csrfToken: string };
@@ -92,6 +92,9 @@ test("public server supports upload, room admission and two-party voice", async 
     await expect(publishConfig.first()).toHaveText(
       /^https:\/\/8\.134\.239\.34\/program\/[a-z0-9_-]+\/whip$/,
     );
+    await expect(publishConfig.nth(1)).toHaveAttribute("data-masked", "true");
+    await page.getByRole("button", { name: "显示推流密钥" }).click();
+    await expect(publishConfig.nth(1)).toHaveAttribute("data-masked", "false");
     await expect(publishConfig.nth(1)).not.toHaveText("");
     const whipResult = await publishWhipFromBrowser(
       page,
@@ -157,7 +160,7 @@ test("public server supports upload, room admission and two-party voice", async 
     await member.goto("/");
     await member.getByLabel("账户名称").fill("Simple");
     await member.getByLabel("账户密码").fill(viewerPassword!);
-    await member.getByRole("button", { name: /凭证入场/ }).click();
+    await member.getByRole("button", { name: /进入放映室/ }).click();
     await expect(member.getByText("同场观众")).toBeVisible();
     await expect(member.getByRole("button", { name: /播放|暂停/ })).toHaveCount(
       0,
@@ -193,27 +196,36 @@ test("public server supports upload, room admission and two-party voice", async 
       .toBeGreaterThan(0);
 
     if (process.env.SIMPLEWATCH_SKIP_RTC !== "true") {
-      await page.getByRole("button", { name: "加入语音通话" }).click();
-      await member.getByRole("button", { name: "加入语音通话" }).click();
-      await expect(page.getByText("麦克风已接通")).toBeVisible({
-        timeout: 30_000,
-      });
-      await expect(member.getByText("麦克风已接通")).toBeVisible({
-        timeout: 30_000,
-      });
+      for (const client of [page, member]) {
+        const panel = client.locator(".voice-panel__desktop");
+        await expect(
+          panel.getByText("已加入语音频道", { exact: true }),
+        ).toBeVisible({ timeout: 30_000 });
+        await panel
+          .getByRole("button", { name: "打开麦克风", exact: true })
+          .click();
+        await expect(
+          panel.getByText("麦克风开启 · 正在发送", { exact: true }),
+        ).toBeVisible({ timeout: 30_000 });
+      }
     }
     const monitor = await page.context().newPage();
     await monitor.goto("/admin");
     await expect(
       monitor.getByText("OBS 直播", { exact: true }).first(),
     ).toBeVisible();
-    await expect(monitor.getByText("2 / 5")).toBeVisible();
+    await expect(
+      monitor.getByRole("img", { name: "已入座 2 人，共 5 席" }),
+    ).toBeVisible();
     await expect(monitor.getByText("推流在线")).toBeVisible({
       timeout: 15_000,
     });
     await stopWhipFromBrowser(page);
-    monitor.once("dialog", (dialog) => dialog.accept());
     await monitor.getByRole("button", { name: "强制关闭房间" }).click();
+    await monitor
+      .getByRole("dialog")
+      .getByRole("button", { name: "关闭放映室", exact: true })
+      .click();
     await expect(
       monitor.getByText("房间已强制关闭，所有成员凭据均已撤销"),
     ).toBeVisible();
@@ -264,7 +276,7 @@ test("public upload reports speed and can be cancelled", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("账户名称").fill("Host");
   await page.getByLabel("账户密码").fill(hostPassword!);
-  await page.getByRole("button", { name: /凭证入场/ }).click();
+  await page.getByRole("button", { name: /进入放映室/ }).click();
   await expect(
     page.getByRole("heading", { name: "放映控制", exact: true }),
   ).toBeVisible();
@@ -277,7 +289,9 @@ test("public upload reports speed and can be cancelled", async ({ page }) => {
       mimeType: "video/mp4",
       buffer: Buffer.alloc(48 * 1024 * 1024, 0x41),
     });
-  await expect(page.locator("progress")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "影片上传进度" }),
+  ).toBeVisible();
   await expect(page.getByText(/(?:KB|MB)\/s/)).toBeVisible({
     timeout: 15_000,
   });
@@ -345,7 +359,7 @@ async function cleanupMediaRows(
         response.url().endsWith("/api/v1/auth/login") &&
         response.request().method() === "POST",
     );
-    await page.getByRole("button", { name: /凭证入场/ }).click();
+    await page.getByRole("button", { name: /进入放映室/ }).click();
     csrfToken = (
       (await (await loginResponsePromise).json()) as { csrfToken: string }
     ).csrfToken;
@@ -413,7 +427,12 @@ async function publishWhipFromBrowser(page: Page, url: string, token: string) {
   return page.evaluate(
     async ({ url, token }) => {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
+        audio: {
+          channelCount: { ideal: 2 },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
         video: {
           width: { ideal: 1280 },
           height: { ideal: 720 },
@@ -421,9 +440,10 @@ async function publishWhipFromBrowser(page: Page, url: string, token: string) {
         },
       });
       const videoTrack = stream.getVideoTracks()[0];
+      const audioTrack = stream.getAudioTracks()[0];
       if (!videoTrack) throw new Error("Fake camera produced no video track");
       videoTrack.contentHint = "motion";
-      const peer = new RTCPeerConnection({ sdpSemantics: "unified-plan" });
+      const peer = new RTCPeerConnection();
       for (const track of stream.getTracks()) {
         const sender = peer.addTrack(track, stream);
         if (track.kind === "video") {
@@ -441,7 +461,32 @@ async function publishWhipFromBrowser(page: Page, url: string, token: string) {
           transceiver.setCodecPreferences(h264);
         }
       }
-      await peer.setLocalDescription(await peer.createOffer());
+      const offer = await peer.createOffer();
+      if (audioTrack?.getSettings().channelCount !== 2)
+        throw new Error("WHIP fixture requires a real two-channel capture");
+      const opus = /^a=rtpmap:(\d+) opus\/48000\/2\s*$/im.exec(offer.sdp ?? "");
+      if (!opus) throw new Error("WHIP fixture requires Opus");
+      const key = "a=fmtp:" + opus[1] + " ";
+      const lines = (offer.sdp ?? "").split("\r\n");
+      const index = lines.findIndex((line) => line.startsWith(key));
+      if (index < 0) throw new Error("WHIP fixture is missing Opus fmtp");
+      const params = lines[index]!.slice(key.length)
+        .split(";")
+        .filter(
+          (p) => !/^\s*(sprop-stereo|stereo|maxaveragebitrate)\s*=/i.test(p),
+        );
+      lines[index] =
+        key +
+        [
+          ...params,
+          "stereo=1",
+          "sprop-stereo=1",
+          "maxaveragebitrate=192000",
+        ].join(";");
+      await peer.setLocalDescription({
+        type: "offer",
+        sdp: lines.join("\r\n"),
+      });
       if (peer.iceGatheringState !== "complete") {
         await new Promise<void>((resolve, reject) => {
           const timeout = window.setTimeout(

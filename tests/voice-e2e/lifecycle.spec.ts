@@ -181,7 +181,7 @@ async function login(current: Client) {
   await current.page
     .getByLabel("账户密码")
     .fill(current.username === "Host" ? hostPassword : viewerPassword);
-  await current.page.getByRole("button", { name: /凭证入场/ }).click();
+  await current.page.getByRole("button", { name: /进入放映室/ }).click();
   current.documentId = await current.page.evaluate(
     () => (window as unknown as LifecycleWindow).voiceLifecycle.documentId,
   );
@@ -266,7 +266,7 @@ async function voiceJoined(
 async function enableOutput(page: Page) {
   const button = page
     .locator(".voice-panel__desktop")
-    .getByRole("button", { name: /^(启用|恢复)语音声音$/ });
+    .getByRole("button", { name: /^(启用|恢复)语音收听$/ });
   if (await button.isVisible()) await button.click();
 }
 
@@ -520,9 +520,12 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
 
         // Leave while capture is live: this exercises room teardown, rather
         // than hiding a cleanup defect by always muting before departure.
-        host.page.once("dialog", (dialog) => dialog.accept());
         await host.page
           .getByRole("button", { name: "关闭房间", exact: true })
+          .click();
+        await host.page
+          .getByRole("dialog")
+          .getByRole("button", { name: "关闭放映室", exact: true })
           .click();
         await expect(host.page).toHaveURL(`${origin}/admin`);
         await expect(viewer.page).toHaveURL(`${origin}/`);

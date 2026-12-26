@@ -49,7 +49,7 @@ describe("voice mixer UI contract", () => {
   it("separates channel connection, blocked output and an uncaptured microphone", () => {
     const html = render();
     expect(html).toContain("已加入语音频道");
-    expect(html).toContain("启用语音声音");
+    expect(html).toContain("启用语音收听");
     expect(html).toContain("麦克风关闭 · 未采集");
     expect(html).toContain("采集声道尚未确认");
     expect(html).not.toContain("麦克风已接通");
@@ -62,7 +62,10 @@ describe("voice mixer UI contract", () => {
     expect(html).toContain("Simple 收听音量");
     expect(html).toContain("我的麦克风发送增益");
     expect(html).toContain("175%，增益区");
-    expect(html).toContain("此成员的音量仅保留在本次房间");
+    expect(html).toContain('aria-description="此成员的音量仅保留在本次房间"');
+    expect(html).not.toContain(">此成员的音量仅保留在本次房间");
+    expect(html).not.toContain("本机收听 ·");
+    expect(html).not.toContain("仅影响你的收听");
     expect(html).toContain("不在本机回放自己的麦克风");
   });
 
@@ -79,7 +82,8 @@ describe("voice mixer UI contract", () => {
 
   it("disables gain for an unidentified default device without requesting capture", () => {
     const html = render();
-    expect(html).toContain("实际麦克风尚未确认");
+    expect(html).not.toContain("实际麦克风尚未确认");
+    expect(html).toContain('aria-description="识别到具体麦克风后可调节增益"');
     expect(html).toMatch(
       /disabled="" aria-label="我的麦克风发送增益"[^>]*value="100"/,
     );
@@ -87,9 +91,47 @@ describe("voice mixer UI contract", () => {
       effectiveInputDeviceId: "physical-microphone",
     });
     expect(identified).not.toContain("实际麦克风尚未确认");
+    expect(identified).not.toContain("识别到具体麦克风后可调节增益");
     expect(identified).not.toMatch(
       /disabled="" aria-label="我的麦克风发送增益"/,
     );
+  });
+
+  it("only exposes the reduction fader and exact entry when enabled", () => {
+    const off = render();
+    expect(off).toContain("有人发言时自动压低节目");
+    expect(off).not.toContain("节目压低幅度");
+    for (const duckPercent of [0, 50, 73, 100]) {
+      const preferences = {
+        ...createDefaultAudioPreferences(),
+        autoDuck: true,
+        duckPercent,
+      };
+      const on = render({ preferences });
+      expect(on).toMatch(
+        new RegExp(
+          `type="range" min="0" max="100" step="1" aria-label="节目压低幅度"[^>]*value="${duckPercent}"`,
+        ),
+      );
+      expect(on).toMatch(
+        new RegExp(
+          `aria-label="精确设置节目压低幅度百分比"[^>]*value="${duckPercent}"`,
+        ),
+      );
+      expect(
+        render({ preferences: { ...preferences, autoDuck: false } }),
+      ).not.toContain("节目压低幅度");
+    }
+  });
+
+  it("retains the privacy warning when a live microphone has zero gain", () => {
+    const html = render({
+      microphone: "transmitting",
+      effectiveInputDeviceId: "physical-mic",
+      preferences: withMicrophoneGain(baseline.preferences, 0, "physical-mic"),
+    });
+    expect(html).toContain("麦克风开启 · 正在发送");
+    expect(html).toContain("当前增益为 0%，麦克风仍在采集");
   });
 
   it("labels PTT armed capture honestly and does not call it off", () => {
@@ -99,7 +141,7 @@ describe("voice mixer UI contract", () => {
       output: "running",
     });
     expect(html).toContain("按键待命 · 麦克风仍在使用");
-    expect(html).toContain("按住说话 · 松开发送停止");
+    expect(html).toContain("按住说话，松开停止发送");
     expect(html).toContain("关闭麦克风");
     expect(html).not.toContain("麦克风关闭 · 未采集");
   });
@@ -147,6 +189,17 @@ describe("voice mixer UI contract", () => {
     for (const reference of referenced) expect(ids).toContain(reference);
     expect(html).toContain('aria-label="Simple 收听音量"');
     expect(html).toContain('aria-label="我的麦克风发送增益"');
+    expect(html.match(/>语音总音量<\/label>/g)).toHaveLength(1);
+    for (const name of [
+      "语音总音量",
+      "我的麦克风发送增益",
+      "Simple 收听音量",
+    ]) {
+      const slider = html.indexOf(`aria-label="${name}"`);
+      const readout = html.indexOf(`aria-label="精确设置${name}百分比"`);
+      expect(slider).toBeGreaterThan(-1);
+      expect(readout).toBeGreaterThan(slider);
+    }
   });
 
   it("keeps voice-specific layout guards against the global room and settings rules", () => {

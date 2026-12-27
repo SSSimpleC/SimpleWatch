@@ -60,6 +60,7 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 - [家庭片库按需传输运行手册](docs/operations/EDGE-MEDIA-PIPELINE.md)
 - [P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)
 - [正式部署前测试用例](tests/docs/PREDEPLOY-TEST-CASES.md)
+- [Host 选片与直播切换、OBS 配置包和参数核对](docs/gates/OBS-CONSOLE-20261227.md)
 - [后台通话、下次进房开麦、网页共享与 OBS 防回声](docs/gates/VOICE-RELAY-20261227.md)
 - [新版放映室、OBS 参数、直播实测与回滚](docs/gates/PRISM-LIVE-20261227.md)
 - [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（历史候选版；当前测试见[新版节目与语音联动](docs/gates/PRISM-LIVE-20261227.md#节目与语音联动)）
@@ -69,6 +70,8 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 生产 Secret、管理员口令、Agent 机器令牌、SFTP 私钥和证书私钥不得提交到仓库。家庭 `SimpleWatchLibrary` 只存放完整影片；qBittorrent 下载目录与它物理隔离，Edge Agent 不访问下载器且只读挂载 Library。服务器发布前应根据运行手册生成独立 Secret、执行 SQLite 一致备份并保留可验证的回滚目标。
 
 ## 当前状态
+
+2026-12-27 15:54（北京时间）上线 [Host 节目切换与 OBS 推流助手](docs/gates/OBS-CONSOLE-20261227.md)，播放器版本 `be34bdf58f49`。Host 顶部固定「选片｜直播」，浏览片库不打断当前节目。进入直播后可按硬件和档位下载无密钥的 OBS 配置包，逐步设置或在本机核对差异。独立 OBS 推流仍需在 OBS 中停止。
 
 2026-12-27 12:16（北京时间）上线 [通话保持和直播防回声](docs/gates/VOICE-RELAY-20261227.md)，播放器版本 `dd1333493b77`。Host 和观众常开麦切窗口不再被应用关掉。同一浏览器按账户保存开关和混音。直播只分享节目的声音：优先在房间选择「共享节目标签页」，或在 OBS 单独采集播放器音频。**OBS 采集整个系统的声音时，通话仍然会被一起录进去。**
 

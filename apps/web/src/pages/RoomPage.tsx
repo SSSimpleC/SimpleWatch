@@ -73,6 +73,7 @@ import {
 export { classifyViewerHealth, type LiveViewerStats } from "../live-stats.js";
 import { averageBitrateMbps, isHighLoadVod } from "../media-performance.js";
 import {
+  getMicrophoneGain,
   programOutputVolume,
   subscribeAudioPreferenceResets,
   withParticipantVolume,
@@ -98,6 +99,7 @@ import { confirmAction } from "../components/ConfirmAction.js";
 import {
   AudienceMonitor,
   LiveDirector,
+  livePickerLabel,
   PublishControls,
   sourceIssue,
 } from "./room/LiveDirector.js";
@@ -3813,6 +3815,14 @@ export function RoomPage() {
         <BackgroundCall
           voice={voice}
           volume={preferences.callVolume}
+          zeroGain={
+            voice.state.activeInputDeviceId
+              ? getMicrophoneGain(
+                  preferences,
+                  voice.state.activeInputDeviceId,
+                ) === 0
+              : voice.state.temporaryMicGain === 0
+          }
           hearingSuspended={hearingSuspended}
           warning={routeWarning}
           onReturn={() => {
@@ -3958,11 +3968,7 @@ export function RoomPage() {
                 onRetry={() => void library.refetch()}
                 status={
                   isLive
-                    ? sharing ||
-                      liveReading?.sourceType ||
-                      liveReading?.state === "online"
-                      ? "直播仍在继续"
-                      : "直播模式"
+                    ? livePickerLabel(liveReading, liveState)
                     : isVod
                       ? playing
                         ? "点播仍在继续"

@@ -52,6 +52,7 @@ function Listening({ voice, volume }: { voice: Voice; volume: number }) {
 export function BackgroundCall({
   voice,
   volume,
+  zeroGain,
   onReturn,
   onStopSharing,
   warning,
@@ -59,6 +60,7 @@ export function BackgroundCall({
 }: {
   voice: Voice;
   volume: number;
+  zeroGain: boolean;
   onReturn: () => void;
   onStopSharing: (() => void) | null;
   warning: string | undefined;
@@ -94,9 +96,11 @@ export function BackgroundCall({
             ? "取消开麦"
             : microphoneIssue
               ? "中断 · 关麦"
-              : microphone === "armed"
-                ? "待命 · 关麦"
-                : "麦开 · 关麦"}
+              : zeroGain
+                ? "增益 0% · 关麦"
+                : microphone === "armed"
+                  ? "待命 · 关麦"
+                  : "麦开 · 关麦"}
         </button>
       ) : (
         <span role="status">麦克风已关</span>

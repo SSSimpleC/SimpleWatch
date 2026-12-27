@@ -1,4 +1,11 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { filmMatcher } from "./film-search.js";
 import { Icon } from "../../components/Prism.js";
 import type { MediaItem } from "../../api.js";
 
@@ -87,9 +94,11 @@ export function FilmPicker({
   const close = useRef(onClose);
   close.current = onClose;
   const query = term.trim().toLocaleLowerCase();
-  const filtered = library?.filter((f) =>
-    f.displayName.toLocaleLowerCase().includes(query),
-  );
+  const filtered = useMemo(() => {
+    if (!query) return library;
+    const matches = filmMatcher(query);
+    return library?.filter((f) => matches(f.displayName));
+  }, [library, query]);
   useLayoutEffect(() => {
     root.current?.focus({ preventScroll: true });
   }, []);
@@ -149,7 +158,12 @@ export function FilmPicker({
             ref={searchBox}
             type="search"
             aria-label="搜索片库"
-            placeholder="搜索片名或集数"
+            placeholder={hasQueue ? "片名、集数或 #序号" : "片名或集数"}
+            aria-description={
+              hasQueue
+                ? "例如第8集，或输入 #2 查找节目单第二项"
+                : "可输入片名或集数"
+            }
             value={term}
             onChange={(e) => search(e.target.value)}
           />

@@ -9,7 +9,10 @@ import {
   livePlaybackFields,
   pipelineAdvice,
 } from "../src/live-report.js";
-import { sourceIssue } from "../src/pages/room/LiveDirector.js";
+import {
+  livePickerLabel,
+  sourceIssue,
+} from "../src/pages/room/LiveDirector.js";
 
 function listener(
   shift: number,
@@ -204,5 +207,34 @@ describe("presented program frames", () => {
     expect(sourceIssue(undefined)).toBe("");
     expect(sourceIssue({ ...track, videoCodec: "H265" })).toContain("H.264");
     expect(sourceIssue({ ...track, hasAudio: false })).toContain("缺少音轨");
+    const silent = {
+      ...track,
+      sourceType: "obs",
+      state: "offline",
+      hasAudio: false,
+      audioTrackCount: 0,
+    } as const;
+    expect(livePickerLabel(silent, "offline")).toContain("缺少音轨");
+    expect(
+      livePickerLabel({ ...track, audioChannelCount: 1 }, "offline"),
+    ).toContain("单声道");
+    expect(livePickerLabel({ ...silent, draining: true }, "offline")).toContain(
+      "断开",
+    );
+    expect(livePickerLabel(undefined, "unknown")).toBe("无法确认直播信号");
+    expect(livePickerLabel(undefined, undefined)).toBe("正在检查直播信号");
+    expect(
+      livePickerLabel(
+        { ...track, state: "offline", sourceType: "tab" },
+        "offline",
+      ),
+    ).toBe("等待直播信号");
+    expect(livePickerLabel(track, "online")).toBe("直播仍在继续");
+    expect(
+      livePickerLabel({ ...track, obsRejected: true }, "online"),
+    ).toContain("未接管");
+    expect(
+      livePickerLabel({ ...track, sourceHealth: "poor" }, "online"),
+    ).toContain("上行波动");
   });
 });

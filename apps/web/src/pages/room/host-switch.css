@@ -323,8 +323,34 @@
 }
 
 .film-results :is(svg, span) {
+  flex: none;
   color: var(--room-quiet);
   font-size: 14px;
+}
+/* Unlike the compact player, the picker must identify the whole file
+   before the Host commits a room-wide change. No hover needed. */
+.room-shell .film-picker .film-results strong,
+.room-shell .film-picker .source-resume strong,
+.room-shell .film-picker .room-program-card .room-program-copy > strong {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  -webkit-line-clamp: unset;
+}
+@media (max-width: 540px) {
+  .room-shell .film-results button {
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    padding: 11px 12px;
+  }
+  .room-shell .film-results button strong {
+    flex: 1 1 calc(100% - 32px);
+  }
+  .room-shell .film-results button span {
+    margin-left: auto;
+    color: var(--accent);
+  }
 }
 .film-picker .film-standby {
   justify-self: start;

@@ -26,6 +26,7 @@ import {
   type ProgramTransfers,
 } from "../../room-program.js";
 import "./host-program-queue.css";
+import { filmMatcher } from "./film-search.js";
 
 const activeTransfers = new Set<EdgeTransfer["state"]>([
   "queued",
@@ -147,13 +148,10 @@ const QueueRows = memo(function QueueRows({
   onManage,
 }: QueueProps) {
   const items = program?.items ?? [];
+  const matches = filmMatcher(filter);
   const rows = items.filter(
     ({ playbackState, displayName, position }) =>
-      playbackState !== "removed" &&
-      (!filter ||
-        displayName.toLocaleLowerCase().includes(filter) ||
-        String(position + 1).padStart(2, "0") === filter ||
-        String(position + 1) === filter),
+      playbackState !== "removed" && matches(displayName, position),
   );
   if (libraryAvailable && !error && !loading && !rows.length) return null;
   const active = items.find(
@@ -267,7 +265,10 @@ const QueueRows = memo(function QueueRows({
                   undefined
                 }
               >
-                <span className="room-program-index">
+                <span
+                  className="room-program-index"
+                  title={"节目单第 " + (item.position + 1) + " 项"}
+                >
                   {current ? (
                     <Icon name="play" size={17} />
                   ) : (

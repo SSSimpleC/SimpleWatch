@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef } from "react";
 import type { ProgramQueueItem } from "@simplewatch/contracts";
 import type { MediaItem } from "../../api.js";
 import { formatMediaTime } from "../../room-program.js";
+import { filmOption } from "./film-search.js";
 
 interface Choices {
   current: string;
@@ -49,7 +50,7 @@ const FilmOptions = memo(function FilmOptions({
         <optgroup label="节目单 · 选中即放映">
           {queueChoices.map((item) => (
             <option key={item.id} value={"queue:" + item.id}>
-              {item.displayName}
+              {filmOption(item.displayName)}
               {item.playbackState === "incomplete" && item.watchCoverage
                 ? item.watchCoverage.resumePositionSec
                   ? " · 继续 " +
@@ -64,7 +65,7 @@ const FilmOptions = memo(function FilmOptions({
         <optgroup label="云端片库 · 选择待播">
           {mediaChoices?.map((item) => (
             <option key={item.id} value={item.id}>
-              {item.displayName}
+              {filmOption(item.displayName)}
             </option>
           ))}
         </optgroup>

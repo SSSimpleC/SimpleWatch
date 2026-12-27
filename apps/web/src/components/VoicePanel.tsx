@@ -240,6 +240,7 @@ export function VoicePanel(props: VoicePanelProps) {
       : "");
   const known = isRememberableMicrophoneDevice(device);
   const temporary = !known && capturing && Boolean(props.onTemporaryGain);
+  const savedMute = temporary && getMicrophoneGain(p) === 0;
   const gain = temporary
     ? (props.temporaryGain ?? 100)
     : getMicrophoneGain(p, device);
@@ -335,7 +336,7 @@ export function VoicePanel(props: VoicePanelProps) {
     const maximum = mic ? 200 : 100;
     const off = mic ? !capturing : value === 0;
     const change = mic ? gainChange : volumeChange;
-    const blocked = mic && !known && !temporary;
+    const blocked = mic && ((!known && !temporary) || savedMute);
     return (
       <div
         className="dock-control"
@@ -420,7 +421,7 @@ export function VoicePanel(props: VoicePanelProps) {
         <div className="fader-bubble" hidden={active !== key}>
           <strong>{label}</strong>
           {blocked ? (
-            <span>开麦后调节</span>
+            <span>{savedMute ? "所选设备增益为 0%" : "开麦后调节"}</span>
           ) : (
             <>
               <output>{value}%</output>
@@ -513,7 +514,9 @@ export function VoicePanel(props: VoicePanelProps) {
       )}
       {mutedInput && !issue && (
         <p className="dock-tip" role="status">
-          当前增益为 0%，麦克风仍在采集。
+          {savedMute
+            ? "仍在采集。先在「声音与设备」调高所选麦克风增益，再调整本次增益。"
+            : "当前增益为 0%，麦克风仍在采集。"}
         </p>
       )}
     </>
@@ -692,13 +695,15 @@ export function VoicePanel(props: VoicePanelProps) {
               id={id + "-gain"}
               value={gain}
               maximum={200}
-              disabled={!known && !temporary}
+              disabled={(!known && !temporary) || savedMute}
               hint={
-                temporary
-                  ? "当前设备未提供标识，增益仅在本次采集有效"
-                  : known
-                    ? undefined
-                    : "识别到具体麦克风后可调节增益"
+                savedMute
+                  ? "所选设备已静音，请先在声音与设备调高增益"
+                  : temporary
+                    ? "当前设备未提供标识，增益仅在本次采集有效"
+                    : known
+                      ? undefined
+                      : "识别到具体麦克风后可调节增益"
               }
               onChange={gainChange}
             />

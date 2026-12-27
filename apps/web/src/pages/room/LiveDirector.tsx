@@ -43,6 +43,25 @@ export function sourceIssue(status: LiveStatus | undefined) {
   return "";
 }
 
+// Opening the picker does not change the broadcast. A capture dialog,
+// pending WHIP session or an OBS path with missing tracks is not on air.
+export function livePickerLabel(
+  status: LiveStatus | undefined,
+  state: DirectorProps["state"],
+) {
+  if (status?.draining) return "正在断开上一场推流";
+  if (state === "unknown" || status?.state === "unknown")
+    return liveMessages.unknown;
+  const issue = sourceIssue(status);
+  if (issue) return issue;
+  if (state === "online" && status?.state === "online") {
+    if (status.obsRejected) return "网页共享中 · OBS 未接管";
+    if (status.sourceHealth === "poor") return "直播中 · 上行波动";
+    return "直播仍在继续";
+  }
+  return state === "offline" ? liveMessages.offline : liveMessages.checking;
+}
+
 export function LiveDirector({ status, state, onSetup }: DirectorProps) {
   const issue = sourceIssue(status);
   const live = state === "online" && status?.state === "online" && !issue;

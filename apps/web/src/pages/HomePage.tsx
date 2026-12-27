@@ -613,7 +613,8 @@ function AdmissionHelp({ onClose }: { onClose: () => void }) {
           <Icon name="headphones" />
           <section>
             <h3>听不到声音？</h3>
-            <p>按页面提示启用声音，并检查设备音量。进房时麦克风默认关闭。</p>
+            <p>按提示启用声音，检查设备音量和音频输出。</p>
+            <p>首次进房默认关麦。此浏览器会记住你手动开关麦克风的选择。</p>
           </section>
         </div>
         <Link className="button-quiet" to="/diagnostics">

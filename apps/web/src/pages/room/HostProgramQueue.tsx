@@ -4,6 +4,7 @@ import type {
   ProgramQueueItem,
 } from "@simplewatch/contracts";
 import { Link } from "react-router";
+import type { MouseEventHandler } from "react";
 import { Icon } from "../../components/Prism.js";
 
 import { playbackStateLabel, programRelayStatus } from "../../room-program.js";
@@ -16,6 +17,7 @@ export function HostProgramQueue({
   error,
   pendingItemId,
   onActivate,
+  onManage,
 }: {
   readonly controlsReady: boolean;
   readonly program: ProgramQueue | null | undefined;
@@ -23,6 +25,7 @@ export function HostProgramQueue({
   readonly loading: boolean;
   readonly error: unknown;
   readonly pendingItemId: string | null;
+  readonly onManage?: MouseEventHandler<HTMLAnchorElement>;
   readonly onActivate: (
     item: ProgramQueueItem,
     trigger: HTMLButtonElement,
@@ -42,7 +45,7 @@ export function HostProgramQueue({
             <span className="room-queue-count">{program?.items.length}</span>
           )}
         </h2>
-        <Link className="room-light-action" to="/admin">
+        <Link className="room-light-action" to="/admin" onClick={onManage}>
           整理片库 <Icon name="chevron-right" size={16} />
         </Link>
       </header>

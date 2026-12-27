@@ -258,6 +258,7 @@ export const roomSnapshotSchema = z.object({
       kind: z.enum([
         "select-vod",
         "select-live",
+        "leave-live",
         "restore-vod",
         "play",
         "pause",
@@ -350,6 +351,7 @@ export type PlaybackStatusSummary = z.infer<typeof playbackStatusSummarySchema>;
 export const roomCommandSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("select-vod"), mediaId: z.string().uuid() }),
   z.object({ kind: z.literal("select-live") }),
+  z.object({ kind: z.literal("leave-live") }),
   z.object({ kind: z.literal("restore-vod") }),
   z.object({ kind: z.literal("play") }),
   z.object({ kind: z.literal("pause") }),

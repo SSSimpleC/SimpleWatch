@@ -190,13 +190,6 @@
   flex-wrap: wrap;
   align-items: start;
 }
-.publish-actions .obs-help {
-  min-width: 0;
-  flex: 1 1 220px;
-}
-.publish-actions .obs-help[open] {
-  flex-basis: 100%;
-}
 .room-disclosure summary {
   user-select: none;
   cursor: pointer;
@@ -221,91 +214,22 @@
 .room-disclosure[open] > summary .sw-icon:last-child {
   transform: rotate(180deg);
 }
-.obs-help dl,
 .room-readings {
   display: grid;
 }
-.room-shell .obs-help dl {
-  gap: 10px;
-  margin-block: 8px 15px;
-}
-.obs-help dl > div {
-  display: grid;
-  grid-template-columns: 70px minmax(0, 1fr);
-  gap: 10px;
-}
-.obs-help dt,
-.obs-help p,
 .room-inspector p,
 .room-inspector footer {
   color: var(--room-quiet);
 }
-.obs-help p,
 .room-inspector p {
   font-size: 15px;
   line-height: 1.65;
 }
-.room-shell .obs-help p + p {
-  margin-top: 9px;
-}
-.obs-choices,
-.obs-choices [role="group"],
 .audience-monitor h2 {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.obs-choices {
-  padding-block: 4px 10px;
-  justify-content: space-between;
-}
-.obs-choices [role="group"] {
-  background: rgb(8 17 30 / 52%);
-  border-radius: 26px;
-  padding: 3px;
-  gap: 1px;
-}
-.obs-choices button,
-.obs-choices select {
-  min-height: 44px;
-  border-radius: 23px;
-  color: var(--paper);
-  border: 1px solid var(--room-rim);
-  padding: 0 14px;
-  background: rgb(25 39 53 / 90%);
-  font-size: 15px;
-  cursor: pointer;
-}
-.room-shell .obs-choices button {
-  padding-inline: clamp(9px, 2.6vw, 16px);
-  color: var(--room-quiet);
-  background: transparent;
-  border-color: transparent;
-}
-.obs-encoder {
-  position: relative;
-}
-.room-shell .obs-encoder select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 35px;
-  height: 44px;
-}
-.obs-encoder .sw-icon {
-  position: absolute;
-  pointer-events: none;
-  top: 50%;
-  right: 12px;
-  transform: translateY(-50%);
-}
-.obs-help dd span {
-  white-space: nowrap;
-}
-.room-shell .obs-choices button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: #b8ffed38;
-  background: linear-gradient(150deg, #adfff021, #c4e6ff16);
 }
 .room-shell .audience-monitor {
   margin-top: 16px;
@@ -362,8 +286,7 @@
 .audience-monitor dd {
   margin: 0;
 }
-.audience-monitor .room-disclosure[open] dl,
-.obs-help[open] .obs-choices {
+.audience-monitor .room-disclosure[open] dl {
   animation: listener-enter 0.24s var(--room-shift) both;
 }
 @keyframes listener-enter {

@@ -10,6 +10,7 @@ const checkedSources = [
   "apps/web/src/pages/AdminPage.tsx",
   "apps/web/src/pages/SettingsPage.tsx",
   "apps/web/src/pages/room/Live{Director,Sources}.tsx",
+  "apps/web/src/pages/room/{SourceSwitch,HostProgramQueue,ObsSetup}.tsx",
 ];
 
 export default tseslint.config(

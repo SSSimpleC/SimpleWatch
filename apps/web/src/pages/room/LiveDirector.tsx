@@ -3,11 +3,14 @@ import type { PlaybackStatusSummary } from "@simplewatch/contracts";
 import { listenerCondition } from "../../live-report.js";
 import { estimateSpread } from "../../live-frame-clock.js";
 import type { LiveStatus } from "../../api.js";
+import { ObsSetup } from "./ObsSetup.js";
+import { IsolationGuide } from "./LiveSources.js";
 import { Icon } from "../../components/Prism.js";
 
 interface DirectorProps {
   readonly status: LiveStatus | undefined;
   readonly state: LiveStatus["state"] | undefined;
+  readonly onSetup: () => void;
 }
 
 const liveMessages = {
@@ -34,7 +37,7 @@ export function sourceIssue(status: LiveStatus | undefined) {
   return "";
 }
 
-export function LiveDirector({ status, state }: DirectorProps) {
+export function LiveDirector({ status, state, onSetup }: DirectorProps) {
   const issue = sourceIssue(status);
   const live = state === "online" && status?.state === "online" && !issue;
   const title = issue ? "推流设置需要调整" : liveMessages[state ?? "checking"];
@@ -54,6 +57,17 @@ export function LiveDirector({ status, state }: DirectorProps) {
       ) : state === "unknown" ? (
         <p>正在重试</p>
       ) : null}
+      {!live && status?.sourceType !== "tab" && (
+        <button
+          type="button"
+          className="obs-guide-launch"
+          aria-haspopup="dialog"
+          onClick={onSetup}
+        >
+          <Icon name="settings" size={17} />
+          设置 OBS
+        </button>
+      )}
       {live && (
         <dl className="director-readings">
           <div>
@@ -93,6 +107,8 @@ export function LiveDirector({ status, state }: DirectorProps) {
 }
 
 interface ConfigurationProps {
+  readonly guide: boolean;
+  readonly showGuide: (open: boolean) => void;
   readonly config: { url: string; token: string } | null;
   readonly error: string;
   readonly onRetry: () => void;
@@ -100,6 +116,8 @@ interface ConfigurationProps {
 }
 
 export function PublishControls({
+  guide,
+  showGuide,
   config,
   error,
   onRetry,
@@ -112,7 +130,7 @@ export function PublishControls({
   useEffect(() => {
     setRevealed(false);
     setCopied(null);
-  }, [config]);
+  }, [config, guide]);
   useEffect(() => {
     if (!revealed) return;
     const timer = window.setTimeout(() => setRevealed(false), 20000);
@@ -154,17 +172,27 @@ export function PublishControls({
           <Icon name="radio" size={21} />
           OBS 推流
         </h2>
-        {config && (
-          <button
-            type="button"
-            className="room-light-action"
-            onClick={() => void copy("both")}
-          >
-            <Icon name={copied === "both" ? "check" : "copy"} size={17} />
-            {copied === "both" ? "已复制" : "复制完整配置"}
-          </button>
-        )}
+        <button
+          className="obs-guide-launch"
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => {
+            setRevealed(false);
+            showGuide(true);
+          }}
+        >
+          <Icon name="settings" size={18} />
+          OBS 推流助手
+        </button>
       </header>
+      {guide && (
+        <ObsSetup
+          available={!!config}
+          copied={copied}
+          copy={(part) => void copy(part)}
+          onDismiss={() => showGuide(false)}
+        />
+      )}
       {error && (
         <p role="alert" className="room-error-line">
           {error}
@@ -183,7 +211,7 @@ export function PublishControls({
       ) : (
         <>
           <div className="publish-field">
-            <span>WHIP 地址</span>
+            <span>服务器</span>
             <div className="publish-value">
               <code dir="ltr">{config.url}</code>
               <button
@@ -201,7 +229,7 @@ export function PublishControls({
             </div>
           </div>
           <div className="publish-field">
-            <span>推流密钥</span>
+            <span>Bearer 令牌</span>
             <div className="publish-value">
               <code dir="ltr" data-masked={!revealed}>
                 {revealed ? config.token : "•••• •••• •••• ••••"}
@@ -238,99 +266,26 @@ export function PublishControls({
             </p>
           )}
           <div className="publish-actions">
-            <ObsGuide />
+            <button
+              type="button"
+              className="room-light-action"
+              onClick={() => void copy("both")}
+            >
+              <Icon name={copied === "both" ? "check" : "copy"} size={17} />
+              {copied === "both" ? "已复制" : "复制地址和密钥"}
+            </button>
             <button
               type="button"
               className="room-light-action room-danger-link"
               onClick={onRotate}
             >
-              重新生成 OBS 配置
+              重置推流凭据
             </button>
           </div>
         </>
       )}
+      <IsolationGuide />
     </section>
-  );
-}
-
-const obsProfiles = [
-  { name: "清晰", size: "1920 × 1080", rate: 5500 },
-  { name: "高运动", size: "1600 × 900", rate: 4800 },
-  { name: "弱网", size: "1280 × 720", rate: 3200 },
-] as const;
-const hardware = [
-  ["Apple VT", "Apple VT H.264 硬件编码，取消「使用 B 帧」"],
-  ["NVIDIA", "NVENC H.264 · P5 · 低延迟 · 关闭前瞻"],
-  ["Intel", "Quick Sync H.264 · TU4 · 超低延迟"],
-  ["AMD", "AMF H.264 · 优先质量，过载时用均衡"],
-] as const;
-
-function ObsGuide() {
-  const [profile, select] = useState<(typeof obsProfiles)[number]>(
-    obsProfiles[0],
-  );
-  const [encoder, choose] = useState<(typeof hardware)[number]>(hardware[0]);
-  return (
-    <details className="room-disclosure obs-help">
-      <summary>
-        OBS 设置建议 <Icon name="chevron-down" size={17} />
-      </summary>
-      <div className="obs-choices">
-        <div role="group" aria-label="推荐场景">
-          {obsProfiles.map((item) => (
-            <button
-              key={item.name}
-              type="button"
-              aria-pressed={profile === item}
-              onClick={() => select(item)}
-            >
-              {item.name}
-            </button>
-          ))}
-        </div>
-        <div className="obs-encoder">
-          <select
-            aria-label="硬件编码器"
-            value={encoder[0]}
-            onChange={(e) =>
-              choose(
-                hardware.find((item) => item[0] === e.target.value) ??
-                  hardware[0],
-              )
-            }
-          >
-            {hardware.map(([name]) => (
-              <option key={name}>{name}</option>
-            ))}
-          </select>
-          <Icon name="chevron-down" size={16} />
-        </div>
-      </div>
-      <dl aria-live="polite">
-        <div>
-          <dt>视频</dt>
-          <dd>
-            {profile.size} · 30 fps · <span>CBR {profile.rate} kbps</span>
-          </dd>
-        </div>
-        <div>
-          <dt>硬件</dt>
-          <dd>{encoder[1]}</dd>
-        </div>
-        <div>
-          <dt>关键帧</dt>
-          <dd>1 秒 · B 帧 0 · 关闭串流延迟</dd>
-        </div>
-        <div>
-          <dt>节目声</dt>
-          <dd>Opus 48 kHz · 立体声 · 192 kbps</dd>
-        </div>
-      </dl>
-      <p>
-        只送播放器的立体声，关闭桌面声音、整屏源音频和监听。麦克风留给房间通话。
-      </p>
-      <p>所有人一起掉帧时，先看 OBS 统计中的渲染延迟、编码跳帧和网络丢帧。</p>
-    </details>
   );
 }
 

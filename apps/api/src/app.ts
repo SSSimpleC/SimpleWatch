@@ -1158,9 +1158,18 @@ function registerWebSocketRoute(
             );
             // A retry receives its original receipt, but must never replay old state to peers.
             if (snapshot.revision > previousRevision) {
+              // Older viewers reject the entire snapshot for an unknown cause.
+              // Keep the host receipt intact and omit only this new cause on broadcast.
+              const { cause, ...state } = snapshot;
+              const broadcast = cause?.kind === "leave-live" ? state : snapshot;
               hub.broadcast(
                 identity.roomId,
-                createEnvelope(identity.roomId, "room.snapshot", snapshot, now),
+                createEnvelope(
+                  identity.roomId,
+                  "room.snapshot",
+                  broadcast,
+                  now,
+                ),
               );
             }
             return;

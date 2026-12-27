@@ -71,6 +71,7 @@
 .relay-options {
   margin-top: 15px;
   gap: 5px;
+  flex-wrap: wrap;
 }
 .relay-options button {
   font-size: 15px;
@@ -79,7 +80,7 @@
   border-radius: 14px;
   box-shadow: none;
   color: var(--room-quiet);
-  padding: 0 16px;
+  padding: 0 clamp(8px, 2.8vw, 16px);
   background: transparent;
 }
 .relay-options [aria-pressed="true"] {

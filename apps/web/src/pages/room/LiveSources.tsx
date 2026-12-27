@@ -129,7 +129,6 @@ export function LiveSources({
           {failure}
         </p>
       )}
-      <IsolationGuide />
     </section>
   );
 }
@@ -152,10 +151,19 @@ function macTemplate() {
   window.setTimeout(() => URL.revokeObjectURL(url), 15000);
 }
 
-function IsolationGuide() {
-  const [mac, chooseMac] = useState(
+export function IsolationGuide({
+  platform,
+}: {
+  platform?: "macOS" | "Windows" | "Linux" | undefined;
+}) {
+  const [system, choose] = useState(
     () =>
-      typeof navigator !== "undefined" && !/Windows/i.test(navigator.userAgent),
+      platform ??
+      (/Windows/i.test(navigator.userAgent)
+        ? "Windows"
+        : /Linux/i.test(navigator.userAgent)
+          ? "Linux"
+          : "macOS"),
   );
   return (
     <details className="relay-guide">
@@ -177,30 +185,26 @@ function IsolationGuide() {
         <strong>仅本机收听</strong>
       </div>
       <div role="group" className="relay-options" aria-label="OBS 运行系统">
-        <button
-          type="button"
-          aria-pressed={mac}
-          onClick={() => chooseMac(true)}
-        >
-          macOS
-        </button>
-        <button
-          type="button"
-          aria-pressed={!mac}
-          onClick={() => chooseMac(false)}
-        >
-          Windows
-        </button>
+        {(["macOS", "Windows", "Linux"] as const).map((os) => (
+          <button
+            key={os}
+            type="button"
+            aria-pressed={system === os}
+            onClick={() => choose(os)}
+          >
+            {os}
+          </button>
+        ))}
       </div>
-      {mac ? (
+      {system === "macOS" ? (
         <>
           <ol>
             <li>
               用独立播放器打开节目，如 IINA 或 VLC。不要用通话的浏览器播放。
             </li>
             <li>
-              在 OBS
-              的「场景集合」中导入下方文件，切到对应播放器的放映场景。为「整屏画面」选显示器，保持该声源静音。
+              在 OBS「场景集合 → 导入…」选择下方
+              JSON，不是配置包。切到对应播放器的放映场景，为「整屏画面」选显示器，保持该声源静音。
             </li>
             <li>
               检查「节目声」指向播放器，只取消这一路的静音。关闭全局桌面音频和麦克风，不开启监听。
@@ -215,7 +219,7 @@ function IsolationGuide() {
             下载 Mac 场景集合
           </button>
         </>
-      ) : (
+      ) : system === "Windows" ? (
         <ol>
           <li>
             用独立播放器打开节目，通话留在 Edge。不要采集同一浏览器的全部声音。
@@ -223,7 +227,22 @@ function IsolationGuide() {
           <li>
             在 OBS 中关闭桌面音频和麦克风。保留画面，关闭画面源自带的音频采集。
           </li>
-          <li>添加「应用程序音频采集」，只选播放器进程，不开启监听。</li>
+          <li>
+            添加「应用程序音频采集（测试）」→「窗口」，只选独立播放器，不开启监听。
+          </li>
+        </ol>
+      ) : (
+        <ol>
+          <li>
+            本地影片：添加「媒体」，勾选「本地文件」并选片，关闭「循环」。
+          </li>
+          <li>
+            禁用桌面音频和麦克风。「编辑 → 高级音频设置」只给节目源勾选音轨
+            1，使用耳机监听节目。
+          </li>
+          <li>
+            如要共享其他应用，须先用系统音频路由隔离节目声，不能采集整个桌面的混音。
+          </li>
         </ol>
       )}
       <p className="relay-check">

@@ -253,7 +253,17 @@ describe("room-scoped browser publishing", () => {
         id: "obs-id",
       });
       if (reason === "logout") h.rooms.releaseAccountSession(h.host);
-      if (reason === "new revision") h.live();
+      if (reason === "new revision") {
+        const revision = h.rooms.getSnapshot(h.roomId).revision;
+        expect(h.live).toThrow("房间已在直播模式");
+        expect(h.kicks()).toHaveLength(0);
+        h.rooms.applyCommand(h.seat, {
+          commandId: randomUUID(),
+          expectedRevision: revision,
+          effectiveAtServerMs: 0,
+          command: { kind: "leave-live" },
+        });
+      }
       if (reason === "takeover")
         h.rooms.takeoverAccountRoom(
           h.auth.authenticate((await h.login()).sessionToken),

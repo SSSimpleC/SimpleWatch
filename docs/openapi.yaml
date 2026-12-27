@@ -3617,6 +3617,7 @@ paths:
                         enum:
                           - select-vod
                           - select-live
+                          - leave-live
                           - restore-vod
                           - play
                           - pause
@@ -3799,6 +3800,7 @@ paths:
                             enum:
                               - select-vod
                               - select-live
+                              - leave-live
                               - restore-vod
                               - play
                               - pause

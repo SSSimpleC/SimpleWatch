@@ -90,6 +90,8 @@ import { useScreenChrome } from "./room/use-screen-chrome.js";
 import { TransportWake } from "./room/transport-wake.js";
 import { ProgramControls } from "./room/ProgramControls.js";
 import "./room/screening-room.css";
+import { SourceSwitch, FilmPicker } from "./room/SourceSwitch.js";
+import "./room/host-switch.css";
 import { currentSessionGeneration } from "../session-generation.js";
 import {
   buildPlaybackProgress,
@@ -116,6 +118,8 @@ export function RoomPage() {
   awayRef.current = away;
   const dropCall = useRef(call?.drop);
   dropCall.current = call?.drop;
+  const [picking, setPicking] = useState(false);
+  const [obsGuide, setObsGuide] = useState(false);
   const [sharing, setSharing] = useState(false);
   const queryClient = useQueryClient();
   const {
@@ -346,6 +350,7 @@ export function RoomPage() {
   const [publishConfigError, setPublishConfigError] = useState("");
   const pendingProgramCommandsRef = useRef(new PendingProgramCommands());
   const activationTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const activationStillValid = useRef<(() => boolean) | null>(null);
   const progressSequenceRef = useRef(0);
   const [pendingProgramItemId, setPendingProgramItemId] = useState<
     string | null
@@ -430,11 +435,14 @@ export function RoomPage() {
   );
   const isVod = snapshot?.mode === "vod";
   const isLive = snapshot?.mode === "live";
+  useEffect(() => {
+    if (!isLive || !isHost || picking || away) setObsGuide(false);
+  }, [isLive, isHost, picking, away]);
   const canWatch = isVod || (isLive && !isHost);
   const screen = useScreenChrome({
     roomId,
     screenRef,
-    active: joined && canWatch && !away,
+    active: joined && canWatch && !away && !picking,
     autoHide:
       programEnabled &&
       !syncFailed &&
@@ -472,6 +480,8 @@ export function RoomPage() {
     setMayRetryEntry(false);
     setTransientVoiceVolumes({});
     setSnapshot(null);
+    setPicking(false);
+    setObsGuide(false);
     setPlaybackReports(null);
     setReportCopyState("");
     setReportText("");
@@ -1269,6 +1279,14 @@ export function RoomPage() {
       pendingSeekRef.current = null;
       setPendingSeekSec(null);
     }
+    if (
+      previous &&
+      (previous.mode !== next.mode || previous.media?.id !== next.media?.id)
+    ) {
+      setPicking(false);
+      if (latestIsHostRef.current && !awayRef.current)
+        window.scrollTo({ top: 0, behavior: "instant" });
+    }
     latestSnapshotRef.current = next;
     setSnapshot(next);
     recordPlayerEvent(
@@ -1530,6 +1548,107 @@ export function RoomPage() {
     return true;
   }
 
+  const sourceReady =
+    hostControlsReady &&
+    present &&
+    !closingRoom &&
+    pendingCommandCount === 0 &&
+    !departurePrompt &&
+    !pendingProgramItemId;
+  function showStage() {
+    setPicking(false);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+  function openPicker() {
+    if (picking) {
+      showStage();
+      return;
+    }
+    if (screen.theater) screen.toggleTheater();
+    if (screen.fullscreen) void screen.toggleFullscreen();
+    void library.refetch();
+    if (isLive && snapshot?.media) void media.refetch();
+    setPicking(true);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+  function canChangeSource() {
+    const queue = commandQueueRef.current?.getState();
+    return (
+      sourceReady &&
+      !awayRef.current &&
+      !closingRoomRef.current &&
+      !queue?.frozen &&
+      !queue?.pendingIds.length &&
+      latestSnapshotRef.current?.revision === snapshot?.revision &&
+      socketRef.current?.readyState === WebSocket.OPEN &&
+      guardCurrentSeat()()
+    );
+  }
+  function switchToLive() {
+    if (isLive) {
+      showStage();
+      return;
+    }
+    if (!canChangeSource()) return;
+    if (isVod) sendPlaybackProgress(false);
+    setError("");
+    command({ kind: "select-live" });
+  }
+
+  function guardProgramSource() {
+    const current = guardCurrentSeat();
+    const tab = tabPublisher.current;
+    const { sourceType, state } = latestLiveSource.current ?? {};
+    const revision = latestSnapshotRef.current?.revision;
+    return () =>
+      current() &&
+      latestSnapshotRef.current?.revision === revision &&
+      (!isLive ||
+        (tabPublisher.current === tab &&
+          latestLiveSource.current?.sourceType === sourceType &&
+          latestLiveSource.current?.state === state));
+  }
+
+  async function changeProgram(action: () => void, standby = false) {
+    if (!canChangeSource()) return;
+    const stillValid = guardProgramSource();
+    const live = latestLiveSource.current;
+    const tab = tabPublisher.current;
+    if (
+      isLive &&
+      (tab ||
+        sharing ||
+        live?.sourceType ||
+        live?.state !== "offline" ||
+        Date.now() - liveStatus.dataUpdatedAt > 5000)
+    ) {
+      const accepted = await confirmAction({
+        title: standby ? "退出直播，回到待机？" : "离开直播并切换影片？",
+        message:
+          tab || sharing || live?.sourceType === "tab"
+            ? "网页共享会停止，房间通话保留。"
+            : live?.sourceType === "obs" || live?.state === "online"
+              ? "观众将离开直播。OBS 仍会推流，请在 OBS 内停止直播。"
+              : "暂时无法确认直播信号。继续会让观众退出直播；如使用 OBS，仍需在 OBS 中停止推流。",
+        confirm: standby ? "回到待机" : "切换影片",
+      });
+      if (!accepted) return;
+      if (!stillValid() || !canChangeSource()) {
+        setError("直播来源已变更，请重新确认。");
+        return;
+      }
+    }
+    setError("");
+    action();
+  }
+  function chooseFilm(mediaId: string) {
+    if (!mediaId) return;
+    void changeProgram(() => {
+      if (isVod) sendPlaybackProgress(false);
+      command({ kind: "select-vod", mediaId });
+    });
+  }
+
   function activateProgramItem(
     item: ProgramQueueItem,
     trigger: HTMLButtonElement,
@@ -1547,6 +1666,7 @@ export function RoomPage() {
       return;
     }
     activationTriggerRef.current = trigger;
+    activationStillValid.current = guardProgramSource();
     sendPlaybackProgress(false);
     sendProgramActivation(
       {
@@ -1581,11 +1701,7 @@ export function RoomPage() {
       restoreActivationFocus();
       return;
     }
-    const tracked = {
-      ...activation,
-      expectedRoomRevision: currentSnapshot.revision,
-    };
-    pendingProgramCommandsRef.current.track(commandId, tracked);
+    pendingProgramCommandsRef.current.track(commandId, activation);
     setPendingProgramItemId(activation.programItemId);
     setError("");
   }
@@ -1594,6 +1710,19 @@ export function RoomPage() {
     if (!departurePrompt) return;
     const activation = departurePrompt.activation;
     setDeparturePrompt(null);
+    if (
+      !activationStillValid.current?.() ||
+      activation.expectedRoomRevision !== latestSnapshotRef.current?.revision ||
+      awayRef.current ||
+      closingRoomRef.current ||
+      !hostControlsReady ||
+      pendingCommandCount ||
+      socketRef.current?.readyState !== WebSocket.OPEN
+    ) {
+      setError("房间或节目已变化，请重新选片。");
+      restoreActivationFocus();
+      return;
+    }
     sendPlaybackProgress(false);
     sendProgramActivation(activation, decision);
   }
@@ -2402,9 +2531,10 @@ export function RoomPage() {
     const confirmation = "重新生成OBS配置";
     if (
       !(await confirmAction({
-        title: "重新生成 OBS 配置？",
-        message: "旧地址和密钥将立即失效，使用它们的推流会中断。",
-        confirm: "重新生成",
+        title: "重置推流凭据？",
+        message:
+          "旧地址和密钥将立即失效，使用它们的推流会中断。仅更改编码器或码率无需重置。",
+        confirm: "重置凭据",
         requiredText: confirmation,
         danger: true,
       }))
@@ -2646,9 +2776,59 @@ export function RoomPage() {
       : "同步直播"
     : snapshot?.media?.title;
   const mediaChoices = library.data?.filter(
-    (item) => item.state === "published" && !programMediaIds.has(item.id),
+    (item) =>
+      item.state === "published" &&
+      !programMediaIds.has(item.id) &&
+      !(isLive && snapshot?.media?.id === item.id),
   );
+  const previousUnavailable =
+    !snapshot?.media ||
+    (media.error instanceof ApiError && media.error.status === 404) ||
+    (!!media.data && !["published", "compatible"].includes(media.data.state));
   const activeItem = currentProgramItem(program.data, snapshot?.media?.id);
+  const programQueue = isHost && (
+    <HostProgramQueue
+      controlsReady={sourceReady}
+      program={program.data}
+      transfers={edgeTransfers.data ?? []}
+      loading={program.isLoading}
+      error={program.error ?? edgeTransfers.error}
+      pendingItemId={pendingProgramItemId}
+      onManage={retainCall}
+      onActivate={(item, trigger) =>
+        void changeProgram(() => activateProgramItem(item, trigger))
+      }
+    />
+  );
+  const returnFilm = isHost &&
+    isLive &&
+    snapshot?.media &&
+    !previousUnavailable && (
+      <button
+        type="button"
+        className="source-resume"
+        disabled={!sourceReady}
+        title={snapshot.media.title}
+        aria-label={"返回服务器影片：" + snapshot.media.title}
+        onClick={() =>
+          void changeProgram(() => command({ kind: "restore-vod" }))
+        }
+      >
+        <Icon name="arrow-left" size={18} />
+        <span>恢复点播</span>
+        <strong>{snapshot.media.title}</strong>
+        <span>{formatMediaTime(snapshot.transport?.positionSec ?? 0)}</span>
+      </button>
+    );
+  const switcher = isHost && (
+    <SourceSwitch
+      live={isLive}
+      ready={sourceReady}
+      picking={picking}
+      onPick={openPicker}
+      onLive={switchToLive}
+    />
+  );
   const hostSelection = isHost && (
     <section className="host-controls" aria-label="主持控制">
       <strong>主持控制</strong>
@@ -2656,12 +2836,9 @@ export function RoomPage() {
         <Icon name="film" size={20} />
         <select
           aria-label="选择点播影片"
-          disabled={!hostControlsReady}
+          disabled={!sourceReady}
           value={isVod && !activeItem ? (snapshot?.media?.id ?? "") : ""}
-          onChange={(event) =>
-            event.target.value &&
-            command({ kind: "select-vod", mediaId: event.target.value })
-          }
+          onChange={(event) => chooseFilm(event.target.value)}
         >
           <option value="">
             {isVod || isLive ? "从片库切换" : "选择片库影片"}
@@ -2679,30 +2856,10 @@ export function RoomPage() {
         </select>
         <Icon name="chevron-down" size={16} />
       </label>
-      {isLive ? (
-        snapshot?.media && (
-          <button
-            type="button"
-            className="room-source-action"
-            disabled={!hostControlsReady}
-            title="返回服务器影片"
-            onClick={() => command({ kind: "restore-vod" })}
-          >
-            <Icon name="arrow-left" size={18} />
-            返回服务器影片
-          </button>
-        )
-      ) : (
-        <button
-          type="button"
-          className="room-source-action"
-          disabled={!hostControlsReady}
-          onClick={() => command({ kind: "select-live" })}
-        >
-          <Icon name="radio" size={19} />
-          切换直播
-        </button>
-      )}
+      <button type="button" className="room-source-action" onClick={openPicker}>
+        <Icon name="list" size={19} />
+        浏览节目单
+      </button>
       {library.isError && (
         <button
           type="button"
@@ -2764,6 +2921,7 @@ export function RoomPage() {
         data-screen-mode={snapshot?.mode ?? "idle"}
         data-immersive={immersive}
         data-host={isHost}
+        data-picking={picking && isHost}
       >
         <header className="room-header">
           <span className="room-brand">
@@ -2773,6 +2931,7 @@ export function RoomPage() {
             <i aria-hidden="true" />
             {connected ? "同步在线" : "正在重连"}
           </span>
+          {switcher}
           <nav className="room-links" aria-label="放映室操作">
             {isHost && (
               <Link
@@ -2864,6 +3023,50 @@ export function RoomPage() {
         )}
         <div className="screen-layout">
           <section className="screen-frame" aria-label="放映银幕">
+            {isHost && picking && !away && (
+              <FilmPicker
+                ready={sourceReady}
+                queue={programQueue}
+                library={mediaChoices}
+                currentId={isVod ? snapshot?.media?.id : undefined}
+                loading={library.isLoading}
+                failed={library.isError}
+                error={
+                  native
+                    ? "当前为原生播放。请先在「播放诊断」切回正常同步。"
+                    : error
+                }
+                onSelect={chooseFilm}
+                onRetry={() => void library.refetch()}
+                status={
+                  isLive
+                    ? sharing ||
+                      liveReading?.sourceType ||
+                      liveReading?.state === "online"
+                      ? "直播仍在继续"
+                      : "直播模式"
+                    : isVod
+                      ? "点播中"
+                      : ""
+                }
+                restore={returnFilm}
+                onClose={() => {
+                  showStage();
+                  screenRef.current
+                    ?.querySelector<HTMLButtonElement>(".source-switch button")
+                    ?.focus({ preventScroll: true });
+                }}
+                onStandby={
+                  isLive && previousUnavailable
+                    ? () =>
+                        void changeProgram(
+                          () => command({ kind: "leave-live" }),
+                          true,
+                        )
+                    : undefined
+                }
+              />
+            )}
             <div
               className="room-player"
               data-native={native}
@@ -2906,7 +3109,11 @@ export function RoomPage() {
                     )}
                   </>
                 ) : isLive && isHost ? (
-                  <LiveDirector status={liveReading} state={liveState} />
+                  <LiveDirector
+                    status={liveReading}
+                    state={liveState}
+                    onSetup={() => setObsGuide(true)}
+                  />
                 ) : snapshot?.media ? (
                   <video
                     key={snapshot.media.id}
@@ -2991,7 +3198,7 @@ export function RoomPage() {
                   <div className="blank-screen" data-standby={!isHost}>
                     <Projector />
                     <h1 className="sr-only">放映室待机</h1>
-                    {isHost && (
+                    {isHost && !picking && (
                       <div className="room-idle-content">{hostSelection}</div>
                     )}
                   </div>
@@ -3240,6 +3447,7 @@ export function RoomPage() {
                 </span>
               </div>
             )}
+            {!picking && returnFilm}
             {isHost && isLive && liveState === "online" && (
               <AudienceMonitor
                 listeners={currentListeners(
@@ -3272,6 +3480,8 @@ export function RoomPage() {
             )}
             {isHost && isLive && (
               <PublishControls
+                guide={obsGuide}
+                showGuide={setObsGuide}
                 config={publishConfig}
                 error={publishConfigError}
                 onRetry={() => void requestPublishConfig()}
@@ -3473,18 +3683,8 @@ export function RoomPage() {
             />
           </aside>
           <div className="room-understage">
-            {(isVod || isLive) && hostSelection}
-            {isHost && (
-              <HostProgramQueue
-                controlsReady={hostControlsReady}
-                program={program.data}
-                transfers={edgeTransfers.data ?? []}
-                loading={program.isLoading}
-                error={program.error ?? edgeTransfers.error}
-                pendingItemId={pendingProgramItemId}
-                onActivate={activateProgramItem}
-              />
-            )}
+            {isVod && !picking && hostSelection}
+            {!picking && programQueue}
             <details className="playback-diagnostics room-disclosure">
               <summary>
                 <Icon name="activity" size={19} />

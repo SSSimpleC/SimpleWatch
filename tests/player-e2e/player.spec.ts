@@ -923,6 +923,134 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
   }
 });
 
+test("host source switch, OBS setup and empty live exit work without affecting viewers", async ({
+  browser,
+}) => {
+  const host = await createClient(browser, {
+    serviceWorkers: "block",
+    viewport: { width: 390, height: 844 },
+  });
+  const viewer = await createClient(browser, { serviceWorkers: "block" });
+  const h = host.page;
+  const v = viewer.page;
+  const press = (name: string) =>
+    h.getByRole("button", { name, exact: true }).click();
+  try {
+    await login(h, "Host");
+    await closeExistingRoom(h);
+    await press("开启放映室");
+    await press("进入主持房间");
+    await login(v, "Simple");
+    for (const page of [h, v]) {
+      await expect(page.getByText("同步在线", { exact: true })).toBeVisible();
+      await page.route("**/api/v1/rooms/*/live/status", (route) =>
+        route.fulfill({
+          json: {
+            state: "offline",
+            hasVideo: false,
+            hasAudio: false,
+            videoTrackCount: 0,
+            audioTrackCount: 0,
+            sourceHealth: "unknown",
+            sourceBitrateMbps: null,
+            sourcePacketLossPercent: null,
+            checkedAt: new Date().toISOString(),
+          },
+        }),
+      );
+    }
+    const bar = h.getByRole("group", { name: "节目来源" });
+    await expect(v.getByRole("group", { name: "节目来源" })).toHaveCount(0);
+    await expect(bar).toBeVisible();
+    await press("切换直播");
+    await expect(v.getByText("等待直播信号", { exact: true })).toBeVisible();
+    await expect(
+      v.getByRole("button", { name: /设置 OBS|OBS 推流助手/ }),
+    ).toHaveCount(0);
+    await press("设置 OBS");
+    const dialog = h.getByRole("dialog", { name: "OBS 推流助手" });
+    await dialog.getByLabel("硬件编码器").selectOption("apple");
+    await dialog.getByRole("button", { name: /高运动/ }).click();
+    const rate = dialog.getByLabel("视频码率", { exact: true });
+    await rate.fill("5077");
+    await expect(dialog.getByRole("alert")).toContainText("50 的整数倍");
+    await rate.fill("5100");
+    const download = h.waitForEvent("download");
+    await press("下载配置包");
+    const zip = await download;
+    expect(zip.suggestedFilename()).toMatch(
+      /^SimpleWatch-AppleVT-900p30-5100-[0-9A-F]{6}\.zip$/,
+    );
+    const payload = await readFile(await zip.path());
+    expect(payload.subarray(0, 4).toString("hex")).toBe("504b0304");
+    expect(payload.includes(Buffer.from("basic.ini"))).toBe(true);
+    expect(payload.includes(Buffer.from(origin))).toBe(false);
+    await dialog.locator(".relay-guide summary").first().click();
+    const scenes = dialog.getByRole("button", { name: "下载 Mac 场景集合" });
+    await expect(scenes).toBeVisible();
+    const sceneEvent = h.waitForEvent("download");
+    await scenes.click();
+    const scene = await sceneEvent;
+    expect(scene.suggestedFilename()).toBe("SimpleWatch-OBS-macOS.json");
+    expect(await readFile(await scene.path(), "utf8")).not.toContain(
+      "bearer_token",
+    );
+    await dialog.getByRole("button", { name: "Windows", exact: true }).click();
+    await expect(dialog.getByText(/应用程序音频采集/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Linux", exact: true }).click();
+    await expect(dialog.getByText(/勾选「本地文件」/)).toBeVisible();
+    await press("逐项设置");
+    await press("5 编码器");
+    await expect(dialog.getByText("5100 Kbps", { exact: true })).toBeVisible();
+    await press("下一步");
+    await expect(dialog.getByText("192 Kbps", { exact: true })).toBeVisible();
+    await press("检查现有配置");
+    await dialog.locator("input[type=file]").setInputFiles([
+      {
+        name: "basic.ini",
+        mimeType: "text/plain",
+        buffer: Buffer.from("[Output]\nMode=Simple\n"),
+      },
+      {
+        name: "streamEncoder.json",
+        mimeType: "application/json",
+        buffer: Buffer.from('{"bitrate":"private-marker"}'),
+      },
+    ]);
+    await expect(dialog.getByRole("status")).toContainText("项待核对");
+    await expect(dialog).not.toContainText("private-marker");
+    await press("设置 → 输出 → 直播");
+    await expect(dialog.getByText("高级", { exact: true })).toBeVisible();
+    await h.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await press("OBS 推流助手");
+    await expect(rate).toHaveValue("5100");
+    await press("关闭推流助手");
+    await expect(bar).toBeInViewport();
+    await press("选片");
+    await press("退出直播，回到待机");
+    for (const page of [h, v])
+      await expect(page.locator(".room-shell")).toHaveAttribute(
+        "data-screen-mode",
+        "idle",
+      );
+    await press("选片");
+    await h.getByLabel("搜索片库").fill("fixture");
+    await h.getByRole("button", { name: "sync-player-fixture.mp4" }).click();
+    for (const page of [h, v])
+      await expect(page.locator("video")).toHaveAttribute(
+        "data-media-id",
+        mediaId,
+      );
+    await expect(h.getByLabel("选片面板")).toHaveCount(0);
+    for (const client of [host, viewer])
+      expect(client.evidence.pageErrors).toEqual([]);
+  } finally {
+    await closeExistingRoom(h).catch(() => undefined);
+    await Promise.all([host.context.close(), viewer.context.close()]);
+  }
+});
+
 test("blocked tab storage, interrupted live status and recovery keep each user in the same room", async ({
   browser,
 }) => {
@@ -985,6 +1113,29 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
         .poll(async () => (await latestFrame(client.page))?.mediaTime ?? 0)
         .toBeGreaterThan(0.4);
 
+    const beforeBrowse = viewer.evidence.snapshots.at(-1)?.snapshot.revision;
+    const hostFilm = host.page.locator("video");
+    const beforeTime = await hostFilm.evaluate((el) => {
+      el.dataset.browseProbe = "stable";
+      return (el as HTMLVideoElement).currentTime;
+    });
+    await host.page.getByRole("button", { name: "选片", exact: true }).click();
+    await expect(host.page.getByText("点播中", { exact: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        hostFilm.evaluate((el) => (el as HTMLVideoElement).currentTime),
+      )
+      .toBeGreaterThan(beforeTime + 1);
+    await host.page.keyboard.press("Escape");
+    await expect(hostFilm).toBeVisible();
+    await expect(hostFilm).toHaveAttribute("data-browse-probe", "stable");
+    await expect
+      .poll(async () => (await latestFrame(viewer.page))?.mediaTime ?? 0)
+      .toBeGreaterThan(beforeTime + 1);
+    expect(viewer.evidence.snapshots.at(-1)?.snapshot.revision).toBe(
+      beforeBrowse,
+    );
+
     // Only the status read is simulated. No publisher or TURN infrastructure
     // is created, and the viewer must never attempt a real WHEP subscription.
     let status: "online" | "lost" | "offline" = "online";
@@ -1030,6 +1181,24 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
     const stream = viewer.page.locator("video");
     await stream.evaluate((el) =>
       el.setAttribute("data-viewer-probe", "stable"),
+    );
+    const current = viewer.evidence.snapshots.at(-1)?.snapshot;
+    await host.page.getByRole("button", { name: "选片", exact: true }).click();
+    await expect(host.page.getByText("直播仍在继续")).toBeVisible();
+    await expect(
+      host.page.locator(".film-results button", {
+        hasText: "sync-player-fixture.mp4",
+      }),
+    ).toHaveCount(0);
+    await host.page.getByRole("button", { name: /返回服务器影片/ }).click();
+    await host.page.getByRole("button", { name: "取消", exact: true }).click();
+    await host.page
+      .getByRole("button", { name: "直播控制", exact: true })
+      .click();
+    await expect(uplink).toBeVisible();
+    await expect(stream).toHaveAttribute("data-viewer-probe", "stable");
+    expect(viewer.evidence.snapshots.at(-1)?.snapshot.revision).toBe(
+      current?.revision,
     );
     status = "lost";
     await expect(

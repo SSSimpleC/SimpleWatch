@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import type { RoomCommandRequest } from "@simplewatch/contracts";
 import { v7 as uuidv7 } from "uuid";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -39,6 +40,120 @@ afterEach(async () => {
 });
 
 describe("program queue watch coverage", () => {
+  it.each(["resume", "detached", "departed", "leave"] as const)(
+    "protects the original activation when switching through live (%s)",
+    async (scenario) => {
+      const login = await built.authService.login(
+        "Host",
+        "host-test-password-24-characters",
+        "127.0.0.1",
+      );
+      const account = built.authService.authenticate(login.sessionToken);
+      const { roomId } = built.roomService.createAccountRoom(account);
+      const identity = built.roomService.authenticate(
+        login.sessionToken,
+        roomId,
+      );
+      const queue = built.programService.getOrCreateActiveQueue(
+        account.account_id,
+      );
+      const mediaId = seedMedia("Episode", 100_000);
+      const item = seedQueueItem(queue.id, mediaId, "Episode", 0);
+      const apply = (command: RoomCommandRequest["command"]) =>
+        built.roomService.applyCommand(identity, {
+          commandId: uuidv7(),
+          expectedRevision: built.roomService.getSnapshot(roomId).revision,
+          effectiveAtServerMs: currentNow,
+          command,
+        });
+      const binding = () =>
+        built.database
+          .prepare(
+            "SELECT program_queue_id, current_program_item_id FROM room_state WHERE room_id = ?",
+          )
+          .get(roomId);
+      const detached = {
+        program_queue_id: null,
+        current_program_item_id: null,
+      };
+      const first = apply({
+        kind: "activate-queue-item",
+        programQueueId: queue.id,
+        programItemId: item,
+      });
+      record(roomId, first.revision, queue.id, item, mediaId, 1, 0, true, 0);
+      record(roomId, first.revision, queue.id, item, mediaId, 2, 5, true, 5000);
+      apply({ kind: "seek", positionSec: 30 });
+      expect(() => apply({ kind: "leave-live" })).toThrow("当前不是直播模式");
+      const live = apply({ kind: "select-live" });
+      expect(live.transport).not.toHaveProperty("resumeHistoryId");
+      expect(binding()).toEqual(detached);
+      expect(built.programService.reconcileRoomBindings()).toBe(0);
+      if (scenario === "leave") {
+        const idle = apply({ kind: "leave-live" });
+        expect(idle).toMatchObject({
+          mode: "idle",
+          media: null,
+          transport: null,
+        });
+        expect(binding()).toEqual(detached);
+        expect(() => apply({ kind: "restore-vod" })).toThrow("没有可恢复");
+        expect(built.programService.getActiveQueue()?.items[0]).toMatchObject({
+          playbackState: "current",
+          watchCoverage: { coveredMs: 5000 },
+        });
+        return;
+      }
+      if (scenario === "detached")
+        built.database
+          .prepare("UPDATE program_play_history SET room_id = NULL")
+          .run();
+      if (scenario === "departed")
+        built.database
+          .prepare("UPDATE program_play_history SET departed_at = ?")
+          .run(currentNow);
+      const restored = apply({ kind: "restore-vod" });
+      expect(restored.transport).toMatchObject({
+        state: "paused",
+        positionSec: 30,
+      });
+      if (scenario !== "resume") {
+        expect(binding()).toEqual(detached);
+        return;
+      }
+      record(
+        roomId,
+        restored.revision,
+        queue.id,
+        item,
+        mediaId,
+        3,
+        30,
+        true,
+        60000,
+      );
+      record(
+        roomId,
+        restored.revision,
+        queue.id,
+        item,
+        mediaId,
+        4,
+        32,
+        false,
+        62000,
+      );
+      expect(
+        built.programService.getActiveQueue()?.items[0]?.watchCoverage
+          ?.coveredMs,
+      ).toBe(7000);
+      apply({ kind: "select-vod", mediaId });
+      apply({ kind: "select-live" });
+      apply({ kind: "restore-vod" });
+      expect(binding()).toEqual(detached);
+    },
+  );
+
   it("excludes seeks, requires a decision below 90%, and auto-completes at 90%", async () => {
     const login = await built.authService.login(
       "Host",

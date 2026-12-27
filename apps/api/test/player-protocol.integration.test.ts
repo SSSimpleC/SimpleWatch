@@ -148,12 +148,39 @@ describe("player protocol additive compatibility and delivery", () => {
       },
       currentSnapshot: { revision: 1 },
     });
-    const second = command(1, { kind: "select-live" });
+    const duplicate = command(1, { kind: "select-live" });
+    const rejected = next(host, "room.command.rejected");
+    send(host, "room.command", duplicate);
+    expect((await rejected).payload).toMatchObject({
+      commandId: duplicate.commandId,
+      code: "INVALID_ROOM_MODE",
+    });
+    const second = command(1, { kind: "leave-live" });
     const ack2 = next(host, "room.command.applied");
     send(host, "room.command", second);
-    expect((await ack2).payload).toMatchObject({ revision: 2 });
+    expect(roomCommandAppliedSchema.parse((await ack2).payload)).toMatchObject({
+      revision: 2,
+      snapshot: {
+        mode: "idle",
+        media: null,
+        transport: null,
+        live: null,
+        cause: { commandId: second.commandId, kind: "leave-live" },
+      },
+    });
     await barrier(viewer);
     expect(peerSnapshots).toHaveLength(2);
+    expect(peerSnapshots[0]?.payload).toMatchObject({
+      cause: { commandId: first.commandId, kind: "select-live" },
+    });
+    expect(peerSnapshots[1]?.payload).toMatchObject({
+      revision: 2,
+      mode: "idle",
+      media: null,
+      transport: null,
+      live: null,
+    });
+    expect(peerSnapshots[1]?.payload).not.toHaveProperty("cause");
 
     const retried = next(host, "room.command.applied");
     send(host, "room.command", first);

@@ -552,7 +552,7 @@ export class RoomService {
           }
         : null,
       live: state.mode === "live" ? { state: "offline" } : null,
-      transport: parseTransport(state.transport_json),
+      transport: publicTransport(parseTransport(state.transport_json)),
       hostMemberId: state.host_member_id,
       members: members.map((member) => ({
         id: member.member_id,
@@ -1117,8 +1117,20 @@ function foldNickname(value: string): string {
   return value.normalize("NFC").toLocaleLowerCase();
 }
 
-function parseTransport(value: string | null): TransportAnchor | null {
-  return value ? (JSON.parse(value) as TransportAnchor) : null;
+// A suspended program is not an active room binding. Keep only the exact
+// activation receipt with its paused anchor, never on the wire.
+type StoredTransport = TransportAnchor & { resumeHistoryId?: string };
+
+function parseTransport(value: string | null): StoredTransport | null {
+  return value ? (JSON.parse(value) as StoredTransport) : null;
+}
+
+function publicTransport(
+  anchor: StoredTransport | null,
+): TransportAnchor | null {
+  if (!anchor) return null;
+  const { state, positionSec, rate, anchoredAtServerMs } = anchor;
+  return { state, positionSec, rate, anchoredAtServerMs };
 }
 
 function applyRoomCommand(
@@ -1129,7 +1141,7 @@ function applyRoomCommand(
 ): {
   readonly mode: "idle" | "vod" | "live";
   readonly mediaId: string | null;
-  readonly transport: TransportAnchor | null;
+  readonly transport: StoredTransport | null;
   readonly programQueueId: string | null;
   readonly programItemId: string | null;
 } {
@@ -1158,7 +1170,27 @@ function applyRoomCommand(
     };
   }
   if (command.kind === "select-live") {
+    if (state.mode === "live")
+      throw conflict("INVALID_ROOM_MODE", "房间已在直播模式");
     const previous = parseTransport(state.transport_json);
+    // Don't bridge watch ranges across the live interval, even if the last
+    // progress sample before switching was playing.
+    const suspended =
+      state.mode === "vod" && previous && state.current_program_item_id
+        ? (database
+            .prepare(
+              `UPDATE program_play_history SET last_playing = 0
+               WHERE room_id = ? AND queue_id = ? AND program_item_id = ?
+                 AND media_id = ? AND departed_at IS NULL AND completed_at IS NULL
+                 AND completion_kind IS NULL RETURNING id`,
+            )
+            .get(
+              state.room_id,
+              state.program_queue_id,
+              state.current_program_item_id,
+              state.media_id,
+            ) as { id: string } | undefined)
+        : undefined;
     return {
       mode: "live",
       mediaId: state.media_id,
@@ -1168,8 +1200,20 @@ function applyRoomCommand(
             state: "paused",
             positionSec: projectPosition(previous, effectiveAt),
             anchoredAtServerMs: effectiveAt,
+            ...(suspended && { resumeHistoryId: suspended.id }),
           }
         : null,
+      programQueueId: null,
+      programItemId: null,
+    };
+  }
+  if (command.kind === "leave-live") {
+    if (state.mode !== "live")
+      throw conflict("INVALID_ROOM_MODE", "当前不是直播模式");
+    return {
+      mode: "idle",
+      mediaId: null,
+      transport: null,
       programQueueId: null,
       programItemId: null,
     };
@@ -1183,7 +1227,25 @@ function applyRoomCommand(
       )
       .get(state.media_id);
     if (!media) throw notFound("上一条影片已不可用");
-    const previous = parseTransport(state.transport_json);
+    const stored = parseTransport(state.transport_json);
+    const previous = publicTransport(stored);
+    const program =
+      state.mode === "live" && stored?.resumeHistoryId
+        ? (database
+            .prepare(
+              `SELECT h.queue_id, h.program_item_id FROM program_play_history h
+               JOIN program_queues q ON q.id = h.queue_id AND q.state = 'active'
+               JOIN program_queue_items i ON i.queue_id = q.id
+                 AND i.id = h.program_item_id AND i.media_id = h.media_id
+                 AND i.playback_state = 'current' AND i.preparation_state = 'ready'
+               WHERE h.id = ? AND h.room_id = ? AND h.media_id = ?
+                 AND h.departed_at IS NULL AND h.completed_at IS NULL
+                 AND h.completion_kind IS NULL`,
+            )
+            .get(stored.resumeHistoryId, state.room_id, state.media_id) as
+            | { queue_id: string; program_item_id: string }
+            | undefined)
+        : undefined;
     return {
       mode: "vod",
       mediaId: state.media_id,
@@ -1195,8 +1257,8 @@ function applyRoomCommand(
             rate: 1,
             anchoredAtServerMs: effectiveAt,
           },
-      programQueueId: null,
-      programItemId: null,
+      programQueueId: program?.queue_id ?? null,
+      programItemId: program?.program_item_id ?? null,
     };
   }
   if (state.mode !== "vod") {

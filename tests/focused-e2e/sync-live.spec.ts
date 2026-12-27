@@ -128,7 +128,7 @@ test("live mode automatically reveals stable OBS config and viewer display contr
     host.getByRole("button", { name: "生成 OBS 配置", exact: true }),
   ).toHaveCount(0);
   await expect(
-    host.getByRole("button", { name: "重新生成 OBS 配置" }),
+    host.getByRole("button", { name: "重置推流凭据" }),
   ).toBeVisible();
   await expect(viewer.getByRole("button", { name: "屏幕全屏" })).toBeVisible();
   await expect(viewer.getByRole("button", { name: "网页全屏" })).toBeVisible();

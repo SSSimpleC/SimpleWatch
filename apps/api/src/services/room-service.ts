@@ -610,7 +610,11 @@ export class RoomService {
         online: now - member.last_seen_at <= 60_000,
       })),
       serverNowMs: now,
-      capabilities: { commandAck: true, playbackStatus: true },
+      capabilities: {
+        commandAck: true,
+        playbackStatus: true,
+        livePipeline: true,
+      },
     };
   }
 

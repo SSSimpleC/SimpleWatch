@@ -75,6 +75,19 @@ describe("Host room relay status", () => {
       tone: "working",
     });
     expect(
+      programRelayStatus(item, [{ ...transfer, id: "old-upload" }]).eta,
+    ).toBeNull();
+    expect(
+      programRelayStatus({ ...item, preparationState: "evicted" }, [transfer])
+        .eta,
+    ).toBeNull();
+    expect(
+      programRelayStatus(
+        { ...item, preparationState: "ready", mediaId: null },
+        [],
+      ),
+    ).toMatchObject({ tone: "waiting", eta: null });
+    expect(
       programRelayStatus(programItem({ preparationState: "ready" }), []),
     ).toMatchObject({ eta: "可立即切换", tone: "ready" });
   });

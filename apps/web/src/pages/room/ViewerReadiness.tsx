@@ -4,6 +4,8 @@ import type {
 } from "@simplewatch/contracts";
 import { Icon } from "../../components/Prism.js";
 
+import { revealReport } from "./reveal-report.js";
+
 type Receipt = PlaybackStatusSummary["reports"][number];
 type Report = Receipt["report"];
 type Condition = { label: string; tone: "ready" | "wait" | "help" };
@@ -97,7 +99,10 @@ export function ViewerReadiness({
   const issue = waiting.find((s) => s.tone === "help") ?? waiting[0];
   const playing = snapshot.transport?.state === "playing";
   return (
-    <details className="viewer-readiness">
+    <details
+      className="viewer-readiness"
+      onToggle={(event) => revealReport(event.currentTarget)}
+    >
       <summary>
         <Icon name="activity" size={18} />
         <span data-tone={issue?.tone ?? "ready"}>

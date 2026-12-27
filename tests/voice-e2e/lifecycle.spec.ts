@@ -515,6 +515,61 @@ async function cleanup(clients: Client[], roomId?: string) {
   return failures;
 }
 
+test("standalone mic check stops capture before replay and never publishes or changes room entry", async ({
+  browser,
+}) => {
+  const host: Client = await client(browser, "Host");
+  const page = host.page;
+  let failures: unknown[] = [];
+  try {
+    await login(host);
+    await expect(page).toHaveURL(/\/admin/);
+    await page.goto("/settings");
+    const section = page.getByRole("region", { name: "本机试音" });
+    await expect(section).toBeVisible();
+    host.documentId = (await resources(page)).documentId;
+    await released(host, 0);
+    const writes: string[] = [];
+    page.on("request", (request) => {
+      if (!["GET", "HEAD"].includes(request.method()))
+        writes.push(new URL(request.url()).pathname);
+    });
+    const entry = page.getByRole("checkbox", { name: "下次进房自动开麦" });
+    await expect(entry).not.toBeChecked();
+    const record = section.getByRole("button", { name: "麦克风试音" });
+    await record.click();
+    await expect(section).toHaveAttribute("data-step", "recording");
+    expect(await resources(page)).toMatchObject({
+      calls: 1,
+      liveTracks: 1,
+      activePeers: 0,
+    });
+    await expect(section).toHaveAttribute("data-step", "saved");
+    expect(await resources(page)).toMatchObject({
+      calls: 1,
+      liveTracks: 0,
+      activeFixtureContexts: 0,
+      activePeers: 0,
+    });
+    await section.getByRole("button", { name: "试听" }).click();
+    await expect(section).toHaveAttribute("data-step", "playing");
+    await expect(section).toHaveAttribute("data-step", "saved");
+    await section.getByRole("button", { name: "清除" }).click();
+    await released(host, 1);
+    await record.click();
+    await expect(section).toHaveAttribute("data-step", "recording");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await released(host, 2);
+    await expect(record).toBeVisible();
+    await expect(entry).not.toBeChecked();
+    expect(writes).toEqual([]);
+  } finally {
+    failures = await cleanup([host]);
+  }
+  if (failures.length)
+    throw new AggregateError(failures, "Mic check cleanup failed");
+});
+
 test("room continuity keeps both original microphones across tools, isolates PTT and stops before admin close", async ({
   browser,
 }, testInfo) => {

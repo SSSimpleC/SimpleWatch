@@ -220,14 +220,24 @@ export class RoomHub {
     const payload: PlaybackStatusSummary = {
       reports: [...(this.observations.get(roomId) ?? [])].map(
         ([memberId, observation]) => {
-          // Older hosts strictly validate report, but ignore new sibling keys.
+          // Older hosts strictly validate both report AND liveStats, but
+          // ignore new sibling keys. Keep each nested wire shape unchanged.
           const { liveStats, ...report } = observation.report;
-          return {
+          const base = {
             memberId,
             nickname: observation.access.nickname,
             receivedAtMs: observation.receivedAtMs,
             report,
-            ...(liveStats && { liveStats }),
+          };
+          if (!liveStats) return base;
+          const { receivedFps, minimumBufferMs, ...legacyStats } = liveStats;
+          return {
+            ...base,
+            liveStats: legacyStats,
+            ...((receivedFps !== undefined ||
+              minimumBufferMs !== undefined) && {
+              livePipeline: { receivedFps, minimumBufferMs },
+            }),
           };
         },
       ),

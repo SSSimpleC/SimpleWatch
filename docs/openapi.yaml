@@ -2399,6 +2399,218 @@ paths:
                   - createdAt
                   - updatedAt
                 additionalProperties: false
+  /api/v1/admin/program/{queueId}/items/{itemId}/prepare:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+              required:
+                - expectedRevision
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+            pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+          in: path
+          name: queueId
+          required: true
+        - schema:
+            type: string
+            format: uuid
+            pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+          in: path
+          name: itemId
+          required: true
+      responses:
+        "200":
+          description: Default Response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  displayName:
+                    type: string
+                    minLength: 1
+                    maxLength: 120
+                  state:
+                    type: string
+                    enum:
+                      - active
+                      - completed
+                      - cleared
+                  revision:
+                    type: integer
+                    minimum: 0
+                    maximum: 9007199254740991
+                  currentItemId:
+                    nullable: true
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        queueId:
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        catalogVersionId:
+                          nullable: true
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        transferId:
+                          nullable: true
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        mediaId:
+                          nullable: true
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        displayName:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                        position:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        preparationState:
+                          type: string
+                          enum:
+                            - pending
+                            - queued
+                            - validating
+                            - uploading
+                            - processing
+                            - ready
+                            - blocked
+                            - failed
+                            - evicted
+                        playbackState:
+                          type: string
+                          enum:
+                            - upcoming
+                            - current
+                            - completed
+                            - incomplete
+                            - removed
+                        pinned:
+                          type: boolean
+                        watchCoverage:
+                          nullable: true
+                          type: object
+                          properties:
+                            historyId:
+                              type: string
+                              format: uuid
+                              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                            resumePositionSec:
+                              nullable: true
+                              type: number
+                              minimum: 0
+                              exclusiveMinimum: true
+                            durationMs:
+                              nullable: true
+                              type: integer
+                              minimum: 0
+                              maximum: 9007199254740991
+                            coveredMs:
+                              type: integer
+                              minimum: 0
+                              maximum: 9007199254740991
+                            coveredRatio:
+                              type: number
+                              minimum: 0
+                              maximum: 1
+                            completed:
+                              type: boolean
+                            completionKind:
+                              nullable: true
+                              type: string
+                              enum:
+                                - automatic
+                                - manual
+                                - incomplete
+                            ranges:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  startMs:
+                                    type: integer
+                                    minimum: 0
+                                    maximum: 9007199254740991
+                                  endMs:
+                                    type: integer
+                                    minimum: 0
+                                    exclusiveMinimum: true
+                                    maximum: 9007199254740991
+                                required:
+                                  - startMs
+                                  - endMs
+                                additionalProperties: false
+                          required:
+                            - historyId
+                            - durationMs
+                            - coveredMs
+                            - coveredRatio
+                            - completed
+                            - completionKind
+                            - ranges
+                          additionalProperties: false
+                      required:
+                        - id
+                        - queueId
+                        - catalogVersionId
+                        - transferId
+                        - mediaId
+                        - displayName
+                        - position
+                        - preparationState
+                        - playbackState
+                        - pinned
+                        - watchCoverage
+                      additionalProperties: false
+                  createdAt:
+                    type: string
+                    format: date-time
+                    pattern: ^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$
+                  updatedAt:
+                    type: string
+                    format: date-time
+                    pattern: ^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$
+                required:
+                  - id
+                  - displayName
+                  - state
+                  - revision
+                  - currentItemId
+                  - items
+                  - createdAt
+                  - updatedAt
+                additionalProperties: false
   /api/v1/admin/program/{queueId}/items/{itemId}/pin:
     patch:
       requestBody:
@@ -3272,6 +3484,8 @@ paths:
                         enum:
                           - obs
                           - tab
+                      obsRejected:
+                        type: boolean
                       hasVideo:
                         type: boolean
                       hasAudio:
@@ -3700,6 +3914,8 @@ paths:
                         type: boolean
                       playbackStatus:
                         type: boolean
+                      livePipeline:
+                        type: boolean
                     required:
                       - commandAck
                       - playbackStatus
@@ -3882,6 +4098,8 @@ paths:
                           commandAck:
                             type: boolean
                           playbackStatus:
+                            type: boolean
+                          livePipeline:
                             type: boolean
                         required:
                           - commandAck
@@ -5202,6 +5420,8 @@ paths:
                     enum:
                       - obs
                       - tab
+                  obsRejected:
+                    type: boolean
                   hasVideo:
                     type: boolean
                   hasAudio:

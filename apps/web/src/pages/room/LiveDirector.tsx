@@ -1,11 +1,17 @@
 import { useEffect, useState } from "react";
 import type { PlaybackStatusSummary } from "@simplewatch/contracts";
-import { listenerCondition } from "../../live-report.js";
+import {
+  advanceTrends,
+  listenerCondition,
+  pipelineAdvice,
+  type ListenerTrends,
+} from "../../live-report.js";
 import { estimateSpread } from "../../live-frame-clock.js";
 import type { LiveStatus } from "../../api.js";
 import { ObsSetup } from "./ObsSetup.js";
 import { IsolationGuide } from "./LiveSources.js";
 import { Icon } from "../../components/Prism.js";
+import { revealReport } from "./reveal-report.js";
 
 interface DirectorProps {
   readonly status: LiveStatus | undefined;
@@ -100,6 +106,11 @@ export function LiveDirector({ status, state, onSetup }: DirectorProps) {
             </dd>
           </div>
         </dl>
+      )}
+      {status?.obsRejected && (
+        <p className="director-warning" role="status">
+          OBS 音视频轨道不符合要求，未接管网页共享
+        </p>
       )}
       {live && status.sourceHealth === "poor" && (
         <p className="director-warning" role="status">
@@ -296,15 +307,15 @@ export function PublishControls({
 type Listener = PlaybackStatusSummary["reports"][number];
 
 export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
+  const [previous, setPrevious] = useState<ListenerTrends>(() => new Map());
+  const trends = advanceTrends(previous, listeners);
+  useEffect(() => {
+    if (previous !== trends) setPrevious(trends);
+  }, [previous, trends]);
   if (!listeners.length) return null;
-  const spread = estimateSpread(listeners);
-  const lowFps = listeners.filter(
-    ({ report }) =>
-      report.fps !== null &&
-      report.fps !== undefined &&
-      report.state === "playing" &&
-      report.fps < 18,
-  );
+  const playing = listeners.filter(({ report }) => report.state === "playing");
+  const spread = estimateSpread(playing);
+  const advice = pipelineAdvice(listeners, trends);
   return (
     <section className="audience-monitor" aria-label="直播接收情况">
       <h2>
@@ -317,16 +328,27 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
         )}
       </h2>
       {listeners.map((listener) => {
-        const { memberId, nickname, report, liveStats: stats } = listener;
-        const condition = listenerCondition(listener);
-        const warn = !["播放中", "连接中", "待测量", "等待播放"].includes(
-          condition,
-        );
+        const {
+          memberId,
+          nickname,
+          report,
+          liveStats: stats,
+          livePipeline,
+        } = listener;
+        const condition = listenerCondition(listener, trends);
+        const warn = ![
+          "播放中",
+          "连接中",
+          "待测量",
+          "等待播放",
+          "接收低帧",
+        ].includes(condition);
         return (
           <details
             key={memberId}
             className="room-disclosure"
             data-warning={warn}
+            onToggle={(event) => revealReport(event.currentTarget)}
           >
             <summary>
               <strong>{nickname}</strong>
@@ -336,6 +358,18 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
             </summary>
             <dl>
               <div>
+                <dt>接收</dt>
+                <dd>{livePipeline?.receivedFps?.toFixed() ?? "—"} fps</dd>
+              </div>
+              <div>
+                <dt>解码</dt>
+                <dd>{stats?.decodedFps?.toFixed() ?? "—"} fps</dd>
+              </div>
+              <div>
+                <dt>呈现</dt>
+                <dd>{report.fps?.toFixed() ?? "—"} fps</dd>
+              </div>
+              <div>
                 <dt>视频</dt>
                 <dd>{stats?.bitrateMbps?.toFixed(2) ?? "—"} Mbps</dd>
               </div>
@@ -344,16 +378,16 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
                 <dd>{stats?.audioKbps?.toFixed() ?? "—"} kbps</dd>
               </div>
               <div>
-                <dt>解码</dt>
-                <dd>{stats?.decodedFps?.toFixed() ?? "—"} fps</dd>
+                <dt>丢包</dt>
+                <dd>{stats?.packetLossPercent?.toFixed(2) ?? "—"}%</dd>
               </div>
               <div>
-                <dt>缓冲</dt>
+                <dt>接收缓冲</dt>
                 <dd>{stats?.jitterBufferMs?.toFixed() ?? "—"} ms</dd>
               </div>
               <div>
-                <dt>丢包</dt>
-                <dd>{stats?.packetLossPercent?.toFixed(2) ?? "—"}%</dd>
+                <dt>最低缓冲</dt>
+                <dd>{livePipeline?.minimumBufferMs?.toFixed() ?? "—"} ms</dd>
               </div>
               <div>
                 <dt>新增停顿</dt>
@@ -363,9 +397,7 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
           </details>
         );
       })}
-      {lowFps.length > 1 && lowFps.length === listeners.length && (
-        <p role="status">多端同时低帧，请核对 OBS 实际输出帧率。</p>
-      )}
+      {advice && <p role="status">{advice}</p>}
     </section>
   );
 }

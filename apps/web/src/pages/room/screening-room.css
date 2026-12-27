@@ -275,7 +275,7 @@
 }
 .audience-monitor dl {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100px, 100%), 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 6px 0 16px;
   gap: 10px;
   font-size: 15px;

@@ -77,17 +77,30 @@ export class EdgeTransferLifecycleService {
           timestamp,
           edgeTransferId,
         );
+      // Only a host-requested re-preparation can return to the explicit
+      // prepare action. Keep the cancelled transfer attached so prefetch
+      // cannot immediately requeue the item. Missing evidence fails closed.
       this.database
         .prepare(
-          `UPDATE program_queue_items
-           SET preparation_state = ?, updated_at = ?
-           WHERE transfer_job_id = ? AND preparation_state != 'ready'`,
+          `UPDATE program_queue_items AS i
+           SET preparation_state = CASE
+             WHEN @state = 'blocked_storage' THEN 'blocked'
+             WHEN @state = 'cancelled' AND i.media_id IS NULL
+               AND i.playback_state IN ('incomplete','completed','upcoming')
+               AND EXISTS (
+                 SELECT 1 FROM edge_transfer_jobs t
+                 JOIN program_queues q ON q.id = i.queue_id AND q.state = 'active'
+                 JOIN audit_events a ON a.actor_kind = 'host' AND a.actor_id = q.owner_account_id
+                   AND a.action = 'program.item.prepare' AND a.outcome IN ('queued','uploading','validating','processing','blocked')
+                   AND a.target_id = i.id || ':' || t.id
+                 WHERE t.id = i.transfer_job_id AND t.catalog_version_id = i.catalog_version_id
+                   AND t.state = 'cancelled' AND t.media_id IS NULL
+               ) THEN 'evicted'
+             ELSE 'failed'
+           END, updated_at = @timestamp
+           WHERE transfer_job_id = @edgeTransferId AND preparation_state != 'ready'`,
         )
-        .run(
-          state === "blocked_storage" ? "blocked" : "failed",
-          timestamp,
-          edgeTransferId,
-        );
+        .run({ state, timestamp, edgeTransferId });
     })();
   }
 }

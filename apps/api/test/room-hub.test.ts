@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { playbackStatusSummarySchema } from "@simplewatch/contracts";
 
 import { RoomHub } from "../src/room-hub.js";
 
@@ -23,6 +24,52 @@ function access(authorize: () => boolean) {
 }
 
 describe("RoomHub broadcast authorization", () => {
+  it("keeps the previous host's strict liveStats and report shapes intact", () => {
+    const hub = createHub();
+    const host = socket();
+    hub.add("room", "host", host, { ...access(() => true), role: "host" });
+    const report = {
+      mode: "live",
+      revision: 1,
+      state: "playing",
+      positionSec: null,
+    } as const;
+    const stats = {
+      bitrateMbps: 4,
+      audioKbps: 192,
+      packetLossPercent: 0,
+      decodedFps: 24,
+      freezes: 0,
+      jitterBufferMs: 100,
+    };
+    const livePipeline = { receivedFps: 24, minimumBufferMs: null };
+    hub.recordPlaybackStatus(
+      "room",
+      "c48a185e-264f-40a9-9f4a-9d1d0186227d",
+      { ...report, liveStats: { ...stats, ...livePipeline } },
+      access(() => true),
+    );
+    const raw: unknown = host.send.mock.calls[0]?.[0];
+    if (typeof raw !== "string") throw new Error("Missing room summary");
+    const { payload } = JSON.parse(raw) as { payload: unknown };
+    const summary = playbackStatusSummarySchema.parse(payload);
+    const first = summary.reports[0]!;
+    expect(first.report).toEqual(report);
+    expect(first.liveStats).toEqual(stats);
+    expect(first.livePipeline).toEqual(livePipeline);
+    expect(
+      playbackStatusSummarySchema.safeParse({
+        ...summary,
+        reports: [
+          {
+            ...first,
+            livePipeline: { ...first.livePipeline, extra: "invalid" },
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
   it("revalidates every send and excludes a revoked connection immediately", () => {
     const hub = createHub();
     const revoked = socket();

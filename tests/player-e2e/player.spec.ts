@@ -5,6 +5,7 @@ import {
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
+  type JSHandle,
   type Page,
   type TestInfo,
 } from "@playwright/test";
@@ -1269,7 +1270,7 @@ test.describe("room media recovery", () => {
   }) => {
     await withRoom(browser, async (host, viewer) => {
       await host.getByLabel("选择点播影片").selectOption(mediaId);
-      const videos = [];
+      const videos: JSHandle<HTMLVideoElement>[] = [];
       for (const page of [host, viewer]) {
         await expect(page.locator("video")).toHaveAttribute(
           "data-media-id",
@@ -1292,8 +1293,13 @@ test.describe("room media recovery", () => {
           .toBe(true);
 
       let closed = false;
+      let allowClose!: () => void;
+      const confirmed = new Promise<void>((resolve) => {
+        allowClose = resolve;
+      });
       await host.route("**/api/v1/rooms/*", async (route) => {
         if (route.request().method() !== "DELETE") return route.continue();
+        await confirmed;
         closed = (await route.fetch()).ok();
         // Keep the HTTP result from racing ahead of the real server's close frame.
         await host
@@ -1305,6 +1311,14 @@ test.describe("room media recovery", () => {
         .getByRole("dialog")
         .getByRole("button", { name: "关闭放映室" })
         .click();
+      try {
+        await expect
+          .poll(() => videos[0]!.evaluate((v) => v.paused && v.muted))
+          .toBe(true);
+        expect(await videos[1]!.evaluate((v) => v.paused)).toBe(false);
+      } finally {
+        allowClose();
+      }
       await expect(host).toHaveURL(/\/admin$/);
       await expect(viewer).toHaveURL(origin + "/");
       await expect.poll(() => closed).toBe(true);
@@ -1312,6 +1326,83 @@ test.describe("room media recovery", () => {
         expect(await video.evaluate((v) => v.paused && v.muted)).toBe(true);
     });
   });
+
+  for (const code of ["LIVE_SOURCE_PENDING", "LIVE_DRAINING"]) {
+    test(`WHEP ${code} waits for fresh online status before retrying`, async ({
+      browser,
+    }) => {
+      await withRoom(browser, async (host, viewer) => {
+        let attempts = 0;
+        let checks = 0;
+        let release!: () => void;
+        const slowStatus = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const online = {
+          state: "online",
+          sourceType: "tab",
+          hasVideo: true,
+          hasAudio: true,
+          videoTrackCount: 1,
+          audioTrackCount: 1,
+          sourceHealth: "good",
+          sourceBitrateMbps: 5,
+          sourcePacketLossPercent: 0,
+          checkedAt: new Date().toISOString(),
+        };
+        await viewer.route("**/api/v1/rooms/*/live/status", async (route) => {
+          if (attempts > 0 && ++checks === 1) {
+            await slowStatus;
+            if (code === "LIVE_SOURCE_PENDING")
+              return route.fulfill({
+                json: {
+                  ...online,
+                  state: "offline",
+                  hasAudio: false,
+                  hasVideo: false,
+                  videoTrackCount: 0,
+                  audioTrackCount: 0,
+                },
+              });
+          }
+          return route.fulfill({ json: online });
+        });
+        await viewer.route("**/api/v1/rooms/*/credentials", async (route) => {
+          if (
+            route.request().method() !== "POST" ||
+            (route.request().postDataJSON() as { purpose?: string }).purpose !==
+              "whep"
+          )
+            return route.continue();
+          if (++attempts === 1)
+            return route.fulfill({
+              status: 409,
+              json: { error: { code, message: "source pending" } },
+            });
+          return route.fulfill({ status: 403, json: {} });
+        });
+        await host.getByRole("button", { name: "切换直播" }).click();
+        await expect(
+          viewer.getByText("直播已开始，启用声音加入"),
+        ).toBeVisible();
+        await viewer
+          .getByRole("button", { name: "启用节目声音", exact: true })
+          .click();
+        try {
+          await expect.poll(() => checks).toBe(1);
+          // Longer than the 900ms retry delay, shorter than a fresh status poll.
+          await viewer.waitForTimeout(1150);
+          expect(attempts).toBe(1);
+        } finally {
+          release();
+        }
+        await expect(viewer.getByText(/直播访问权限已失效/)).toBeVisible();
+        const deniedAt = checks;
+        await expect.poll(() => checks).toBeGreaterThan(deniedAt);
+        expect(attempts).toBe(2);
+      });
+    });
+  }
 
   for (const status of [401, 403]) {
     const stall = status === 401;

@@ -56,6 +56,7 @@ async function setup(withViewer = false) {
     });
   const obs = transport.getStablePublishCredential(seat);
   const sources = new Map<string, string>();
+  const tracks = new Map<string, unknown[]>();
   const sessions = new Set<string>();
   vi.stubGlobal(
     "fetch",
@@ -75,6 +76,7 @@ async function setup(withViewer = false) {
                   online: true,
                   available: true,
                   tracks: ["H264", "Opus"],
+                  tracks2: tracks.get(name),
                 })),
               }),
       ),
@@ -111,6 +113,7 @@ async function setup(withViewer = false) {
     issue,
     kicks,
     sources,
+    tracks,
     sessions,
     auth,
     login,
@@ -392,6 +395,98 @@ describe("room-scoped browser publishing", () => {
     await expect(h.transport.authorizeMedia(expired)).rejects.toThrow();
     await h.transport.authorizeMedia(latest);
   });
+  it("protects a connecting tab from unusable OBS, including before WHIP binds a session", async () => {
+    const h = await setup();
+    h.live();
+    const grant = await h.issue();
+    h.sources.set(h.obs.path, "obs-id");
+    h.tracks.set(h.obs.path, ["H264"]);
+    h.advance(11_000);
+    for (const bound of [false, true]) {
+      if (bound) await h.transport.authorizeMedia(grant);
+      expect(await h.transport.getLiveStatus(h.roomId)).toMatchObject({
+        state: "offline",
+        sourceType: "tab",
+        obsRejected: true,
+      });
+      await expect(
+        h.transport.issueCredential(h.seat, "whep"),
+      ).rejects.toMatchObject({ code: "LIVE_SOURCE_PENDING" });
+      expect(h.kicks()).toHaveLength(0);
+    }
+    h.sources.set(grant.path, grant.id);
+    expect(await h.transport.getLiveStatus(h.roomId)).toMatchObject({
+      state: "online",
+      sourceType: "tab",
+      obsRejected: true,
+    });
+  });
+
+  it("reports the OBS issue normally once an unused tab grant expires", async () => {
+    const h = await setup();
+    h.live();
+    await h.issue();
+    h.sources.set(h.obs.path, "obs-id");
+    h.tracks.set(h.obs.path, ["H264"]);
+    h.advance(60_001);
+    const status = await h.transport.getLiveStatus(h.roomId);
+    expect(status).toMatchObject({
+      state: "offline",
+      sourceType: "obs",
+      hasVideo: true,
+      hasAudio: false,
+    });
+    expect(status).not.toHaveProperty("obsRejected");
+    expect(h.kicks()).toHaveLength(0);
+  });
+
+  it("keeps tab readers and grants until OBS passes all track checks", async () => {
+    const h = await setup();
+    h.live();
+    const tab = await h.issue();
+    await h.transport.authorizeMedia(tab);
+    h.sources.set(tab.path, tab.id);
+    const read = await h.transport.issueCredential(h.seat, "whep");
+    const reader = { token: read.token, path: tab.path, action: "read" };
+    h.sources.set(h.obs.path, "obs-id");
+    for (const tracks of [
+      ["H265", "Opus"],
+      ["H264", "G711"],
+      ["H264", "H264", "Opus"],
+      ["H264", "Opus", "Opus"],
+      ["H264", { codec: "Opus", codecProps: { channelCount: 1 } }],
+    ]) {
+      h.tracks.set(h.obs.path, tracks);
+      const status = await h.transport.getLiveStatus(h.roomId);
+      expect(status).toMatchObject({
+        state: "online",
+        sourceType: "tab",
+        videoCodec: "H264",
+        audioCodec: "Opus",
+        obsRejected: true,
+      });
+      expect(JSON.stringify(status)).not.toContain(h.obs.path);
+      await h.transport.authorizeMedia(reader);
+      expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject({
+        path: tab.path,
+      });
+      expect(h.kicks()).toHaveLength(0);
+    }
+    h.tracks.set(h.obs.path, [
+      "H264",
+      { codec: "Opus", codecProps: { channelCount: 2 } },
+    ]);
+    const status = await h.transport.getLiveStatus(h.roomId);
+    expect(status).toMatchObject({ state: "online", sourceType: "obs" });
+    expect(status).not.toHaveProperty("obsRejected");
+    await expect(h.transport.authorizeMedia(reader)).rejects.toThrow();
+    expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject({
+      path: h.obs.path,
+    });
+    expect(h.kicks()).toHaveLength(1);
+    expect(JSON.stringify(h.kicks())).toContain(tab.id);
+  });
+
   it("withdraws a pending grant when OBS comes online before the first frame", async () => {
     const h = await setup();
     h.live();
@@ -434,6 +529,26 @@ describe("room-scoped browser publishing", () => {
     ).rejects.toThrow();
     h.advance(61000);
     await expect(h.transport.authorizeMedia(tab)).rejects.toThrow();
+  });
+
+  it("treats an unavailable source as temporary, without issuing a reader grant", async () => {
+    const h = await setup();
+    h.live();
+    const tab = await h.issue();
+    await h.transport.authorizeMedia(tab);
+    const grants = () =>
+      h.db
+        .prepare("SELECT count(*) AS n FROM token_jti WHERE kind='media'")
+        .get();
+    const before = grants();
+    await expect(
+      h.transport.issueCredential(h.seat, "whep"),
+    ).rejects.toMatchObject({ code: "LIVE_SOURCE_PENDING", statusCode: 409 });
+    expect(grants()).toEqual(before);
+    h.sources.set(tab.path, tab.id);
+    expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject({
+      path: tab.path,
+    });
   });
 
   it("routes only the registered tab after expiry and cookie rotation; OBS has priority", async () => {

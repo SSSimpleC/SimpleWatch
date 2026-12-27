@@ -4,6 +4,7 @@ import { Link, useLocation } from "react-router";
 import { ApiError, openScreenRequest, type AccountSession } from "../api.js";
 import { confirmAction } from "../components/ConfirmAction.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
+import { LocalVoiceCheck } from "../components/LocalVoiceCheck.js";
 import {
   AudioLevelControl,
   ProgramDucking,
@@ -96,7 +97,7 @@ export function SoundNavigation() {
 }
 
 /** The two contours preview the relative program / conversation settings.
- * These are not live microphone samples; this page never starts a capture. */
+ * These are not live microphone samples. Only the explicit mic check captures. */
 function MixPreview({ program, call }: { program: number; call: number }) {
   const contour = (level: number, phase: number) =>
     Array.from({ length: 105 }, (_, i) => {
@@ -311,6 +312,13 @@ export function SettingsPage() {
                 setPreferences((current) => ({ ...current, outputDeviceId }))
               }
             />
+            <VoiceSwitch
+              label="进房和开关麦提示音"
+              checked={preferences.soundCues !== false}
+              onChange={(soundCues) =>
+                setPreferences((current) => ({ ...current, soundCues }))
+              }
+            />
             <ProgramDucking
               id="settings-duck-percent"
               preferences={preferences}
@@ -385,13 +393,12 @@ export function SettingsPage() {
                 else setPreferences(edit);
               }}
             />
-            <VoiceSwitch
-              label="进房和开关麦提示音"
-              checked={preferences.soundCues !== false}
-              onChange={(soundCues) =>
-                setPreferences((current) => ({ ...current, soundCues }))
-              }
-            />
+            {!call?.away && (
+              <LocalVoiceCheck
+                accountId={account.id}
+                preferences={preferences}
+              />
+            )}
             <VoiceSwitch
               label="按键说话"
               checked={preferences.pushToTalk}

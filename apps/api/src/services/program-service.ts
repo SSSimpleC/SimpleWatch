@@ -13,6 +13,29 @@ import type { EdgeTaskService } from "./edge-task-service.js";
 
 const COMPLETION_RATIO = 0.9;
 
+// Two automatic slots, even between rooms. Keep *all* retained replicas
+// protected, but only count unfinished items with media or an active transfer.
+// An evicted unfinished item needs an explicit request; never queue it here.
+export const PROGRAM_WINDOW = `
+  WITH retained AS (
+    SELECT i.id, i.position, i.playback_state,
+           i.playback_state = 'current' OR i.media_id IS NOT NULL OR
+             COALESCE(t.state IN (
+               'queued', 'leased', 'validating', 'uploading', 'received', 'processing'
+             ), 0) AS occupies_slot
+    FROM program_queue_items i
+    LEFT JOIN edge_transfer_jobs t ON t.id = i.transfer_job_id
+    WHERE i.queue_id = @queueId AND i.playback_state IN ('current', 'incomplete')
+  ), next_items AS (
+    SELECT id FROM program_queue_items
+    WHERE queue_id = @queueId AND playback_state = 'upcoming'
+      AND position > COALESCE((
+        SELECT MAX(position) FROM retained WHERE playback_state = 'current'
+      ), -1)
+    ORDER BY position
+    LIMIT MAX(0, 2 - (SELECT COUNT(*) FROM retained WHERE occupies_slot))
+  )`;
+
 // Select the latest activation first: an older incomplete history must never
 // become resumable again after replay, completion or media replacement.
 const ITEM_HISTORY_JOIN = `
@@ -27,9 +50,30 @@ const ITEM_HISTORY_JOIN = `
 const RESUME_POSITION_MS = `CASE
   WHEN i.playback_state = 'incomplete' AND i.preparation_state = 'ready'
     AND h.completion_kind = 'incomplete' AND h.departed_at IS NOT NULL
-    AND h.completed_at IS NULL AND h.media_id = m.id AND h.duration_ms = m.duration_ms
+    AND h.completed_at IS NULL AND h.duration_ms = m.duration_ms
+    AND (h.media_id = m.id OR EXISTS (
+      SELECT 1 FROM media old
+      JOIN edge_cache_replicas r ON r.media_id = m.id
+       AND r.transfer_job_id = i.transfer_job_id AND r.catalog_version_id = i.catalog_version_id
+      WHERE old.id = h.media_id AND old.trashed_at IS NOT NULL
+        AND old.duration_ms = m.duration_ms AND old.sha256 = m.sha256
+        AND length(m.sha256) = 64 AND m.sha256 NOT GLOB '*[^0-9a-f]*'
+        AND r.state IN ('ready','protected','eligible')
+    ))
     AND h.last_position_ms > 0 AND h.last_position_ms < h.duration_ms
   THEN h.last_position_ms END`;
+
+interface PreparationTarget {
+  readonly id: string;
+  readonly catalog_version_id: string;
+  readonly position: number;
+  readonly bytes: number;
+  readonly mtime_ms: number;
+  readonly sha256: string | null;
+  readonly agent_id: string;
+  readonly local_id: string;
+  readonly catalog_item_id: string;
+}
 
 interface QueueRow {
   readonly id: string;
@@ -135,6 +179,19 @@ export class ProgramService {
           )
           .get(queue.id, versionId);
         if (duplicate) continue;
+        if (
+          this.database
+            .prepare(
+              `SELECT 1 FROM edge_transfer_jobs WHERE catalog_version_id = ?
+               AND state = 'cancel_requested' LIMIT 1`,
+            )
+            .get(versionId)
+        ) {
+          throw conflict(
+            "EDGE_TRANSFER_CANCELLING",
+            "该影片的上次传输正在取消，请稍后重新添加",
+          );
+        }
         this.database
           .prepare(
             `INSERT INTO program_queue_items(
@@ -301,7 +358,7 @@ export class ProgramService {
       });
     }
     const timestamp = this.now();
-    const result = this.database.transaction(() => {
+    this.database.transaction(() => {
       const changed = this.database
         .prepare(
           `UPDATE program_queue_items SET pinned = ?, updated_at = ?
@@ -309,22 +366,11 @@ export class ProgramService {
         )
         .run(pinned ? 1 : 0, timestamp, itemId, queueId);
       if (changed.changes !== 1) throw notFound("节目单项目不存在");
-      this.database
-        .prepare(
-          `UPDATE edge_cache_replicas
-           SET pinned = ?, state = CASE WHEN ? = 1 THEN 'protected' ELSE state END,
-               protected_reason = CASE WHEN ? = 1 THEN 'program-pin' ELSE protected_reason END,
-               row_version = row_version + 1, updated_at = ?
-           WHERE transfer_job_id = (
-             SELECT transfer_job_id FROM program_queue_items WHERE id = ?
-           )`,
-        )
-        .run(pinned ? 1 : 0, pinned ? 1 : 0, pinned ? 1 : 0, timestamp, itemId);
+      // Replica pins belong to the cache page, including legacy pins whose
+      // origin cannot be recovered. Only an explicit cache action clears one.
       this.bumpQueue(queueId, timestamp);
-      return changed.changes;
+      this.recomputeCacheProtection(queueId);
     })();
-    if (result !== 1) throw notFound("节目单项目不存在");
-    this.recomputeCacheProtection(queueId);
     return this.serializeQueue(this.requireQueue(queueId));
   }
 
@@ -347,7 +393,8 @@ export class ProgramService {
     const item = this.database
       .prepare(
         `SELECT i.id, i.queue_id, m.id AS media_id, i.display_name,
-                i.preparation_state, m.duration_ms,
+                i.preparation_state, m.duration_ms, i.playback_state,
+                h.media_id AS history_media_id,
                 h.id AS history_id, h.covered_ms, ${RESUME_POSITION_MS} AS resume_ms
          FROM program_queue_items i
          ${ITEM_HISTORY_JOIN}
@@ -361,6 +408,8 @@ export class ProgramService {
           readonly media_id: string | null;
           readonly display_name: string;
           readonly preparation_state: string;
+          readonly playback_state: string;
+          readonly history_media_id: string | null;
           readonly duration_ms: number | null;
           readonly history_id: string | null;
           readonly covered_ms: number | null;
@@ -372,9 +421,15 @@ export class ProgramService {
     const selectedId = resumeId ?? restartId;
     if (
       (resumeId !== undefined && restartId !== undefined) ||
-      (selectedId !== undefined
-        ? item?.history_id !== selectedId || item.resume_ms === null
-        : item?.resume_ms != null)
+      (selectedId !== undefined && item?.history_id !== selectedId) ||
+      (resumeId !== undefined && item?.resume_ms == null) ||
+      (restartId !== undefined && item?.playback_state !== "incomplete") ||
+      (selectedId === undefined &&
+        (item?.resume_ms != null ||
+          (item?.playback_state === "incomplete" &&
+            item.history_id &&
+            item.media_id &&
+            item.history_media_id !== item.media_id)))
     ) {
       throw conflict(
         "PROGRAM_RESUME_CONFLICT",
@@ -630,110 +685,206 @@ export class ProgramService {
     })();
   }
 
+  public prepareItem(
+    queueId: string,
+    itemId: string,
+    expectedRevision: number,
+    ownerAccountId: string,
+  ): ProgramQueue {
+    return this.database
+      .transaction(() => {
+        const queue = this.requireQueue(queueId);
+        if (queue.state !== "active")
+          throw conflict("PROGRAM_CLOSED", "节目单已结束");
+        if (queue.owner_account_id !== ownerAccountId)
+          throw notFound("节目单不存在");
+        if (queue.revision !== expectedRevision)
+          throw conflict("PROGRAM_REVISION_CONFLICT", "节目单版本已经变化", {
+            currentRevision: queue.revision,
+          });
+        const item = this.database
+          .prepare(
+            `SELECT preparation_state, playback_state, media_id FROM program_queue_items
+         WHERE queue_id = ? AND id = ? AND playback_state != 'removed'`,
+          )
+          .get(queueId, itemId) as
+          | {
+              preparation_state: string;
+              playback_state: string;
+              media_id: string | null;
+            }
+          | undefined;
+        if (!item) throw notFound("节目单项目不存在");
+        if (
+          item.preparation_state !== "evicted" ||
+          item.playback_state === "current" ||
+          item.media_id !== null
+        )
+          throw conflict(
+            "PROGRAM_ITEM_NOT_EVICTED",
+            "只能重新准备已回收的影片",
+          );
+        const timestamp = this.now();
+        const target = this.database
+          .prepare(
+            `SELECT i.id, i.catalog_version_id, i.position, v.bytes, v.mtime_ms,
+                v.sha256, c.agent_id, c.local_id, v.catalog_item_id
+         FROM program_queue_items i
+         JOIN edge_catalog_versions v ON v.id = i.catalog_version_id
+         JOIN edge_catalog_items c ON c.id = v.catalog_item_id AND c.current_version_id = v.id
+         LEFT JOIN edge_transfer_jobs old ON old.id = i.transfer_job_id
+         WHERE i.id = ? AND c.source_state = 'present' AND v.source_state = 'present'
+           AND v.sha256 IS NOT NULL AND (old.id IS NULL OR (
+             old.catalog_version_id = v.id AND old.agent_id = c.agent_id
+             AND old.declared_bytes = v.bytes AND old.expected_sha256 = v.sha256
+           ))`,
+          )
+          .get(itemId) as PreparationTarget | undefined;
+        if (!target)
+          throw conflict(
+            "EDGE_SOURCE_UNAVAILABLE",
+            "家庭原片已变化或无法核实，请刷新片库",
+          );
+        const agent = this.database
+          .prepare(
+            `SELECT 1 FROM edge_agents a JOIN edge_agent_tokens t ON t.agent_id = a.id
+         WHERE a.id = ? AND a.enabled = 1 AND a.revoked_at IS NULL
+           AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?) LIMIT 1`,
+          )
+          .get(target.agent_id, timestamp);
+        if (!agent)
+          throw conflict("EDGE_AGENT_UNAVAILABLE", "家庭端已停用或凭据已失效");
+        if (!this.prepareTransfer(target, ownerAccountId, timestamp))
+          throw conflict(
+            "EDGE_TRANSFER_UNAVAILABLE",
+            "原缓存或传输状态已变化，请刷新后重试",
+          );
+        // Record the exact item/transfer pair, including reuse of existing
+        // work. A cancellation must not reopen an unrelated automatic upload.
+        this.database
+          .prepare(
+            `INSERT INTO audit_events(
+               id, actor_kind, actor_id, action, target_id, outcome, created_at
+             )
+             SELECT ?, 'host', ?, 'program.item.prepare',
+                    id || ':' || transfer_job_id, preparation_state, ?
+             FROM program_queue_items WHERE id = ?`,
+          )
+          .run(uuidv7(), ownerAccountId, timestamp, itemId);
+        // The host explicitly requested retention. Completed and out-of-window
+        // upcoming replicas would otherwise be eligible as soon as they arrive.
+        if (item.playback_state !== "incomplete") {
+          this.database
+            .prepare("UPDATE program_queue_items SET pinned = 1 WHERE id = ?")
+            .run(itemId);
+        }
+        this.bumpQueue(queueId, timestamp);
+        this.recomputeCacheProtection(queueId);
+        return this.serializeQueue(this.requireQueue(queueId));
+      })
+      .immediate();
+  }
+
   public reconcilePrefetch(queueId: string, ownerAccountId: string): void {
-    const current = this.database
-      .prepare(
-        `SELECT position FROM program_queue_items
-         WHERE queue_id = ? AND playback_state = 'current'`,
-      )
-      .get(queueId) as { readonly position: number } | undefined;
-    const incomplete = this.database
-      .prepare(
-        `SELECT id FROM program_queue_items
-         WHERE queue_id = ? AND playback_state = 'incomplete'
-         ORDER BY finished_at DESC, position LIMIT 1`,
-      )
-      .get(queueId) as { readonly id: string } | undefined;
-    // 自动窗口永远只有两个槽位：首次为前两项；开始播放后为当前项和
-    // 下一项。若 Host 保留了未完成影片，它占用第二个槽位并暂停继续预取。
-    const prefetchLimit = current ? (incomplete ? 0 : 1) : 2;
-    if (prefetchLimit === 0) {
-      this.recomputeCacheProtection(queueId);
-      return;
-    }
     const targets = this.database
       .prepare(
-        `WITH desired_window AS (
-           SELECT id FROM program_queue_items
-           WHERE queue_id = ? AND position > ?
-             AND playback_state = 'upcoming'
-           ORDER BY position LIMIT ?
-         )
+        `${PROGRAM_WINDOW}
          SELECT i.id, i.catalog_version_id, i.position, v.bytes, v.mtime_ms,
-                v.sha256, c.agent_id, c.local_id
-         FROM desired_window desired
+                v.sha256, c.agent_id, c.local_id, v.catalog_item_id
+         FROM next_items desired
          JOIN program_queue_items i ON i.id = desired.id
          JOIN edge_catalog_versions v ON v.id = i.catalog_version_id
          JOIN edge_catalog_items c ON c.id = v.catalog_item_id
          WHERE i.preparation_state IN ('pending', 'evicted')
            AND c.source_state = 'present'
+           AND NOT EXISTS (
+             SELECT 1 FROM edge_transfer_jobs t
+             WHERE t.id = i.transfer_job_id AND t.state = 'cancelled'
+           )
          ORDER BY i.position`,
       )
-      .all(queueId, current?.position ?? -1, prefetchLimit) as Array<{
-      readonly id: string;
-      readonly catalog_version_id: string;
-      readonly position: number;
-      readonly bytes: number;
-      readonly mtime_ms: number;
-      readonly sha256: string | null;
-      readonly agent_id: string;
-      readonly local_id: string;
-    }>;
+      .all({ queueId }) as PreparationTarget[];
     const timestamp = this.now();
     for (const target of targets) {
-      const transferId = uuidv7();
-      const created = this.database.transaction(() => {
-        const existing = this.database
-          .prepare(
-            `SELECT id, state, media_id FROM edge_transfer_jobs
-             WHERE catalog_version_id = ?
-             ORDER BY created_at DESC LIMIT 1`,
-          )
-          .get(target.catalog_version_id) as
-          | {
-              readonly id: string;
-              readonly state: string;
-              readonly media_id: string | null;
-            }
-          | undefined;
-        if (existing?.state === "ready" && existing.media_id) {
-          this.database
-            .prepare(
-              `UPDATE program_queue_items
-               SET transfer_job_id = ?, media_id = ?, preparation_state = 'ready',
-                   updated_at = ? WHERE id = ?`,
-            )
-            .run(existing.id, existing.media_id, timestamp, target.id);
-          return null;
+      this.database.transaction(() =>
+        this.prepareTransfer(target, ownerAccountId, timestamp),
+      )();
+    }
+    this.recomputeCacheProtection(queueId);
+  }
+
+  private prepareTransfer(
+    target: PreparationTarget,
+    ownerAccountId: string,
+    timestamp: number,
+  ): boolean {
+    const existing = this.database
+      .prepare(
+        `SELECT t.id, t.state, t.media_id,
+              t.agent_id = @agent AND t.declared_bytes = @bytes
+                AND t.expected_sha256 IS @sha AS same_source,
+              m.id IS NOT NULL AND m.trashed_at IS NULL
+                AND m.state IN ('compatible', 'published')
+                AND r.state IN ('ready','protected','eligible')
+                AND r.source_sha256 = @sha AND NOT EXISTS (
+                  SELECT 1 FROM edge_eviction_jobs e WHERE e.cache_replica_id = r.id
+                    AND e.state IN ('queued','verifying_source','evicting')
+                ) AS usable
+       FROM edge_transfer_jobs t
+       LEFT JOIN media m ON m.id = t.media_id
+       LEFT JOIN edge_cache_replicas r ON r.media_id = m.id AND r.transfer_job_id = t.id
+         AND r.agent_id = t.agent_id AND r.catalog_version_id = t.catalog_version_id
+       WHERE t.catalog_version_id = @version AND t.state IN (
+         'ready','queued','leased','validating','uploading','received','processing','blocked_storage','cancel_requested'
+       )
+       ORDER BY CASE t.state WHEN 'ready' THEN 0 WHEN 'blocked_storage' THEN 2
+         WHEN 'cancel_requested' THEN 3 ELSE 1 END, t.created_at DESC, t.id DESC LIMIT 1`,
+      )
+      .get({
+        version: target.catalog_version_id,
+        agent: target.agent_id,
+        bytes: target.bytes,
+        sha: target.sha256,
+      }) as
+      | {
+          id: string;
+          state: string;
+          media_id: string | null;
+          same_source: number;
+          usable: number | null;
         }
-        if (
-          existing &&
-          new Set([
-            "queued",
-            "leased",
-            "validating",
-            "uploading",
-            "received",
-            "processing",
-          ]).has(existing.state)
-        ) {
-          this.database
-            .prepare(
-              `UPDATE program_queue_items
-               SET transfer_job_id = ?, preparation_state = ?, updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(
-              existing.id,
-              toPreparationState(existing.state),
-              timestamp,
-              target.id,
-            );
-          return null;
-        }
-        this.database
-          .prepare(
-            `INSERT INTO edge_transfer_jobs(
+      | undefined;
+    if (existing) {
+      if (
+        existing.same_source !== 1 ||
+        existing.state === "cancel_requested" ||
+        (existing.state === "ready" && existing.usable !== 1)
+      )
+        return false;
+      const preparation =
+        existing.state === "ready"
+          ? "ready"
+          : existing.state === "blocked_storage"
+            ? "blocked"
+            : toPreparationState(existing.state);
+      this.database
+        .prepare(
+          `UPDATE program_queue_items SET transfer_job_id = ?, media_id = ?,
+             preparation_state = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          existing.id,
+          preparation === "ready" ? existing.media_id : null,
+          preparation,
+          timestamp,
+          target.id,
+        );
+      return true;
+    }
+    const transferId = uuidv7();
+    this.database
+      .prepare(
+        `INSERT INTO edge_transfer_jobs(
                id, agent_id, catalog_version_id, owner_account_id, state,
                priority, declared_bytes, transferred_bytes, expected_sha256,
                upload_id, media_id, attempts, max_attempts, error_code,
@@ -741,90 +892,68 @@ export class ProgramService {
                ready_at, finished_at
              ) VALUES (?, ?, ?, ?, 'queued', ?, ?, 0, ?, NULL, NULL, 0, 1024,
                        NULL, NULL, NULL, ?, ?, NULL, NULL)`,
-          )
-          .run(
-            transferId,
-            target.agent_id,
-            target.catalog_version_id,
-            ownerAccountId,
-            1000 - target.position,
-            target.bytes,
-            target.sha256,
-            timestamp,
-            timestamp,
-          );
-        this.database
-          .prepare(
-            `UPDATE program_queue_items
+      )
+      .run(
+        transferId,
+        target.agent_id,
+        target.catalog_version_id,
+        ownerAccountId,
+        1000 - target.position,
+        target.bytes,
+        target.sha256,
+        timestamp,
+        timestamp,
+      );
+    this.database
+      .prepare(
+        `UPDATE program_queue_items
              SET transfer_job_id = ?, preparation_state = 'queued', updated_at = ?
              WHERE id = ?`,
-          )
-          .run(transferId, timestamp, target.id);
-        return transferId;
-      })();
-      if (created) {
-        this.taskService.enqueue(
-          target.agent_id,
-          {
-            kind: "upload",
-            edgeTransferId: created,
-            catalogItemId: this.catalogItemId(target.catalog_version_id),
-            catalogVersionId: target.catalog_version_id,
-            localId: target.local_id,
-            expectedBytes: target.bytes,
-            expectedMtimeMs: target.mtime_ms,
-            expectedSha256: target.sha256,
-          },
-          `edge-upload:${target.catalog_version_id}:${created}`,
-          1000 - target.position,
-        );
-      }
-    }
-    this.recomputeCacheProtection(queueId);
+      )
+      .run(transferId, timestamp, target.id);
+    this.taskService.enqueue(
+      target.agent_id,
+      {
+        kind: "upload",
+        edgeTransferId: transferId,
+        catalogItemId: target.catalog_item_id,
+        catalogVersionId: target.catalog_version_id,
+        localId: target.local_id,
+        expectedBytes: target.bytes,
+        expectedMtimeMs: target.mtime_ms,
+        expectedSha256: target.sha256,
+      },
+      `edge-upload:${target.catalog_version_id}:${transferId}`,
+      1000 - target.position,
+    );
+    return true;
   }
 
   public recomputeCacheProtection(queueId: string): void {
-    const windowItems = this.database
-      .prepare(
-        `WITH current_item AS (
-           SELECT id, position FROM program_queue_items
-           WHERE queue_id = ? AND playback_state = 'current' LIMIT 1
-         ), incomplete_item AS (
-           SELECT id FROM program_queue_items
-           WHERE queue_id = ? AND playback_state = 'incomplete'
-           ORDER BY finished_at DESC, position LIMIT 1
-         ), next_item AS (
-           SELECT id FROM program_queue_items
-           WHERE queue_id = ? AND playback_state = 'upcoming'
-             AND position > COALESCE((SELECT position FROM current_item), -1)
-           ORDER BY position LIMIT CASE
-             WHEN EXISTS(SELECT 1 FROM incomplete_item) THEN 0
-             WHEN EXISTS(SELECT 1 FROM current_item) THEN 1
-             ELSE 2
-           END
-         )
-         SELECT id FROM current_item
-         UNION SELECT id FROM incomplete_item
-         UNION SELECT id FROM next_item`,
-      )
-      .all(queueId, queueId, queueId) as Array<{ readonly id: string }>;
-    const windowIds = new Set(windowItems.map((item) => item.id));
     const timestamp = this.now();
+    // A removed row and a re-added item can share a transfer. A replica
+    // stays protected if any reference needs it, regardless of row order.
     const replicas = this.database
       .prepare(
-        `SELECT r.id, r.state, r.pinned, r.protected_reason,
-                i.id AS program_item_id, i.pinned AS item_pinned
+        `${PROGRAM_WINDOW}, window_items AS (
+           SELECT id FROM retained UNION ALL SELECT id FROM next_items
+         )
+         SELECT r.id, r.state, r.pinned, r.protected_reason,
+                MAX(w.id IS NOT NULL) AS in_window,
+                MAX(i.playback_state != 'removed' AND i.pinned = 1) AS item_pinned
          FROM edge_cache_replicas r
          JOIN program_queue_items i ON i.transfer_job_id = r.transfer_job_id
-         WHERE i.queue_id = ?
-           AND r.state IN ('ready', 'eligible', 'protected')`,
+         LEFT JOIN window_items w ON w.id = i.id
+         WHERE i.queue_id = @queueId
+           AND r.state IN ('ready', 'eligible', 'protected')
+         GROUP BY r.id`,
       )
-      .all(queueId) as Array<{
+      .all({ queueId }) as Array<{
       readonly id: string;
       readonly state: string;
       readonly pinned: number;
       readonly protected_reason: string | null;
-      readonly program_item_id: string;
+      readonly in_window: number;
       readonly item_pinned: number;
     }>;
     const update = this.database.prepare(
@@ -833,15 +962,17 @@ export class ProgramService {
            updated_at = ? WHERE id = ?`,
     );
     for (const replica of replicas) {
-      const manuallyPinned = replica.pinned === 1 || replica.item_pinned === 1;
-      const protectedByWindow = windowIds.has(replica.program_item_id);
-      const nextState =
-        manuallyPinned || protectedByWindow ? "protected" : "eligible";
-      const nextReason = manuallyPinned
-        ? "program-pin"
-        : protectedByWindow
-          ? "program-window"
-          : null;
+      const nextReason =
+        replica.pinned === 1
+          ? replica.item_pinned === 1
+            ? "manual-and-program-pin"
+            : "manual-pin"
+          : replica.item_pinned === 1
+            ? "program-pin"
+            : replica.in_window === 1
+              ? "program-window"
+              : null;
+      const nextState = nextReason ? "protected" : "eligible";
       if (
         replica.state !== nextState ||
         replica.protected_reason !== nextReason
@@ -1100,14 +1231,6 @@ export class ProgramService {
          WHERE id = ?`,
       )
       .run(timestamp, queueId);
-  }
-
-  private catalogItemId(versionId: string): string {
-    const row = this.database
-      .prepare("SELECT catalog_item_id FROM edge_catalog_versions WHERE id = ?")
-      .get(versionId) as { readonly catalog_item_id: string } | undefined;
-    if (!row) throw notFound("家庭片库版本不存在");
-    return row.catalog_item_id;
   }
 }
 

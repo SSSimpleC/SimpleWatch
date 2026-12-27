@@ -6,6 +6,7 @@ import {
   observePictureInPicture,
   type PictureInPictureState,
 } from "../src/pages/room/picture-in-picture.js";
+import { bindPipPlayback } from "../src/pages/room/pip-playback.js";
 
 function fixture(standard = true) {
   const doc = {
@@ -53,6 +54,57 @@ afterEach(() => {
 });
 
 describe("program video picture-in-picture", () => {
+  it.each([true, false])(
+    "only accepts explicit system play/pause for the current owner (standard: %s)",
+    async (standard) => {
+      const f = fixture(standard);
+      const handlers = new Map<string, () => void>();
+      const session = {
+        setActionHandler: (action: string, fn: (() => void) | null) => {
+          if (fn) handlers.set(action, fn);
+          else handlers.delete(action);
+        },
+      } as unknown as MediaSession;
+      const run = vi.fn();
+      const stop = bindPipPlayback(f.video, session, run);
+      expect(handlers.size).toBe(0);
+      await f.toggle();
+      const pause = handlers.get("pause")!;
+      f.source.dispatchEvent(new Event("pause"));
+      expect(run).not.toHaveBeenCalled();
+      pause();
+      expect(run).toHaveBeenCalledWith("pause");
+      await f.toggle();
+      expect(handlers.size).toBe(0);
+      await f.toggle();
+      pause();
+      expect(run).toHaveBeenCalledOnce();
+      handlers.get("play")!();
+      expect(run).toHaveBeenLastCalledWith("play");
+      f.source.isConnected = false;
+      handlers.get("pause")!();
+      expect(run).toHaveBeenCalledTimes(2);
+      stop();
+      expect(handlers.size).toBe(0);
+      f.dispose();
+    },
+  );
+  it("releases a half-configured, partially supported MediaSession", async () => {
+    const f = fixture();
+    const setter = vi.fn((action: string) => {
+      if (action === "pause") throw Error("unsupported");
+    });
+    const release = bindPipPlayback(
+      f.video,
+      { setActionHandler: setter } as unknown as MediaSession,
+      vi.fn(),
+    );
+    await f.toggle();
+    expect(setter).toHaveBeenLastCalledWith("play", null);
+    expect(f.state()?.active).toBe(true);
+    release();
+    f.dispose();
+  });
   it("prefers standard controls, reflects system changes, and detaches listeners", async () => {
     const { video, doc, source, toggle, state, render, dispose } = fixture();
     const changed = vi.fn();

@@ -132,6 +132,168 @@ describe("Program two-slot prefetch and cache protection", () => {
     );
     expect(count("edge_transfer_jobs")).toBe(2);
     expect(count("edge_agent_tasks")).toBe(2);
+
+    // No sample arrived for the second activation. Closing must not expose
+    // either retained replica, or silently prefetch episodes three and four.
+    built.roomService.closeByHost(identity);
+    expect(itemPlayback(fixture.queueId)).toEqual([
+      "incomplete",
+      "incomplete",
+      "upcoming",
+      "upcoming",
+    ]);
+    expect(automaticProtectedItemIds()).toEqual(
+      new Set(fixture.itemIds.slice(0, 2)),
+    );
+    built.programService.reconcilePrefetch(fixture.queueId, fixture.ownerId);
+    expect(count("edge_transfer_jobs")).toBe(2);
+    expect(count("edge_agent_tasks")).toBe(2);
+    createBlockedTransferForItem(
+      fixture.itemIds[2]!,
+      fixture.agentId,
+      fixture.ownerId,
+    );
+    new EdgeEvictionService(
+      built.database,
+      built.edgeTaskService,
+      join(root, "media"),
+      join(root, "trash"),
+      () => fixedNow,
+      () => 0,
+    ).reconcile();
+    expect(
+      built.database.prepare("SELECT id FROM edge_eviction_jobs").all(),
+    ).toEqual([]);
+  });
+
+  it("uses one idle slot after a completion and protects that same upcoming item", () => {
+    const { itemIds, queueId, ownerId } = seedProgram(4);
+    promoteReady(itemIds[0]!);
+    promoteReady(itemIds[1]!);
+    built.database
+      .prepare(
+        `UPDATE program_queue_items SET playback_state =
+           CASE position WHEN 0 THEN 'incomplete' ELSE 'completed' END
+         WHERE position < 2`,
+      )
+      .run();
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(itemPreparation(queueId)).toEqual([
+      "ready",
+      "ready",
+      "queued",
+      "pending",
+    ]);
+    promoteReady(itemIds[2]!);
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(automaticProtectedItemIds()).toEqual(
+      new Set([itemIds[0], itemIds[2]]),
+    );
+    expect(count("edge_transfer_jobs")).toBe(3);
+  });
+
+  it("protects every retained replica even if they exceed the automatic budget", () => {
+    const { itemIds, queueId, ownerId } = seedProgram(5);
+    itemIds.slice(0, 3).forEach((id) => promoteReady(id));
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state = 'incomplete' WHERE position < 3",
+      )
+      .run();
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(automaticProtectedItemIds()).toEqual(new Set(itemIds.slice(0, 3)));
+    expect(count("edge_transfer_jobs")).toBe(3);
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state = 'current' WHERE position = 1",
+      )
+      .run();
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(automaticProtectedItemIds()).toEqual(new Set(itemIds.slice(0, 3)));
+    expect(count("edge_transfer_jobs")).toBe(3);
+  });
+
+  it.each(["evicted", "blocked", "pending", "failed"])(
+    "does not refetch or reserve an inactive %s incomplete item",
+    (state) => {
+      const { itemIds, queueId, ownerId } = seedProgram(4);
+      built.database
+        .prepare(
+          `UPDATE edge_transfer_jobs SET state = ?
+         WHERE id = (SELECT transfer_job_id FROM program_queue_items WHERE position = 0)`,
+        )
+        .run(
+          state === "blocked"
+            ? "blocked_storage"
+            : state === "pending"
+              ? "cancelled"
+              : state,
+        );
+      built.database
+        .prepare(
+          `UPDATE program_queue_items SET playback_state = 'incomplete',
+           preparation_state = ? WHERE position = 0`,
+        )
+        .run(state);
+      promoteReady(itemIds[1]!);
+      built.database
+        .prepare(
+          "UPDATE program_queue_items SET playback_state = 'current' WHERE position = 1",
+        )
+        .run();
+      built.programService.reconcilePrefetch(queueId, ownerId);
+      expect(itemPreparation(queueId)).toEqual([
+        state,
+        "ready",
+        "queued",
+        "pending",
+      ]);
+      expect(count("edge_transfer_jobs")).toBe(3);
+    },
+  );
+
+  it("reserves a manually requested unfinished transfer until it becomes ready", () => {
+    const { itemIds, queueId, ownerId } = seedProgram(4);
+    promoteReady(itemIds[1]!);
+    built.database
+      .prepare(
+        `UPDATE program_queue_items SET playback_state =
+           CASE position WHEN 0 THEN 'incomplete' ELSE 'current' END
+         WHERE position < 2`,
+      )
+      .run();
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(itemPreparation(queueId)).toEqual([
+      "queued",
+      "ready",
+      "pending",
+      "pending",
+    ]);
+    promoteReady(itemIds[0]!);
+    built.programService.reconcilePrefetch(queueId, ownerId);
+    expect(automaticProtectedItemIds()).toEqual(new Set(itemIds.slice(0, 2)));
+    expect(count("edge_transfer_jobs")).toBe(2);
+  });
+
+  it("keeps a shared ready replica protected when a removed item is re-added", () => {
+    const { itemIds, queueId, ownerId } = seedProgram(2);
+    const { replicaId } = promoteReady(itemIds[0]!);
+    const service = built.programService;
+    const before = service.getActiveQueue()!;
+    const after = service.removeItem(queueId, itemIds[0]!, before.revision);
+    const added = service.addItems(ownerId, after.revision, [
+      before.items[0]!.catalogVersionId!,
+    ]);
+    expect(added.items[1]).toMatchObject({
+      preparationState: "ready",
+      transferId: before.items[0]!.transferId,
+    });
+    service.recomputeActiveProtection();
+    expect(replicaState(replicaId)).toMatchObject({
+      state: "protected",
+      protected_reason: "program-window",
+    });
+    expect(count("edge_transfer_jobs")).toBe(2);
   });
 
   it("automatic recovery selects only an eligible cache, never window-protected, playing or pinned replicas", async () => {
@@ -179,7 +341,7 @@ describe("Program two-slot prefetch and cache protection", () => {
     expect(replicaState(ready[2]!.replicaId)).toMatchObject({
       state: "protected",
       pinned: 1,
-      protected_reason: "program-pin",
+      protected_reason: "manual-and-program-pin",
     });
     expect(replicaState(ready[3]!.replicaId)).toMatchObject({
       state: "eligible",
@@ -228,6 +390,518 @@ describe("Program two-slot prefetch and cache protection", () => {
     ).toEqual({ state: "blocked_storage" });
   });
 });
+
+describe("Host item preparation", () => {
+  it.each(["manual", "program", "window", "playing", "recovering"])(
+    "stops an old eviction before touching a newly protected %s replica",
+    async (reason) => {
+      const { database: db, edgeEvictionService: eviction } = built;
+      const { itemIds } = seedProgram(3);
+      const id = itemIds[2]!;
+      const { replicaId, mediaId } = promoteReady(id);
+      built.programService.recomputeActiveProtection();
+      const { evictionId } = eviction.requestEviction(replicaId, 1, 1);
+      if (reason === "manual") eviction.setPinned(replicaId, 1, 1, true);
+      if (reason === "program")
+        db.prepare("UPDATE program_queue_items SET pinned=1 WHERE id=?").run(
+          id,
+        );
+      if (reason === "window")
+        db.prepare(
+          "UPDATE program_queue_items SET playback_state='completed' WHERE position=0",
+        ).run();
+      if (reason === "playing") {
+        const login = await built.authService.login(
+          "Host",
+          "host-test-password-24-characters",
+          "127.0.0.1",
+        );
+        const room = built.roomService.createAccountRoom(
+          built.authService.authenticate(login.sessionToken),
+        );
+        db.prepare(
+          "UPDATE room_state SET mode='vod', media_id=? WHERE room_id=?",
+        ).run(mediaId, room.roomId);
+      }
+      if (reason === "recovering") {
+        db.prepare(
+          "UPDATE edge_eviction_jobs SET state='evicting' WHERE id=?",
+        ).run(evictionId);
+        db.prepare(
+          "UPDATE edge_cache_replicas SET state='evicting' WHERE id=?",
+        ).run(replicaId);
+        db.prepare(
+          "UPDATE program_queue_items SET playback_state='incomplete' WHERE id=?",
+        ).run(id);
+      }
+      eviction.reconcile();
+      expect(
+        db
+          .prepare("SELECT state,error_code FROM edge_eviction_jobs WHERE id=?")
+          .get(evictionId),
+      ).toEqual({
+        state: reason === "recovering" ? "failed" : "cancelled",
+        error_code: "EDGE_CACHE_PROTECTED",
+      });
+      expect(
+        db.prepare("SELECT trashed_at FROM media WHERE id=?").get(mediaId),
+      ).toEqual({ trashed_at: null });
+      expect(
+        itemPreparation(built.programService.getActiveQueue()!.id)[2],
+      ).toBe("ready");
+    },
+  );
+  it.each(["incomplete", "upcoming", "completed"])(
+    "reopens only a cancelled manual %s preparation, without automatic restart",
+    async (playback) => {
+      const { request, headers, queue, itemId, first, account } =
+        await evictedFixture();
+      const { database: db, programService: service } = built;
+      const cancel = async (transfer: string) => {
+        const response = await built.app.inject({
+          method: "POST",
+          url: `/api/v1/admin/edge/transfers/${transfer}/cancel`,
+          headers,
+        });
+        expect(response.statusCode).toBe(204);
+      };
+      db.prepare(
+        "UPDATE program_queue_items SET playback_state=? WHERE id=?",
+      ).run(playback, itemId);
+      // Reuse an already running automatic upcoming transfer for the Host action.
+      if (playback === "upcoming") {
+        service.reconcilePrefetch(queue.id, account.account_id);
+        db.prepare(
+          "UPDATE program_queue_items SET preparation_state='evicted',transfer_job_id=? WHERE id=?",
+        ).run(first.transferId, itemId);
+      }
+      expect((await request()).statusCode).toBe(200);
+      expect(count("edge_transfer_jobs")).toBe(3);
+      const prepared = service.getActiveQueue()!;
+      const episode = prepared.items[0]!;
+      await cancel(episode.transferId!);
+      await cancel(prepared.items[1]!.transferId!);
+      const cancelled = service.getActiveQueue()!;
+      expect(cancelled.items[0]).toEqual({
+        ...episode,
+        preparationState: "evicted",
+      });
+      expect(cancelled.items[1]!.preparationState).toBe("failed");
+      const again = () =>
+        service.reconcilePrefetch(queue.id, account.account_id);
+      again();
+      again();
+      expect(service.getActiveQueue()!.items.slice(0, 2)).toEqual(
+        cancelled.items.slice(0, 2),
+      );
+      const tasks = count("edge_agent_tasks");
+      expect((await request({}, cancelled.revision)).statusCode).toBe(200);
+      expect(count("edge_agent_tasks")).toBe(tasks + 1);
+      const next = service.getActiveQueue()!.items[0]!;
+      expect(next.transferId).not.toBe(episode.transferId);
+      expect(next.watchCoverage).toEqual(episode.watchCoverage);
+      // Missing evidence or an older audit for the same item must not be trusted.
+      db.prepare("DELETE FROM audit_events WHERE target_id=?").run(
+        `${itemId}:${next.transferId}`,
+      );
+      await cancel(next.transferId!);
+      expect(service.getActiveQueue()!.items[0]!.preparationState).toBe(
+        "failed",
+      );
+    },
+  );
+
+  it("keeps replica and item pins independent, including a legacy double pin", async () => {
+    const { request, headers, queue, itemId } = await evictedFixture();
+    const { database: db, programService: service } = built;
+    db.prepare(
+      "UPDATE program_queue_items SET playback_state='completed' WHERE id=?",
+    ).run(itemId);
+    expect((await request()).statusCode).toBe(200);
+    const { replicaId } = promoteReady(itemId);
+    const revision = () => service.getActiveQueue()!.revision;
+    const pin = (pinned: boolean) =>
+      service.setItemPinned(queue.id, itemId, revision(), pinned);
+    const cachePin = async (pinned: boolean) => {
+      const state = db
+        .prepare(
+          "SELECT generation AS expectedGeneration, row_version AS expectedRowVersion FROM edge_cache_replicas WHERE id=?",
+        )
+        .get(replicaId) as {
+        expectedGeneration: number;
+        expectedRowVersion: number;
+      };
+      const response = await built.app.inject({
+        method: "PATCH",
+        url: `/api/v1/admin/edge/cache/${replicaId}`,
+        headers,
+        payload: { ...state, pinned },
+      });
+      expect(response.statusCode).toBe(204);
+    };
+    const expectPin = (manual: boolean, reason: string | null) =>
+      expect(replicaState(replicaId)).toEqual({
+        pinned: Number(manual),
+        protected_reason: reason,
+        state: reason ? "protected" : "eligible",
+      });
+    service.recomputeActiveProtection();
+    expectPin(false, "program-pin");
+    db.prepare("UPDATE edge_cache_replicas SET pinned=1 WHERE id=?").run(
+      replicaId,
+    );
+    pin(false);
+    expectPin(true, "manual-pin");
+    pin(true);
+    expectPin(true, "manual-and-program-pin");
+    await cachePin(false);
+    expectPin(false, "program-pin");
+    await cachePin(true);
+    expectPin(true, "manual-and-program-pin");
+    service.removeItem(queue.id, itemId, revision());
+    expectPin(true, "manual-pin");
+    await cachePin(false);
+    expectPin(false, null);
+  });
+
+  it("rejects an entire add request while a removed transfer is still cancelling", () => {
+    const { agentId, queueId, ownerId, itemIds } = seedProgram(2);
+    const { programService: service, database: db } = built;
+    const before = service.getActiveQueue()!;
+    db.prepare("UPDATE edge_agent_tasks SET state='leased'").run();
+    const removed = service.removeItem(queueId, itemIds[0]!, before.revision);
+    const batch = [
+      seedCatalogVersion(agentId, 3).versionId,
+      before.items[0]!.catalogVersionId!,
+    ];
+    expect(() => service.addItems(ownerId, removed.revision, batch)).toThrow(
+      "正在取消",
+    );
+    expect(service.getActiveQueue()).toEqual(removed);
+    expect(count("edge_transfer_jobs")).toBe(2);
+  });
+  it("prepares only the requested item under host, CSRF and revision checks", async () => {
+    const { request, itemId, queue, login } = await evictedFixture();
+    expect((await request({ cookie: "" })).statusCode).toBe(401);
+    const csrf = await request({ "x-csrf-token": "" });
+    expect(csrf.statusCode).toBe(401);
+    expect(csrf.body).toContain("CSRF_INVALID");
+    expect((await request({}, queue.revision + 1)).statusCode).toBe(409);
+    const role = built.database.prepare(
+      "UPDATE accounts SET role = ? WHERE id = ?",
+    );
+    role.run("viewer", login.account.id);
+    expect((await request()).statusCode).toBe(403);
+    role.run("host", login.account.id);
+    expect(count("edge_transfer_jobs")).toBe(2);
+    const result = await request();
+    expect(result.statusCode).toBe(200);
+    const updated = built.programService.getActiveQueue()!;
+    expect(result.json()).toEqual(updated);
+    expect(updated.revision).toBe(queue.revision + 1);
+    expect(updated.items[0]).toMatchObject({
+      id: itemId,
+      preparationState: "queued",
+      playbackState: "incomplete",
+      pinned: false,
+      watchCoverage: queue.items[0]!.watchCoverage,
+    });
+    expect(updated.items.slice(1)).toEqual(queue.items.slice(1));
+    expect(updated.items[0]!.transferId).not.toBe(queue.items[0]!.transferId);
+    expect((await request()).statusCode).toBe(409);
+    expect((await request({}, updated.revision)).statusCode).toBe(409);
+    expect(count("edge_transfer_jobs")).toBe(3);
+    expect(count("edge_agent_tasks")).toBe(3);
+    const task = built.database
+      .prepare(
+        "SELECT payload_json FROM edge_agent_tasks WHERE json_extract(payload_json, '$.edgeTransferId') = ?",
+      )
+      .get(updated.items[0]!.transferId) as { payload_json: string };
+    expect(JSON.parse(task.payload_json)).toMatchObject({
+      kind: "upload",
+      catalogVersionId: queue.items[0]!.catalogVersionId,
+      localId: "episode-1",
+      expectedSha256: "1".padStart(64, "0"),
+    });
+  });
+
+  it("rolls back on failed enqueue and rejects a changed source, disabled agent, removed item and inactive queue", async () => {
+    const { request, queue, itemId, agentId, first, account } =
+      await evictedFixture();
+    const { database: db, programService: service } = built;
+    db.exec(
+      "CREATE TEMP TRIGGER fail_enqueue BEFORE INSERT ON edge_agent_tasks BEGIN SELECT RAISE(ABORT, 'task unavailable'); END",
+    );
+    expect(() =>
+      service.prepareItem(queue.id, itemId, queue.revision, account.account_id),
+    ).toThrow("task unavailable");
+    expect(service.getActiveQueue()).toEqual(queue);
+    db.exec("DROP TRIGGER fail_enqueue");
+    db.prepare(
+      "UPDATE edge_transfer_jobs SET expected_sha256 = ? WHERE id = ?",
+    ).run("a".repeat(64), first.transferId);
+    expect((await request()).statusCode).toBe(409);
+    db.prepare(
+      "UPDATE edge_transfer_jobs SET expected_sha256 = ? WHERE id = ?",
+    ).run("1".padStart(64, "0"), first.transferId);
+    db.prepare(
+      "UPDATE edge_catalog_versions SET source_state = 'changed'",
+    ).run();
+    expect((await request()).statusCode).toBe(409);
+    db.prepare(
+      "UPDATE edge_catalog_versions SET source_state = 'present'",
+    ).run();
+    db.prepare("UPDATE edge_catalog_items SET source_state = 'missing'").run();
+    expect((await request()).body).toContain("EDGE_SOURCE_UNAVAILABLE");
+    db.prepare("UPDATE edge_catalog_items SET source_state = 'present'").run();
+    db.prepare("UPDATE edge_agent_tokens SET expires_at = ?").run(fixedNow);
+    expect((await request()).body).toContain("EDGE_AGENT_UNAVAILABLE");
+    db.prepare("UPDATE edge_agent_tokens SET expires_at = NULL").run();
+    db.prepare("UPDATE edge_agents SET enabled = 0 WHERE id = ?").run(agentId);
+    expect((await request()).body).toContain("EDGE_AGENT_UNAVAILABLE");
+    db.prepare(
+      "UPDATE program_queue_items SET playback_state = 'removed' WHERE id = ?",
+    ).run(itemId);
+    expect((await request()).statusCode).toBe(404);
+    db.prepare("UPDATE program_queues SET state = 'cleared'").run();
+    expect((await request()).body).toContain("PROGRAM_CLOSED");
+    expect(count("edge_transfer_jobs")).toBe(2);
+    expect(count("edge_agent_tasks")).toBe(2);
+  });
+
+  it.each(["queued", "blocked_storage", "ready"])(
+    "reuses %s for the same source and keeps completed items completed",
+    async (state) => {
+      const { request, itemId, first, queue } = await evictedFixture();
+      const db = built.database;
+      expect((await request()).statusCode).toBe(200);
+      const current = built.programService.getActiveQueue()!;
+      const transferId = current.items[0]!.transferId!;
+      const replica = state === "ready" ? promoteReady(itemId) : null;
+      db.prepare("UPDATE edge_transfer_jobs SET state = ? WHERE id = ?").run(
+        state,
+        transferId,
+      );
+      db.prepare(
+        "UPDATE program_play_history SET completion_kind='manual', completed_at=? WHERE program_item_id = ?",
+      ).run(fixedNow, itemId);
+      db.prepare(
+        "UPDATE program_queue_items SET playback_state='completed', preparation_state='evicted', media_id=NULL, transfer_job_id=? WHERE id=?",
+      ).run(first.transferId, itemId);
+      if (replica) {
+        db.prepare("UPDATE media SET trashed_at = ? WHERE id = ?").run(
+          fixedNow,
+          replica.mediaId,
+        );
+        expect((await request({}, current.revision)).statusCode).toBe(409);
+        db.prepare("UPDATE media SET trashed_at = NULL WHERE id = ?").run(
+          replica.mediaId,
+        );
+        db.prepare(
+          "UPDATE edge_cache_replicas SET state = 'evicting' WHERE id = ?",
+        ).run(replica.replicaId);
+        expect((await request({}, current.revision)).statusCode).toBe(409);
+        db.prepare(
+          "UPDATE edge_cache_replicas SET state = 'ready' WHERE id = ?",
+        ).run(replica.replicaId);
+      }
+      const result = await request({}, current.revision);
+      expect(result.statusCode).toBe(200);
+      expect(built.programService.getActiveQueue()!.items[0]).toMatchObject({
+        id: itemId,
+        transferId,
+        playbackState: "completed",
+        pinned: true,
+        watchCoverage: {
+          historyId: queue.items[0]!.watchCoverage!.historyId,
+          completionKind: "manual",
+        },
+        mediaId: replica?.mediaId ?? null,
+        preparationState: state === "blocked_storage" ? "blocked" : state,
+      });
+      expect(count("edge_transfer_jobs")).toBe(3);
+      expect(count("edge_agent_tasks")).toBe(3);
+      if (replica)
+        expect(replicaState(replica.replicaId)).toMatchObject({
+          state: "protected",
+          protected_reason: "program-pin",
+        });
+    },
+  );
+
+  it("protects manually recovered upcoming items even outside the automatic window", async () => {
+    const { request, itemId } = await evictedFixture();
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state='upcoming', position=5 WHERE id=?",
+      )
+      .run(itemId);
+    expect((await request()).statusCode).toBe(200);
+    const { replicaId } = promoteReady(itemId);
+    built.programService.recomputeActiveProtection();
+    expect(replicaState(replicaId)).toMatchObject({
+      state: "protected",
+      protected_reason: "program-pin",
+    });
+  });
+
+  it.each(["identical", "digest", "duration", "zero"])(
+    "only resumes a proven equivalent replacement: %s",
+    async (scenario) => {
+      const { login, account, request, itemId, queue, first } =
+        await evictedFixture();
+      const db = built.database;
+      const historyId = queue.items[0]!.watchCoverage!.historyId;
+      if (scenario === "zero")
+        db.prepare(
+          "UPDATE program_play_history SET last_position_ms = 0, covered_ms = 0 WHERE id = ?",
+        ).run(historyId);
+      expect((await request()).statusCode).toBe(200);
+      const { mediaId } = promoteReady(itemId);
+      if (scenario === "digest")
+        db.prepare("UPDATE media SET sha256 = ? WHERE id = ?").run(
+          "a".repeat(64),
+          mediaId,
+        );
+      if (scenario === "duration")
+        db.prepare("UPDATE media SET duration_ms = 99999 WHERE id = ?").run(
+          mediaId,
+        );
+      built.programService.recomputeActiveProtection();
+      const same = scenario === "identical";
+      expect(
+        built.programService.getActiveQueue()!.items[0]!.watchCoverage!
+          .resumePositionSec,
+      ).toBe(same ? 10 : null);
+      const { roomId } = built.roomService.createAccountRoom(account);
+      const identity = built.roomService.authenticate(
+        login.sessionToken,
+        roomId,
+      );
+      const activate = (options: {
+        resumeHistoryId?: string;
+        restartHistoryId?: string;
+      }) =>
+        built.roomService.applyCommand(identity, {
+          commandId: uuidv7(),
+          expectedRevision: 0,
+          effectiveAtServerMs: fixedNow + 750,
+          command: {
+            kind: "activate-queue-item",
+            programQueueId: queue.id,
+            programItemId: itemId,
+            ...options,
+          },
+        });
+      expect(() => activate({})).toThrow("续播记录已变化");
+      expect(() => activate({ restartHistoryId: uuidv7() })).toThrow(
+        "续播记录已变化",
+      );
+      if (!same)
+        expect(() => activate({ resumeHistoryId: historyId })).toThrow(
+          "续播记录已变化",
+        );
+      const snapshot = activate(
+        same ? { resumeHistoryId: historyId } : { restartHistoryId: historyId },
+      );
+      expect(snapshot.media?.id).toBe(mediaId);
+      expect(snapshot.transport?.positionSec).toBe(same ? 10 : 0);
+      expect(
+        built.programService.getActiveQueue()!.items[0]!.watchCoverage!
+          .coveredMs,
+      ).toBe(same ? 10000 : 0);
+      expect(
+        db
+          .prepare(
+            "SELECT media_id, completion_kind FROM program_play_history WHERE id=?",
+          )
+          .get(historyId),
+      ).toEqual({ media_id: first.mediaId, completion_kind: "incomplete" });
+    },
+  );
+});
+
+async function evictedFixture() {
+  const login = await built.authService.login(
+    "Host",
+    "host-test-password-24-characters",
+    "127.0.0.1",
+  );
+  const account = built.authService.authenticate(login.sessionToken);
+  const { queueId, itemIds, agentId } = seedProgram(4, account.account_id);
+  const itemId = itemIds[0]!;
+  const first = promoteReady(itemId);
+  const { roomId } = built.roomService.createAccountRoom(account);
+  const identity = built.roomService.authenticate(login.sessionToken, roomId);
+  const snapshot = built.roomService.applyCommand(identity, {
+    commandId: uuidv7(),
+    expectedRevision: 0,
+    effectiveAtServerMs: fixedNow + 750,
+    command: {
+      kind: "activate-queue-item",
+      programQueueId: queueId,
+      programItemId: itemId,
+    },
+  });
+  for (const sequence of [0, 1]) {
+    built.programService.recordProgress(roomId, {
+      programQueueId: queueId,
+      programItemId: itemId,
+      mediaId: first.mediaId,
+      roomRevision: snapshot.revision,
+      sequence,
+      positionSec: sequence * 10,
+      playing: true,
+      rate: 1,
+      sampledAtClientMs: sequence * 10_000,
+    });
+  }
+  built.roomService.closeByHost(identity);
+  built.database
+    .prepare("UPDATE media SET trashed_at = ? WHERE id = ?")
+    .run(fixedNow, first.mediaId);
+  built.database
+    .prepare(
+      "UPDATE edge_cache_replicas SET media_id = NULL, state = 'evicted' WHERE id = ?",
+    )
+    .run(first.replicaId);
+  built.database
+    .prepare(
+      "UPDATE edge_transfer_jobs SET media_id = NULL, state = 'evicted' WHERE id = ?",
+    )
+    .run(first.transferId);
+  built.database
+    .prepare(
+      "UPDATE program_queue_items SET media_id = NULL, preparation_state = 'evicted' WHERE id = ?",
+    )
+    .run(itemId);
+  const queue = built.programService.getActiveQueue()!;
+  const hostHeaders = {
+    cookie: `__Host-sw_session=${login.sessionToken}`,
+    origin,
+    "x-csrf-token": login.csrfToken,
+  };
+  const request = (
+    headers: Record<string, string> = {},
+    expectedRevision = queue.revision,
+  ) =>
+    built.app.inject({
+      method: "POST",
+      url: `/api/v1/admin/program/${queueId}/items/${itemId}/prepare`,
+      headers: { ...hostHeaders, ...headers },
+      payload: { expectedRevision },
+    });
+  return {
+    login,
+    account,
+    first,
+    queue,
+    itemId,
+    agentId,
+    request,
+    headers: hostHeaders,
+  };
+}
 
 function seedProgram(count: number, ownerId = hostId()) {
   const agent = built.edgeAuthService.enroll({

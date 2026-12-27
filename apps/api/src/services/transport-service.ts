@@ -61,6 +61,7 @@ export class TransportService {
   private tabAdmission: {
     path: string;
     jtiHash: string;
+    replaceAfter: number;
     until: number;
     sessionId?: string;
   } | null = null;
@@ -165,7 +166,7 @@ export class TransportService {
         throw conflict("LIVE_DRAINING", "上一场推流正在断开，请稍后重试");
       throw forbidden("直播尚未开启");
     }
-    const path = await this.readerPath(identity.roomId);
+    const path = await this.readerPath(identity.roomId, leaseIdentity);
     return this.issueMediaToken(
       identity,
       "read",
@@ -240,7 +241,7 @@ export class TransportService {
       throw conflict("PUBLISH_BUSY", "已有直播来源或无法确认来源状态");
     if (current().path !== seat.path) throw forbidden("主持席位已变化");
     const prior = this.tabAdmission;
-    if (prior?.path === seat.path && prior.until > this.now()) {
+    if (prior?.path === seat.path && prior.replaceAfter > this.now()) {
       // A share can be stopped before the first status poll. Only let a
       // confirmed absence bypass the short connection reservation.
       if (
@@ -252,10 +253,15 @@ export class TransportService {
         throw conflict("PUBLISH_BUSY", "已有网页正在连接，请稍后重试");
     }
     const jti = createOpaqueToken(24);
+    const now = this.now();
+    const grantMs = 60_000;
     const reservation = {
       path: seat.path,
       jtiHash: hashToken(jti),
-      until: this.now() + 10_000,
+      // Another tab can replace a stalled grant after 10s. Until replaced,
+      // a slow WHIP negotiation still holds a valid grant for its full TTL.
+      replaceAfter: now + 10_000,
+      until: now + grantMs,
     };
     this.tabAdmission = reservation;
     try {
@@ -263,7 +269,7 @@ export class TransportService {
         identity,
         "publish",
         seat.path,
-        60_000,
+        grantMs,
         "whip",
         jti,
       );
@@ -299,11 +305,17 @@ export class TransportService {
     }
   }
 
-  private async readerPath(roomId: string) {
+  private async readerPath(roomId: string, leaseIdentity: string) {
     const obs = this.getLivePath(roomId);
     const seat = this.tabSeat(roomId);
     if (!seat) throw forbidden("直播尚未开启或上一场仍在清理");
+    // A WHIP grant can precede the first session row. Don't route readers
+    // straight to OBS while that tab is still negotiating.
+    const connecting =
+      this.tabAdmission?.path === seat.path &&
+      this.tabAdmission.until > this.now();
     if (
+      !connecting &&
       !this.database
         .prepare(
           "SELECT 1 FROM media_transport_sessions WHERE room_id = ? AND path = ? AND action = 'publish' AND closed_at IS NULL LIMIT 1",
@@ -312,8 +324,15 @@ export class TransportService {
     )
       return obs;
     const status = await this.getLiveStatus(roomId);
-    if (status.state !== "online" || this.tabSeat(roomId)?.path !== seat.path)
-      throw forbidden("当前直播来源不可用");
+    if (
+      this.tabSeat(roomId)?.path !== seat.path ||
+      !isRtcIdentityActive(this.database, roomId, leaseIdentity, this.now())
+    )
+      throw forbidden("当前直播场次或观看席位已失效");
+    // Status reads can race a tab capture ending or an OBS hand-off. There
+    // is no grant to issue until we can verify an actual on-air publisher.
+    if (status.state !== "online")
+      throw conflict("LIVE_SOURCE_PENDING", "等待直播信号恢复");
     return status.sourceType === "tab" ? seat.path : obs;
   }
 
@@ -449,9 +468,23 @@ export class TransportService {
           );
         });
       let item = active(obs);
+      let tracks = liveTracks(item?.tracks2 ?? item?.tracks ?? []);
+      let obsRejected = false;
       if (tab && this.tabSeat(roomId)?.path === tab) {
         const admission =
           this.tabAdmission?.path === tab ? this.tabAdmission : null;
+        const candidate = active(tab);
+        // A visible path is not necessarily playable. Check the same track
+        // contract as WHEP before retiring a working or connecting tab.
+        if (
+          item &&
+          !playableTracks(tracks) &&
+          (candidate || (admission && admission.until > this.now()))
+        ) {
+          this.liveMetricSamples.delete(obs);
+          obsRejected = true;
+          item = undefined;
+        }
         // Do not depend on the host tab being foregrounded or even responsive.
         // Also invalidate grants that are still connecting when OBS takes over.
         if (item && admission) {
@@ -464,7 +497,6 @@ export class TransportService {
               true,
             );
         }
-        const candidate = active(tab);
         const source = candidate?.source as { id?: unknown } | undefined;
         if (candidate) {
           if (
@@ -474,6 +506,7 @@ export class TransportService {
             if (admission?.sessionId === source.id) this.tabAdmission = null;
             path = tab;
             item = candidate;
+            tracks = liveTracks(item.tracks2 ?? item.tracks ?? []);
           } else if (!item) {
             // Never issue a competing grant until an unrecognised or retired
             // publisher has actually disappeared from MediaMTX.
@@ -487,8 +520,9 @@ export class TransportService {
           }
         }
       }
-      const source =
-        tab && item
+      const source = obsRejected
+        ? { sourceType: "tab" as const, obsRejected: true }
+        : tab && item
           ? { sourceType: path === tab ? ("tab" as const) : ("obs" as const) }
           : {};
       const online = item?.online ?? item?.available ?? item?.ready;
@@ -496,22 +530,13 @@ export class TransportService {
         this.liveMetricSamples.delete(path);
         return {
           state: "offline",
+          ...source,
           ...liveTracks([]),
           ...unknownSourceQuality(),
           checkedAt,
         };
       }
-      const tracks = liveTracks(item.tracks2 ?? item.tracks ?? []);
-      // An explicit mono feed cannot be repaired by the receive SDP. Keep
-      // legacy publishers without channel metadata distinct from known mono.
-      if (
-        tracks.videoCodec !== "H264" ||
-        tracks.audioCodec !== "Opus" ||
-        tracks.videoTrackCount !== 1 ||
-        tracks.audioTrackCount !== 1 ||
-        (tracks.audioChannelCount !== undefined &&
-          tracks.audioChannelCount !== 2)
-      ) {
+      if (!playableTracks(tracks)) {
         this.liveMetricSamples.delete(path);
         return {
           state: "offline",
@@ -798,6 +823,7 @@ export class TransportService {
         if (input.id) {
           admission.sessionId = input.id;
           admission.until = this.now() + 30_000;
+          admission.replaceAfter = admission.until;
         }
       }
     }
@@ -1030,6 +1056,18 @@ interface LivePath {
 }
 
 type LiveStatus = z.infer<typeof liveStatusSchema>;
+
+function playableTracks(tracks: ReturnType<typeof liveTracks>): boolean {
+  // An explicit mono feed cannot be repaired by the receive SDP. Keep
+  // legacy publishers without channel metadata distinct from known mono.
+  return (
+    tracks.videoCodec === "H264" &&
+    tracks.audioCodec === "Opus" &&
+    tracks.videoTrackCount === 1 &&
+    tracks.audioTrackCount === 1 &&
+    (tracks.audioChannelCount === undefined || tracks.audioChannelCount === 2)
+  );
+}
 
 function liveTracks(tracks: unknown[]) {
   const video: string[] = [];

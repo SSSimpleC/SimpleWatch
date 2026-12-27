@@ -621,6 +621,12 @@ describe("Edge failure fencing and lifecycle", () => {
 
   it("returns a successfully verified cache to eligible before queuing eviction", async () => {
     const fixture = provisionVerifyingEviction();
+    // Only a non-window item can still be eligible after source verification.
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state = 'completed' WHERE id = ?",
+      )
+      .run(fixture.programItemId);
     const claimed = await claim(fixture.authorization);
     const completed = await complete(
       fixture.authorization,
@@ -661,6 +667,33 @@ describe("Edge failure fencing and lifecycle", () => {
         .prepare("SELECT state, media_id FROM edge_cache_replicas WHERE id = ?")
         .get(fixture.replicaId),
     ).toEqual({ state: "evicted", media_id: null });
+  });
+
+  it("rejects a verified eviction if the replica is needed in the active window", async () => {
+    const fixture = provisionVerifyingEviction();
+    const claimed = await claim(fixture.authorization);
+    const verified = await complete(
+      fixture.authorization,
+      claimed,
+      sourceProof("test"),
+    );
+    expect(verified.statusCode).toBe(204);
+    built.edgeEvictionService.reconcile();
+    expect(
+      built.database
+        .prepare(
+          "SELECT state, error_code FROM edge_eviction_jobs WHERE id = ?",
+        )
+        .get(fixture.evictionId),
+    ).toEqual({ state: "cancelled", error_code: "EDGE_CACHE_PROTECTED" });
+    built.programService.recomputeActiveProtection();
+    expect(
+      built.database
+        .prepare(
+          "SELECT state, protected_reason FROM edge_cache_replicas WHERE id = ?",
+        )
+        .get(fixture.replicaId),
+    ).toEqual({ state: "protected", protected_reason: "program-window" });
   });
 
   it("terminalizes an exhausted source-verification lease instead of stranding eviction", async () => {

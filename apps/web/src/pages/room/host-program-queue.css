@@ -1,0 +1,65 @@
+.room-shell .queue-feedback {
+  display: block;
+  color: var(--accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.room-shell .queue-feedback.error {
+  color: var(--warning, #ffcc87);
+}
+
+.room-shell .room-program-card[data-up-next] {
+  border-color: var(--room-rim);
+}
+
+.room-shell .room-program-card[data-up-next] .room-program-copy strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-family: var(--display);
+}
+
+.room-shell .room-program-card[data-up-next] .room-program-action:enabled {
+  background: var(--accent);
+  color: var(--room-reverse);
+  font-weight: 600;
+}
+
+.room-shell
+  .room-program-card[data-up-next]
+  .room-program-action:focus-visible {
+  outline: 2px solid var(--paper);
+  outline-offset: 3px;
+}
+
+@media (max-width: 540px) {
+  .room-shell .room-program-queue .room-program-card {
+    grid-template-columns: 35px minmax(0, 1fr);
+    align-items: start;
+    gap: 6px 10px;
+  }
+
+  .room-shell .room-program-card .room-program-copy strong {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .room-shell .room-program-queue .room-episode-actions {
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+  }
+  .room-shell .room-episode-actions .room-restart {
+    padding-inline: 8px;
+  }
+  .room-shell .room-episode-actions .room-program-action:not(:only-child) {
+    font-variant-numeric: tabular-nums;
+  }
+  .room-shell .room-program-card[data-info-only] .room-episode-actions {
+    display: none;
+  }
+}

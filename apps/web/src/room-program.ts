@@ -77,20 +77,51 @@ export function currentProgramItem(
   );
 }
 
+/** Resolve the first unfinished successor in programme order, never in
+ * search-result order or by whichever upload happened to finish first. */
+export function nextProgramItem(
+  queue: ProgramQueue | null | undefined,
+  playingItemId: string | null,
+): ProgramQueueItem | undefined {
+  if (
+    !queue ||
+    queue.state !== "active" ||
+    !playingItemId ||
+    playingItemId !== queue.currentItemId
+  )
+    return;
+  const current = queue.items.find(
+    (item) => item.id === playingItemId && item.playbackState === "current",
+  );
+  if (!current) return;
+  return queue.items.find(
+    (item) =>
+      item.position > current.position &&
+      (item.playbackState === "upcoming" ||
+        item.playbackState === "incomplete"),
+  );
+}
+
 export function programRelayStatus(
   item: ProgramQueueItem,
   transfers: readonly EdgeTransfer[],
 ): ProgramRelayStatus {
   if (item.preparationState === "ready") {
+    if (!item.mediaId)
+      return { label: "等待媒体同步", tone: "waiting", eta: null };
     return { label: "云端已就绪", eta: "可立即切换", tone: "ready" };
   }
   const transfer = transfers.find(
     (candidate) =>
+      candidate.id === item.transferId &&
       item.catalogVersionId !== null &&
       candidate.catalogVersionId === item.catalogVersionId,
   );
   const eta =
-    transfer?.etaSeconds === null || transfer?.etaSeconds === undefined
+    item.preparationState !== "uploading" ||
+    transfer?.state !== "uploading" ||
+    transfer.etaSeconds === null ||
+    transfer.etaSeconds === undefined
       ? null
       : `约 ${formatEta(transfer.etaSeconds)}可用`;
   const states: Record<

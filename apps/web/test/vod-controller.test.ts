@@ -622,6 +622,71 @@ describe("VOD playback controller", () => {
     expect(f.seek).toHaveBeenCalledTimes(1);
   });
 
+  it("stops hidden playback only at the pause anchor, deferring realignment and resume", () => {
+    const f = fixture();
+    f.controller.acceptSnapshot(f.snapshot(1, 0, "playing"));
+    f.finish(0.04);
+    f.controller.setVisible(false);
+    const pause = f.snapshot(2, 20, "paused", 750, "pause");
+    f.controller.acceptSnapshot(pause);
+    f.advance(749);
+    expect(f.media.paused).toBe(false);
+    expect(f.pause).not.toHaveBeenCalled();
+    f.advance(1);
+    expect(f.media.paused).toBe(true);
+    f.controller.acceptSnapshot(pause);
+    f.advance(6_000);
+    expect(f.pause).toHaveBeenCalledTimes(1);
+    f.controller.acceptSnapshot(f.snapshot(3, 20, "playing"));
+    f.controller.userPlay();
+    expect(f.play).toHaveBeenCalledTimes(1);
+    expect(f.seek).not.toHaveBeenCalled();
+    expect(f.setPlaybackRate).not.toHaveBeenCalled();
+    f.controller.setVisible(true);
+    expect(f.play).toHaveBeenCalledTimes(2);
+    expect(f.seek).toHaveBeenCalledExactlyOnceWith(20);
+  });
+
+  it("cancels an outstanding play on an immediately effective hidden pause", async () => {
+    const f = fixture();
+    let reject!: (reason: unknown) => void;
+    f.play.mockImplementationOnce(() => {
+      f.media.paused = false;
+      return new Promise<void>((_, fail) => {
+        reject = fail;
+      });
+    });
+    f.controller.acceptSnapshot(f.snapshot(1, 0, "playing"));
+    f.controller.setVisible(false);
+    f.controller.acceptSnapshot(f.snapshot(2, 0, "paused"));
+    expect(f.media.paused).toBe(true);
+    f.controller.acceptSnapshot(f.snapshot(3, 0, "playing"));
+    reject(new DOMException("cancelled", "NotAllowedError"));
+    await Promise.resolve();
+    expect(f.play).toHaveBeenCalledTimes(1);
+    f.controller.setVisible(true);
+    expect(f.play).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a hidden pause from a replaced film and waits for actual EOF", () => {
+    const f = fixture();
+    f.controller.acceptSnapshot(f.snapshot(1, 0, "playing"));
+    f.controller.setVisible(false);
+    f.controller.acceptSnapshot(f.snapshot(2, 1, "paused", 1_000, "pause"));
+    f.controller.acceptSnapshot({
+      ...f.snapshot(3, 299, "playing"),
+      mediaId: "replacement",
+    });
+    f.media.currentTime = 299.5;
+    f.advance(1_000);
+    expect(f.pause).not.toHaveBeenCalled();
+    f.media.currentTime = f.media.duration;
+    f.controller.tick();
+    expect(f.pause).toHaveBeenCalledTimes(1);
+    expect(f.seek).not.toHaveBeenCalled();
+    expect(f.play).toHaveBeenCalledTimes(1);
+  });
+
   it("waits for a slow seek frame before predicting one bounded alignment", () => {
     const f = fixture();
     f.controller.acceptSnapshot(f.snapshot(1, 20, "playing", 0, "seek"));

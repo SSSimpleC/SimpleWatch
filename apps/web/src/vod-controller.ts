@@ -274,10 +274,9 @@ export class VodPlaybackController {
     this.blockedAtMs = null;
     if (!this.enabled && this.active) this.beginIntent(false);
     this.enabled = true;
-    if (!this.active) {
-      // Enabling sound is not permission to play an unknown/old position before
-      // the first authoritative anchor becomes effective. tick will apply a due
-      // snapshot; a future one remains pending with no premature media effects.
+    if (!this.active || !this.visible) {
+      // A gesture cannot start hidden playback or play an unknown position
+      // before the first authoritative anchor becomes effective.
       this.tick();
       return;
     }
@@ -430,6 +429,9 @@ export class VodPlaybackController {
       : active.transport;
     const drift = target - media.currentTime;
     if (!this.visible) {
+      // Audio can outlive a hidden tab's frame callbacks. Honor a due pause
+      // (including EOF), but defer playback and frame alignment until visible.
+      if (transport.state === "paused") this.pauseIfPlaying(media);
       this.resetProgress();
       this.publish("buffering", target, drift);
       return;
@@ -806,16 +808,19 @@ export class VodPlaybackController {
     }
   }
 
+  private pauseIfPlaying(media: VodMediaState): void {
+    if (media.paused || this.pausedPrime) return;
+    this.playRequestId += 1;
+    this.playPending = false;
+    this.options.media.pause();
+  }
+
   private applyTransport(
     media: VodMediaState,
     transport: TransportAnchor,
   ): void {
     if (transport.state === "paused") {
-      if (!media.paused && !this.pausedPrime) {
-        this.playRequestId += 1;
-        this.playPending = false;
-        this.options.media.pause();
-      }
+      this.pauseIfPlaying(media);
       this.restoreRate(media, transport.rate);
     } else if (media.paused && !this.playPending) this.requestPlay();
   }

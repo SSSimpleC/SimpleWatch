@@ -195,6 +195,55 @@
   font-weight: 620;
   letter-spacing: -0.025em;
 }
+.voice-check,
+.voice-check__label,
+.voice-check__tools,
+.voice-check button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.voice-check {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 10px 12px 10px 15px;
+  border: 1px solid #a9d6ff24;
+  background: #84bcff0a;
+  border-radius: 20px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.voice-check__label {
+  min-width: 0;
+  min-height: 28px;
+}
+.voice-check__label svg {
+  color: #aad1ff;
+  flex-shrink: 0;
+}
+.voice-check__tools {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.voice-check button {
+  padding: 8px 13px;
+  border-radius: 22px;
+  min-height: 44px;
+  justify-content: center;
+}
+.voice-check button:first-child {
+  color: var(--accent);
+}
+.voice-check[data-step="recording"] button,
+.voice-check[data-step="playing"] button,
+.voice-check[data-step="error"] .voice-check__label {
+  color: #ffbbad;
+}
+.voice-check small {
+  flex-basis: 100%;
+  font-size: 14px;
+}
 .sound-preview {
   width: 100%;
   height: clamp(60px, 6.9vw, 90px);
@@ -264,6 +313,15 @@
   margin-top: auto;
   padding-top: 13px;
   border-top: 1px solid var(--line);
+}
+.sound-channel > .voice-panel__check + .voice-panel__check {
+  margin-top: 0;
+}
+@media (min-width: 721px) {
+  .sound-channel--listen .sound-channel__faders {
+    gap: 20px;
+    margin-block: auto;
+  }
 }
 .sound-tools {
   display: grid;

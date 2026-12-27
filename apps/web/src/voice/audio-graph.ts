@@ -238,6 +238,30 @@ export class VoiceAudioGraph {
     return this.outputDevice.select(deviceId);
   }
 
+  /** Standalone settings preview only. Never bypass a selected device or
+   * route the recording into a published microphone track. */
+  playLocalCheck(
+    buffer: AudioBuffer,
+    finished: () => void,
+  ): AudioBufferSourceNode {
+    if (
+      this.disposed ||
+      this.masterMuted ||
+      !this.outputDevice.audible ||
+      this.context.state !== "running"
+    )
+      throw new Error("当前收听设备未就绪");
+    const node = this.context.createBufferSource();
+    node.buffer = buffer;
+    node.connect(this.master);
+    node.onended = () => {
+      node.disconnect();
+      finished();
+    };
+    node.start();
+    return node;
+  }
+
   private syncOutputGate(immediate = false): void {
     if (this.masterMuted || !this.outputDevice.audible) this.cues.clear();
     setVoiceGain(
@@ -329,13 +353,17 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     this.volume = volume;
   }
 
-  async init(options: AudioProcessorOptions): Promise<void> {
+  init(options: AudioProcessorOptions): Promise<void> {
+    return this.startInput(options.audioContext, options.track);
+  }
+
+  async startInput(
+    context: AudioContext,
+    raw: MediaStreamTrack,
+  ): Promise<void> {
     await this.destroy();
-    const context = options.audioContext;
     this.context = context;
-    this.source = context.createMediaStreamSource(
-      new MediaStream([options.track]),
-    );
+    this.source = context.createMediaStreamSource(new MediaStream([raw]));
     this.gain = context.createGain();
     this.analyser = makeAnalyser(context);
     this.compressor = context.createDynamicsCompressor();

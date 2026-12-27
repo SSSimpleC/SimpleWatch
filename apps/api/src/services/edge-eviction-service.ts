@@ -14,6 +14,7 @@ import { v7 as uuidv7 } from "uuid";
 import type { AppDatabase } from "../database.js";
 import { conflict, notFound } from "../errors.js";
 import type { EdgeTaskService } from "./edge-task-service.js";
+import { PROGRAM_WINDOW } from "./program-service.js";
 
 const SOURCE_PROOF_FRESH_MS = 60 * 60 * 1000;
 const STORAGE_SAFETY_FLOOR_BYTES = 12 * 1024 * 1024 * 1024;
@@ -325,25 +326,68 @@ export class EdgeEvictionService {
   }
 
   private process(evictionId: string): void {
+    // Source verification can finish after a pin, room or window change
+    // and set the old replica ledger back to eligible. Check live bindings
+    // again before touching the directory, including on crash recovery.
+    const queue = this.database
+      .prepare("SELECT id FROM program_queues WHERE state = 'active'")
+      .get() as { id: string } | undefined;
     const row = this.database
       .prepare(
-        `SELECT e.id, e.cache_replica_id, e.expected_generation,
+        `${PROGRAM_WINDOW}
+         SELECT e.id, e.cache_replica_id, e.expected_generation,
                 e.expected_row_version, e.state, e.quarantine_storage_key,
                 r.media_id, r.state AS replica_state, r.pinned,
                 r.generation, r.row_version, r.source_sha256,
                 r.source_verified_at, v.sha256 AS catalog_sha,
-                v.source_state, m.storage_key
+                v.source_state, m.storage_key,
+                EXISTS (
+                  SELECT 1 FROM program_queue_items i
+                  WHERE i.queue_id = @queueId AND i.playback_state != 'removed'
+                    AND (i.transfer_job_id = r.transfer_job_id OR i.media_id = r.media_id)
+                    AND (i.pinned = 1 OR i.id IN (SELECT id FROM retained)
+                         OR i.id IN (SELECT id FROM next_items))
+                ) OR EXISTS (
+                  SELECT 1 FROM room_state s
+                  JOIN rooms room ON room.id = s.room_id AND room.status = 'active'
+                  WHERE s.media_id = r.media_id
+                ) AS in_use
          FROM edge_eviction_jobs e
          JOIN edge_cache_replicas r ON r.id = e.cache_replica_id
          JOIN edge_catalog_versions v ON v.id = r.catalog_version_id
          JOIN media m ON m.id = r.media_id
-         WHERE e.id = ?`,
+         WHERE e.id = @evictionId`,
       )
-      .get(evictionId) as Record<string, string | number | null> | undefined;
+      .get({ evictionId, queueId: queue?.id ?? null }) as
+      | Record<string, string | number | null>
+      | undefined;
     if (!row) return;
     const timestamp = this.now();
     if (
       row.pinned === 1 ||
+      row.replica_state === "protected" ||
+      row.in_use === 1
+    ) {
+      if (row.state === "queued") {
+        this.database
+          .prepare(
+            `UPDATE edge_eviction_jobs SET state = 'cancelled',
+                    error_code = 'EDGE_CACHE_PROTECTED', updated_at = ?, completed_at = ?
+             WHERE id = ? AND state = 'queued'`,
+          )
+          .run(timestamp, timestamp, evictionId);
+      } else {
+        this.fail(
+          evictionId,
+          String(row.cache_replica_id),
+          "EDGE_CACHE_PROTECTED",
+          "隔离中的缓存已受保护，需检查后再恢复",
+          timestamp,
+        );
+      }
+      return;
+    }
+    if (
       row.source_state !== "present" ||
       !row.source_sha256 ||
       row.source_sha256 !== row.catalog_sha ||

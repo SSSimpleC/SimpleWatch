@@ -80,10 +80,18 @@ describe("additive player protocol contracts", () => {
     const valid = report({
       frames: [sample, { rtp: 0xffff_ffff, atMs: Number.MAX_SAFE_INTEGER }],
       clockRttMs: 1000,
+      receivedFps: 1000,
+      minimumBufferMs: 60_000,
     });
     expect(playbackStatusSchema.parse(valid)).toEqual(valid);
     for (const invalid of [
       { frames: [sample] },
+      { receivedFps: -1 },
+      { receivedFps: 1001 },
+      { receivedFps: NaN },
+      { minimumBufferMs: Infinity },
+      { minimumBufferMs: -1 },
+      { minimumBufferMs: 60_001 },
       { clockRttMs: 0 },
       { frames: [], clockRttMs: 0 },
       { frames: Array(25).fill(sample), clockRttMs: 1 },

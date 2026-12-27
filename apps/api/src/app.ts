@@ -392,7 +392,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
             "Cache-Control",
             "public, max-age=31536000, immutable",
           );
-        else if (/[/\\]voice[/\\](?:focus|isolate)-v\d+\.js$/.test(path))
+        else if (/[/\\]voice[/\\](?:focus|isolate|check)-v\d+\.js$/.test(path))
           response.header("Cache-Control", "no-cache");
       },
     });

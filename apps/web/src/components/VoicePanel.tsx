@@ -1043,7 +1043,7 @@ export function AudioLevelControl({
   );
 }
 
-function AudioMeter({
+export function AudioMeter({
   level,
   label,
   overloaded = false,
@@ -1117,7 +1117,7 @@ export function SystemAudioHelp() {
         </p>
         <p>
           <strong>监听与增益</strong>{" "}
-          不在本机回放自己的麦克风。增益只改变发送音量；即使设为
+          通话中不实时返听自己的麦克风。增益只改变发送音量；即使设为
           0%，也要关麦才能停止采集。放大声音也会放大噪声。
         </p>
         <p>

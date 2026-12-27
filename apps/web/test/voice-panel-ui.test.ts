@@ -106,7 +106,7 @@ describe("voice mixer UI contract", () => {
     expect(html).not.toContain(">此成员的音量仅保留在本次房间");
     expect(html).not.toContain("本机收听 ·");
     expect(html).not.toContain("仅影响你的收听");
-    expect(html).toContain("不在本机回放自己的麦克风");
+    expect(html).toContain("通话中不实时返听自己的麦克风");
   });
 
   it("uses the captured real device gain rather than a different default-device gain", () => {

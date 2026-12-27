@@ -16,6 +16,7 @@ export function livePlaybackFields(
   ageMs: number,
   visible: boolean,
   freezes: number | null,
+  livePipeline = false,
 ): Pick<PlaybackStatus, "fps" | "liveStats"> {
   if (!visible || !stats || !(ageMs >= 0 && ageMs <= 3500))
     return { fps: null };
@@ -27,6 +28,10 @@ export function livePlaybackFields(
       jitterBufferMs: bounded(stats.jitterBufferMs, 60_000),
       packetLossPercent: bounded(stats.packetLossPercent, 100),
       decodedFps: bounded(stats.decodedFramesPerSecond, 1000),
+      ...(livePipeline && {
+        receivedFps: bounded(stats.receivedFramesPerSecond, 1000),
+        minimumBufferMs: bounded(stats.minimumBufferMs, 60_000),
+      }),
       freezes: Number.isInteger(freezes) ? bounded(freezes, 1000) : null,
     },
   };
@@ -53,20 +58,107 @@ export function currentListeners(
   );
 }
 
-export function listenerCondition({ report, liveStats }: Listener) {
+function pipelineReading({ report, liveStats, livePipeline }: Listener) {
+  if (report.state !== "playing" || !liveStats) return null;
+  const { decodedFps, packetLossPercent, jitterBufferMs } = liveStats;
+  const received = livePipeline?.receivedFps;
+  const minimum = livePipeline?.minimumBufferMs;
+  if (packetLossPercent != null && packetLossPercent > 1) return "下行丢包";
+  if (jitterBufferMs != null && jitterBufferMs >= 500)
+    return minimum != null && minimum < 250 && jitterBufferMs - minimum >= 350
+      ? "缓冲积压"
+      : "缓冲偏高";
+  if (report.fps == null || decodedFps == null) return null;
+  if (decodedFps >= 12 && report.fps < decodedFps * 0.75) return "呈现偏慢";
+  if (received == null) return null;
+  if (received >= 12 && decodedFps < received * 0.75) return "解码偏慢";
+  if (
+    received > 0 &&
+    received < 18 &&
+    decodedFps > 0 &&
+    decodedFps < 18 &&
+    report.fps > 0 &&
+    report.fps < 18 &&
+    (liveStats.bitrateMbps ?? 0) > 0
+  )
+    return "接收低帧";
+  return null;
+}
+
+type Trend = {
+  revision: number;
+  at: number;
+  count: number;
+  reading: NonNullable<ReturnType<typeof pipelineReading>>;
+};
+
+export type ListenerTrends = ReadonlyMap<string, Trend>;
+
+/** A summary is broadcast on ANY member update; never count the same report twice. */
+export function advanceTrends(
+  previous: ListenerTrends,
+  listeners: Listener[],
+): ListenerTrends {
+  const next = new Map<string, Trend>();
+  const newest = Math.max(...listeners.map((item) => item.receivedAtMs));
+  for (const listener of listeners) {
+    const { memberId, report, receivedAtMs: at } = listener;
+    const reading = pipelineReading(listener);
+    if (!reading || newest - at > 3500) continue;
+    const last = previous.get(memberId);
+    const same = last?.revision === report.revision && last.reading === reading;
+    if (same && last.at === at) {
+      next.set(memberId, last);
+      continue;
+    }
+    const consecutive = same && at - last.at >= 1000 && at - last.at <= 3500;
+    next.set(memberId, {
+      revision: report.revision,
+      at,
+      reading,
+      count: consecutive ? Math.min(last.count + 1, 3) : 1,
+    });
+  }
+  if (
+    next.size === previous.size &&
+    [...next].every(([id, trend]) => previous.get(id) === trend)
+  )
+    return previous;
+  return next;
+}
+
+export function listenerCondition(
+  { memberId, report, liveStats, receivedAtMs }: Listener,
+  trends?: ListenerTrends,
+) {
   if (report.state === "user-action-required") return "等待播放";
   if (report.state === "error") return "中断";
   if (report.state !== "playing") return "连接中";
-  if ((liveStats?.packetLossPercent ?? 0) > 1) return "下行丢包";
   if ((liveStats?.freezes ?? 0) > 0 || report.fps === 0) return "画面停顿";
-  if ((liveStats?.jitterBufferMs ?? 0) >= 500) return "缓冲偏高";
+  const trend = trends?.get(memberId);
   if (
-    (liveStats?.decodedFps ?? 0) >= 12 &&
-    report.fps != null &&
-    report.fps < (liveStats?.decodedFps ?? 0) * 0.75
+    trend &&
+    trend.count >= 3 &&
+    trend.at === receivedAtMs &&
+    trend.revision === report.revision
   )
-    return "呈现偏慢";
+    return trend.reading;
   if (report.fps == null) return "待测量";
   if (liveStats?.audioKbps === 0) return "音频无数据";
   return "播放中";
+}
+
+/** Only describe measured stages; never infer the publisher's actual FPS. */
+export function pipelineAdvice(listeners: Listener[], trends: ListenerTrends) {
+  const playing = listeners.filter(({ report }) => report.state === "playing");
+  const conditions = playing.map((item) => listenerCondition(item, trends));
+  const low = conditions.filter((condition) => condition === "接收低帧").length;
+  if (low >= 2)
+    return `${low}/${playing.length} 人接收持续低于 18 fps。若画面在动，请核对推流输出和上行。`;
+  const delayed = conditions.filter(
+    (condition) => condition === "缓冲积压",
+  ).length;
+  if (delayed >= 2)
+    return `${delayed}/${playing.length} 人接收缓冲持续高于最低值。若确实落后，可请其中一人重连对比。`;
+  return null;
 }

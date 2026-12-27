@@ -20,6 +20,7 @@ interface ControlsProps {
   readonly live: boolean;
   readonly native: boolean;
   readonly playing: boolean;
+  readonly localPause?: boolean;
   readonly host: boolean;
   readonly canControl: boolean;
   readonly pending: boolean;
@@ -231,7 +232,7 @@ export function ProgramControls(props: ControlsProps) {
                 <span className="sr-only">
                   {playing ? "播放中，" : "已暂停，"}
                 </span>
-                跟随主持人
+                {props.localPause ? "本机暂停" : "跟随主持人"}
               </span>
             )}
           </div>

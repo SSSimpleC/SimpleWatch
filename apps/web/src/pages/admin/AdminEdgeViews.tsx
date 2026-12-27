@@ -26,8 +26,14 @@ import { Link, useLocation } from "react-router";
 import { Icon } from "../../components/Prism.js";
 import { useHostConfirmation } from "./use-host-confirmation.js";
 import { FilmSpine } from "./FilmSpine.js";
-import { adminQueryKeys } from "../../admin-data.js";
+import { adminQueryKeys, adminQueryKeysForEvent } from "../../admin-data.js";
 import { api, ApiError, type MediaItem } from "../../api.js";
+import {
+  canPrepareEpisode,
+  prepareEpisode,
+  prepareEpisodePrompt,
+  prepareEpisodeSuccess,
+} from "../../program-prepare.js";
 import { currentSessionGeneration } from "../../session-generation.js";
 import { useSession } from "../../store.js";
 
@@ -157,23 +163,46 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
     action: string,
     request: () => Promise<ProgramQueue>,
     successCopy: string,
+    {
+      current = () => true,
+      refreshTransfers = false,
+      refreshCache = false,
+    }: {
+      current?: () => boolean;
+      refreshTransfers?: boolean;
+      refreshCache?: boolean;
+    } = {},
   ) {
     if (!adminCsrf || pendingAction) return;
     const generation = currentSessionGeneration();
+    const valid = () =>
+      current() &&
+      generation === currentSessionGeneration() &&
+      useSession.getState().account?.role === "host" &&
+      useSession.getState().adminCsrf === adminCsrf;
+    if (!valid()) return;
     setPendingAction(action);
     setMessage("");
     try {
       const next = await request();
-      if (
-        generation !== currentSessionGeneration() ||
-        useSession.getState().account?.role !== "host"
-      )
-        return;
-      queryClient.setQueryData(adminQueryKeys.program, next);
+      if (!valid()) return;
+      const latest = queryClient.getQueryData<ProgramQueue | null>(
+        adminQueryKeys.program,
+      );
+      if (latest?.id === next.id && latest.revision <= next.revision) {
+        queryClient.setQueryData(adminQueryKeys.program, next);
+      }
       setMessage(successCopy);
+      if (refreshCache) {
+        await queryClient.invalidateQueries({
+          queryKey: adminQueryKeys.edgeCache,
+        });
+      }
     } catch (error) {
+      if (!valid()) return;
       setMessage(mutationErrorCopy(error));
       if (
+        !refreshTransfers &&
         error instanceof ApiError &&
         error.code === "PROGRAM_REVISION_CONFLICT"
       ) {
@@ -182,8 +211,56 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
         });
       }
     } finally {
+      if (refreshTransfers && valid()) {
+        await Promise.all(
+          adminQueryKeysForEvent("edge.transfer.changed").map((queryKey) =>
+            queryClient.invalidateQueries({ queryKey }),
+          ),
+        );
+      }
       setPendingAction(null);
     }
+  }
+
+  async function prepareItem(item: ProgramItem) {
+    if (
+      program?.state !== "active" ||
+      !adminCsrf ||
+      pendingAction ||
+      program.currentItemId === item.id ||
+      !canPrepareEpisode(item)
+    )
+      return;
+    const { title, description, confirm } = prepareEpisodePrompt(item);
+    await confirmHostAction(
+      { title, message: description, confirm },
+      async (current) => {
+        const latest = queryClient.getQueryData<ProgramQueue | null>(
+          adminQueryKeys.program,
+        );
+        const episode = latest?.items.find((entry) => entry.id === item.id);
+        if (
+          latest?.id !== program.id ||
+          latest.state !== "active" ||
+          latest.revision !== program.revision ||
+          latest.currentItemId === item.id ||
+          !episode ||
+          episode.catalogVersionId !== item.catalogVersionId ||
+          episode.playbackState !== item.playbackState ||
+          episode.pinned !== item.pinned ||
+          !canPrepareEpisode(episode)
+        ) {
+          setMessage("节目单已更新，请重新选择影片");
+          return;
+        }
+        await applyQueueMutation(
+          `prepare:${episode.id}`,
+          () => prepareEpisode(latest, episode, adminCsrf),
+          prepareEpisodeSuccess(episode),
+          { current, refreshTransfers: true },
+        );
+      },
+    );
   }
 
   function moveItem(itemId: string, direction: -1 | 1) {
@@ -269,7 +346,10 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
             }),
           },
         ),
-      item.pinned ? "已取消缓存置顶" : "已置顶，云端缓存不会自动回收",
+      item.pinned
+        ? "已取消节目单置顶，不影响云端片库的独立置顶"
+        : "已置顶，云端缓存不会自动回收",
+      { refreshCache: true },
     );
   }
 
@@ -348,6 +428,21 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                     </span>
                     <span>{playbackLabel(item.playbackState)}</span>
                     {item.pinned && <span>已置顶</span>}
+                    {program.state === "active" &&
+                      !current &&
+                      canPrepareEpisode(item) && (
+                        <button
+                          type="button"
+                          className="studio-inline-link"
+                          disabled={busy || !adminCsrf}
+                          aria-label={`重新准备 ${item.displayName}`}
+                          onClick={() => void prepareItem(item)}
+                        >
+                          {pendingAction === `prepare:${item.id}`
+                            ? "提交中…"
+                            : "重新准备"}
+                        </button>
+                      )}
                   </div>
                   {item.watchCoverage && (
                     <div className="program-coverage">
@@ -391,7 +486,7 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                   <button
                     type="button"
                     className="icon-button"
-                    title={item.pinned ? "取消置顶" : "缓存置顶"}
+                    title={item.pinned ? "取消节目单置顶" : "在节目单置顶缓存"}
                     disabled={busy}
                     aria-label={`${item.pinned ? "取消置顶" : "缓存置顶"} ${item.displayName}`}
                     aria-pressed={item.pinned}
@@ -1030,7 +1125,11 @@ function CloudLibraryView({ setMessage }: Feedback) {
       `/api/v1/admin/edge/cache/${replica.id}`,
       "PATCH",
       { pinned: !replica.pinned },
-      replica.pinned ? "已取消缓存置顶" : "缓存已置顶，不会自动回收",
+      replica.pinned
+        ? replica.protectedReason === "manual-and-program-pin"
+          ? "已取消缓存置顶，节目单仍置顶"
+          : "已取消缓存置顶"
+        : "缓存已置顶，不会自动回收",
     );
   }
 
@@ -1152,9 +1251,19 @@ function CloudLibraryView({ setMessage }: Feedback) {
                       <h3 title={replica.displayName}>{replica.displayName}</h3>
                       <p>
                         {formatBytes(replica.bytes)} ·{" "}
-                        {replica.protectedReason ??
-                          replicaStateLabel(replica.state)}
+                        {replicaProtectionLabel(replica)}
                       </p>
+                      {(replica.protectedReason === "program-pin" ||
+                        replica.protectedReason ===
+                          "manual-and-program-pin") && (
+                        <Link
+                          className="studio-inline-link"
+                          to="/admin#program-title"
+                        >
+                          去节目单取消置顶
+                          <Icon name="arrow-right" size={16} />
+                        </Link>
+                      )}
                     </div>
                     <div className="replica-actions">
                       <button
@@ -1166,6 +1275,11 @@ function CloudLibraryView({ setMessage }: Feedback) {
                           replica.state === "evicted"
                         }
                         onClick={() => toggleReplicaPin(replica)}
+                        title={
+                          replica.pinned
+                            ? "仅取消缓存页置顶"
+                            : "在缓存页独立置顶"
+                        }
                         aria-pressed={replica.pinned}
                       >
                         <Icon name="pin" size={16} />
@@ -1415,6 +1529,18 @@ function TransfersView({ setMessage }: Feedback) {
                     </div>
                     {transfer.errorMessage && (
                       <p role="alert">{transfer.errorMessage}</p>
+                    )}
+                    {transfer.state === "blocked_storage" && (
+                      <div className="transfer-metrics">
+                        <span>腾出空间后，请手动点击「重新排队」。</span>
+                        <Link
+                          className="studio-inline-link"
+                          to="/admin?view=cloud-library"
+                        >
+                          管理云端缓存
+                          <Icon name="arrow-right" size={16} />
+                        </Link>
+                      </div>
                     )}
                   </div>
                   {(cancellable || retryable) && (
@@ -1889,6 +2015,20 @@ function cloudStateLabel(value: EdgeCatalogItem["cloudState"]) {
       evicted: "缓存已清",
     } as const
   )[value];
+}
+function replicaProtectionLabel(replica: EdgeCacheReplica) {
+  switch (replica.protectedReason) {
+    case "manual-pin":
+      return "缓存已置顶，可在此取消";
+    case "program-pin":
+      return "节目单已置顶";
+    case "manual-and-program-pin":
+      return "缓存和节目单均已置顶，需分别取消";
+    case "program-window":
+      return "节目单自动保护中，移出播放范围后自动解除";
+    default:
+      return replica.protectedReason ?? replicaStateLabel(replica.state);
+  }
 }
 function replicaStateLabel(value: EdgeCacheReplica["state"]) {
   return (

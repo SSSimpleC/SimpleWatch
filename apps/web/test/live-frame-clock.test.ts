@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { PlaybackStatusSummary } from "@simplewatch/contracts";
 import { LiveFrameClock, estimateSpread } from "../src/live-frame-clock.js";
 import {
+  advanceTrends,
+  type ListenerTrends,
   currentListeners,
   listenerCondition,
   livePlaybackFields,
+  pipelineAdvice,
 } from "../src/live-report.js";
 import { sourceIssue } from "../src/pages/room/LiveDirector.js";
 
@@ -38,6 +41,77 @@ function listener(
     },
   };
 }
+
+describe("live audience pipeline", () => {
+  function sample(
+    id: number,
+    received: number,
+    decoded: number,
+    rendered: number,
+  ) {
+    const row = listener(id);
+    row.livePipeline = { receivedFps: received, minimumBufferMs: 80 };
+    row.liveStats!.decodedFps = decoded;
+    row.report.fps = rendered;
+    return row;
+  }
+
+  it("deduplicates summaries, excludes waiting seats and resets on gaps and revision changes", () => {
+    const rows = [sample(0, 10, 10, 10), sample(1, 10, 10, 10), listener(2)];
+    rows[2]!.report.state = "user-action-required";
+    let trends: ListenerTrends = new Map();
+    for (const at of [10000, 10000, 10000, 12000, 14000, 18000, 20000, 22000]) {
+      for (const row of rows) row.receivedAtMs = at;
+      if (at === 22000) rows[0]!.report.revision++;
+      trends = advanceTrends(trends, rows);
+      expect(advanceTrends(trends, rows)).toBe(trends);
+      if (at === 14000) expect(pipelineAdvice(rows, trends)).toContain("2/2");
+      else expect(pipelineAdvice(rows, trends)).toBeNull();
+    }
+  });
+
+  it("does not infer low input from a still, an unmeasured input or a low render counter", () => {
+    const rows = [sample(0, 0, 0, 0), sample(1, 5, 5, 5), sample(2, 30, 30, 5)];
+    delete rows[1]!.livePipeline;
+    let trends: ListenerTrends = new Map();
+    for (const at of [10000, 12000, 14000]) {
+      for (const row of rows) row.receivedAtMs = at;
+      trends = advanceTrends(trends, rows);
+    }
+    expect(pipelineAdvice(rows, trends)).toBeNull();
+    expect(listenerCondition(rows[2]!, trends)).toBe("呈现偏慢");
+  });
+
+  it("separates reception, decode, presentation, loss, and excess buffering", () => {
+    const rows = [
+      sample(0, 30, 10, 10),
+      sample(1, 30, 30, 10),
+      listener(2),
+      sample(3, 24, 24, 24),
+      sample(4, 24, 24, 24),
+    ];
+    rows[2]!.liveStats!.packetLossPercent = 3;
+    rows[3]!.liveStats!.jitterBufferMs = 900;
+    rows[4]!.liveStats!.jitterBufferMs = 900;
+    let trends: ListenerTrends = new Map();
+    for (const at of [10000, 12000, 14000]) {
+      for (const row of rows) row.receivedAtMs = at;
+      trends = advanceTrends(trends, rows);
+    }
+    expect(rows.map((row) => listenerCondition(row, trends))).toEqual([
+      "解码偏慢",
+      "呈现偏慢",
+      "下行丢包",
+      "缓冲积压",
+      "缓冲积压",
+    ]);
+    expect(pipelineAdvice(rows, trends)).toContain("2/5");
+    delete rows[3]!.livePipeline;
+    rows[3]!.receivedAtMs += 2000;
+    trends = advanceTrends(trends, rows);
+    expect(pipelineAdvice(rows, trends)).toBeNull();
+  });
+});
 
 describe("presented program frames", () => {
   it("uses exact common frame keys, different join times and median across viewers", () => {

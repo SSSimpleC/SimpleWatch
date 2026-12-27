@@ -116,6 +116,23 @@ describe("live statistics windows", () => {
     });
     const result = await sampler.sample(peer, context(1000));
     expect(result?.minimumBufferMs).toBeCloseTo(20, 2);
+    const legacy = livePlaybackFields(result, 0, true, 0).liveStats;
+    expect(legacy).not.toHaveProperty("receivedFps");
+    expect(legacy).not.toHaveProperty("minimumBufferMs");
+    expect(livePlaybackFields(result, 0, true, 0, true).liveStats).toEqual({
+      ...legacy,
+      receivedFps: 24,
+      minimumBufferMs: 20,
+    });
+    const bad = {
+      ...result!,
+      receivedFramesPerSecond: NaN,
+      minimumBufferMs: 60001,
+    };
+    expect(livePlaybackFields(bad, 0, true, 0, true).liveStats).toMatchObject({
+      receivedFps: null,
+      minimumBufferMs: null,
+    });
     expect(result).toMatchObject({
       bitrateMbps: 4,
       packetLossPercent: 0,

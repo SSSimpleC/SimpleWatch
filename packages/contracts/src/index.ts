@@ -192,6 +192,7 @@ export const liveStatusSchema = z.object({
   state: z.enum(["offline", "online", "unknown"]),
   draining: z.boolean().optional(),
   sourceType: z.enum(["obs", "tab"]).optional(),
+  obsRejected: z.boolean().optional(),
   hasVideo: z.boolean(),
   hasAudio: z.boolean(),
   videoTrackCount: z.number().int().nonnegative(),
@@ -251,7 +252,11 @@ export const roomSnapshotSchema = z.object({
   members: z.array(roomMemberSchema),
   serverNowMs: z.number().int().nonnegative(),
   capabilities: z
-    .object({ commandAck: z.boolean(), playbackStatus: z.boolean() })
+    .object({
+      commandAck: z.boolean(),
+      playbackStatus: z.boolean(),
+      livePipeline: z.boolean().optional(),
+    })
     .optional(),
   cause: z
     .object({
@@ -286,22 +291,33 @@ const livePlaybackFrameSchema = z.strictObject({
   atMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
 });
 
-const livePlaybackStatsSchema = z
-  .strictObject({
-    bitrateMbps: z.number().min(0).max(1000).nullable(),
-    audioKbps: z.number().min(0).max(2000).nullable(),
-    jitterBufferMs: z.number().min(0).max(60_000).nullable(),
-    packetLossPercent: z.number().min(0).max(100).nullable(),
-    // New freezes in the sample window, not the lifetime counter.
-    freezes: z.number().int().min(0).max(1000).nullable(),
-    decodedFps: z.number().min(0).max(1000).nullable(),
-    frames: z.array(livePlaybackFrameSchema).min(1).max(24).optional(),
-    clockRttMs: z.number().min(0).max(1000).optional(),
-  })
-  .refine(
-    ({ frames, clockRttMs }) =>
-      (frames === undefined) === (clockRttMs === undefined),
-  );
+const livePipelineFields = {
+  receivedFps: z.number().min(0).max(1000).nullable().optional(),
+  minimumBufferMs: z.number().min(0).max(60_000).nullable().optional(),
+};
+
+const livePlaybackStats = z.strictObject({
+  bitrateMbps: z.number().min(0).max(1000).nullable(),
+  audioKbps: z.number().min(0).max(2000).nullable(),
+  jitterBufferMs: z.number().min(0).max(60_000).nullable(),
+  packetLossPercent: z.number().min(0).max(100).nullable(),
+  // New freezes in the sample window, not the lifetime counter.
+  freezes: z.number().int().min(0).max(1000).nullable(),
+  decodedFps: z.number().min(0).max(1000).nullable(),
+  frames: z.array(livePlaybackFrameSchema).min(1).max(24).optional(),
+  clockRttMs: z.number().min(0).max(1000).optional(),
+});
+
+function pairedFrameTiming({
+  frames,
+  clockRttMs,
+}: z.infer<typeof livePlaybackStats>) {
+  return (frames === undefined) === (clockRttMs === undefined);
+}
+
+const livePlaybackStatsSchema = livePlaybackStats
+  .extend(livePipelineFields)
+  .refine(pairedFrameTiming);
 
 const playbackReportSchema = z.strictObject({
   mode: z.enum(["vod", "live"]),
@@ -337,11 +353,13 @@ export const playbackStatusSummarySchema = z.object({
           nickname: z.string().min(1).max(24),
           receivedAtMs: z.number().int().nonnegative(),
           report: playbackReportSchema,
-          liveStats: livePlaybackStatsSchema.optional(),
+          liveStats: livePlaybackStats.refine(pairedFrameTiming).optional(),
+          livePipeline: z.strictObject(livePipelineFields).optional(),
         })
         .refine(
-          ({ report, liveStats }) =>
-            report.mode === "live" || liveStats === undefined,
+          ({ report, liveStats, livePipeline }) =>
+            (liveStats !== undefined && report.mode === "live") ||
+            (liveStats === undefined && livePipeline === undefined),
         ),
     )
     .max(5),

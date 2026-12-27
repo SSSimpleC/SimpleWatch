@@ -6,12 +6,54 @@ import type {
 import { Link } from "react-router";
 import type { MouseEventHandler } from "react";
 import { Icon } from "../../components/Prism.js";
+import { canPrepareEpisode } from "../../program-prepare.js";
 
 import {
   formatMediaTime,
+  nextProgramItem,
   playbackStateLabel,
   programRelayStatus,
 } from "../../room-program.js";
+import "./host-program-queue.css";
+
+const activeTransfers = new Set<EdgeTransfer["state"]>([
+  "queued",
+  "leased",
+  "validating",
+  "uploading",
+  "received",
+  "processing",
+]);
+
+// Mirror PROGRAM_WINDOW: an evicted checkpoint alone takes no cache slot.
+function prefetchPaused(
+  items: readonly ProgramQueueItem[],
+  transfers: readonly EdgeTransfer[],
+  current?: ProgramQueueItem,
+) {
+  const upcoming = items.find(
+    (item) =>
+      item.playbackState === "upcoming" &&
+      item.position > (current?.position ?? -1),
+  );
+  if (!upcoming || !["pending", "evicted"].includes(upcoming.preparationState))
+    return false;
+  let occupied = current ? 1 : 0;
+  for (const item of items) {
+    if (item.playbackState !== "incomplete") continue;
+    if (
+      item.mediaId ||
+      (item.transferId &&
+        transfers.some(
+          ({ id, state }) =>
+            id === item.transferId && activeTransfers.has(state),
+        ))
+    )
+      occupied++;
+    if (occupied >= 2) return true;
+  }
+  return false;
+}
 
 export function HostProgramQueue({
   controlsReady,
@@ -28,6 +70,9 @@ export function HostProgramQueue({
   playing,
   onShowCurrent,
   onActivate,
+  onPrepare,
+  preparingId,
+  preparationNotice,
   onManage,
 }: {
   readonly controlsReady: boolean;
@@ -42,6 +87,13 @@ export function HostProgramQueue({
   readonly suspendedItemId: string | null;
   readonly ended: boolean;
   readonly playing: boolean;
+  readonly onPrepare?: (item: ProgramQueueItem) => void;
+  readonly preparingId?: string | null;
+  readonly preparationNotice?: {
+    id: string;
+    message: string;
+    failed: boolean;
+  } | null;
   readonly onShowCurrent: () => void;
   readonly onManage?: MouseEventHandler<HTMLAnchorElement>;
   readonly onActivate: (
@@ -50,7 +102,8 @@ export function HostProgramQueue({
     restart?: boolean,
   ) => void;
 }) {
-  const rows = (program?.items ?? []).filter(
+  const items = program?.items ?? [];
+  const rows = items.filter(
     ({ playbackState, displayName, position }) =>
       playbackState !== "removed" &&
       (!filter ||
@@ -59,15 +112,15 @@ export function HostProgramQueue({
         String(position + 1) === filter),
   );
   if (libraryAvailable && !error && !loading && !rows.length) return null;
-  const held =
-    program?.currentItemId &&
-    program.items.some(
-      (item) =>
-        item.playbackState === "upcoming" &&
-        ["pending", "evicted"].includes(item.preparationState),
-    )
-      ? program.items.find((item) => item.playbackState === "incomplete")
+  const active = items.find(
+    (item) =>
+      item.id === program?.currentItemId && item.playbackState === "current",
+  );
+  const next =
+    ended && !loading && !error
+      ? nextProgramItem(program, playingItemId)
       : undefined;
+  const held = !loading && !error && prefetchPaused(items, transfers, active);
   return (
     <section
       className="room-program-queue"
@@ -99,8 +152,7 @@ export function HostProgramQueue({
       )}
       {held && (
         <p className="room-program-notice" role="status">
-          第 {held.position + 1}{" "}
-          项保留未完，下一集预取已暂停。看完或在片库整理该项后可继续预取。
+          未看完的影片占用了预取位置。看完或在片库整理后可继续预取。
         </p>
       )}
       {!loading && !error && !rows.length && (
@@ -113,17 +165,28 @@ export function HostProgramQueue({
           {rows.map((item) => {
             const relay = programRelayStatus(item, transfers);
             const current = item.id === playingItemId;
+            const upNext = item === next;
             const suspended = item.id === suspendedItemId;
             const pending = item.id === pendingItemId;
             const resume =
               !current && !suspended
                 ? item.watchCoverage?.resumePositionSec
                 : null;
-            const canActivate =
+            const ready =
+              item.preparationState === "ready" && Boolean(item.mediaId);
+            const canPrepare =
+              program?.state === "active" &&
               !current &&
-              item.preparationState === "ready" &&
-              Boolean(item.mediaId) &&
-              !pendingItemId;
+              !suspended &&
+              onPrepare &&
+              canPrepareEpisode(item);
+            const explicitRestart =
+              !resume &&
+              item.playbackState === "incomplete" &&
+              Boolean(item.watchCoverage);
+            const notice =
+              preparationNotice?.id === item.id ? preparationNotice : null;
+            const controlsLocked = !controlsReady || Boolean(pendingItemId);
             return (
               <li
                 key={item.id}
@@ -133,6 +196,10 @@ export function HostProgramQueue({
                   (current ? " current" : "")
                 }
                 aria-current={current ? "true" : undefined}
+                data-up-next={upNext || undefined}
+                data-info-only={
+                  (!current && !ready && !canPrepare && !upNext) || undefined
+                }
               >
                 <span className="room-program-index">
                   {current ? (
@@ -156,11 +223,13 @@ export function HostProgramQueue({
                           : playing
                             ? "正在放映"
                             : "已暂停"
-                        : suspended
-                          ? "直播前放映"
-                          : item.playbackState === "current"
-                            ? "上次放映"
-                            : playbackStateLabel(item.playbackState)}
+                        : upNext
+                          ? "下一集"
+                          : suspended
+                            ? "直播前放映"
+                            : item.playbackState === "current"
+                              ? "上次放映"
+                              : playbackStateLabel(item.playbackState)}
                       {item.watchCoverage
                         ? " · 已看 " +
                           Math.round(item.watchCoverage.coveredRatio * 100) +
@@ -174,47 +243,82 @@ export function HostProgramQueue({
                     {relay.eta && relay.tone !== "ready" && (
                       <span>{relay.eta}</span>
                     )}
+                    {item.pinned && <span>已置顶</span>}
                   </div>
+                  {notice && (
+                    <span
+                      className={
+                        notice.failed
+                          ? "queue-feedback error"
+                          : "queue-feedback"
+                      }
+                      role={notice.failed ? "alert" : "status"}
+                    >
+                      {notice.message}
+                    </span>
+                  )}
                 </div>
                 <div className="room-episode-actions">
-                  <button
-                    type="button"
-                    className="room-program-action"
-                    aria-describedby={`program-film-${item.id}`}
-                    disabled={(!current && !canActivate) || !controlsReady}
-                    onClick={(event) =>
-                      current
-                        ? onShowCurrent()
-                        : onActivate(item, event.currentTarget)
-                    }
-                  >
-                    {current
-                      ? ended
-                        ? "重新播放"
-                        : playing
-                          ? "回到画面"
-                          : "继续播放"
-                      : pending
-                        ? "切换中"
-                        : canActivate
-                          ? suspended
-                            ? "恢复点播"
-                            : resume
-                              ? "继续 " + formatMediaTime(resume)
-                              : item.playbackState === "completed"
-                                ? "重新放映"
-                                : item.watchCoverage
-                                  ? "从头放映"
-                                  : "开始放映"
-                          : item.preparationState === "ready" && item.mediaId
-                            ? "请稍候"
-                            : relay.label}
-                  </button>
-                  {Boolean(resume) && (
+                  {canPrepare ? (
+                    <button
+                      type="button"
+                      className="room-program-action"
+                      aria-describedby={`program-film-${item.id}`}
+                      disabled={controlsLocked || Boolean(preparingId)}
+                      onClick={() => onPrepare(item)}
+                    >
+                      {preparingId === item.id ? "正在请求" : "重新准备"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="room-program-action"
+                      aria-describedby={`program-film-${item.id}`}
+                      disabled={controlsLocked || (!current && !ready)}
+                      onClick={(event) =>
+                        current
+                          ? onShowCurrent()
+                          : onActivate(
+                              item,
+                              event.currentTarget,
+                              explicitRestart,
+                            )
+                      }
+                    >
+                      {current
+                        ? ended
+                          ? "重新播放"
+                          : playing
+                            ? "回到画面"
+                            : "继续播放"
+                        : pending
+                          ? "切换中"
+                          : !ready
+                            ? upNext
+                              ? "尚未就绪"
+                              : relay.label
+                            : pendingItemId
+                              ? "请稍候"
+                              : suspended
+                                ? "恢复点播"
+                                : resume
+                                  ? "继续 " + formatMediaTime(resume)
+                                  : explicitRestart
+                                    ? "从头放映"
+                                    : upNext
+                                      ? "播放下一集"
+                                      : item.playbackState === "completed"
+                                        ? "重新放映"
+                                        : item.watchCoverage
+                                          ? "从头放映"
+                                          : "开始放映"}
+                    </button>
+                  )}
+                  {ready && Boolean(resume) && (
                     <button
                       type="button"
                       className="room-restart"
-                      disabled={!canActivate || !controlsReady}
+                      disabled={controlsLocked || !ready}
                       aria-describedby={`program-film-${item.id}`}
                       onClick={(event) =>
                         onActivate(item, event.currentTarget, true)

@@ -8,12 +8,30 @@ export interface FreezeObservation {
   readonly started: boolean;
   readonly videoBytesReceived: number | null;
   readonly renderedFrames: number | null;
+  /** Only supplied for a disconnected peer. Missing deltas are not silence. */
+  readonly disconnected?: {
+    readonly canRejoin: boolean;
+    readonly sourceAgeMs: number;
+    readonly videoMbps: number | null;
+    readonly audioKbps: number | null;
+  };
+}
+
+function silentDisconnect({ disconnected }: FreezeObservation) {
+  return (
+    disconnected?.canRejoin === true &&
+    disconnected.sourceAgeMs >= 0 &&
+    disconnected.sourceAgeMs <= 5_000 &&
+    disconnected.videoMbps === 0 &&
+    disconnected.audioKbps === 0
+  );
 }
 
 /** Keep one instance for the room lifetime; replacing a reader must not reset the retry budget. */
 export class LiveFreezeRecovery {
   private previous: FreezeObservation | null = null;
   private stalledSince: number | null = null;
+  private disconnectedSince: number | null = null;
   private recoveries: number[] = [];
   private latencyWindow: {
     generation: number;
@@ -85,12 +103,29 @@ export class LiveFreezeRecovery {
       previous.renderedFrames !== null &&
       current.videoBytesReceived !== null &&
       previous.videoBytesReceived !== null;
-    if (
-      !valid ||
-      previous === null ||
-      current.renderedFrames !== previous.renderedFrames ||
-      current.videoBytesReceived <= previous.videoBytesReceived
-    ) {
+    if (!valid || current.renderedFrames !== previous.renderedFrames) {
+      this.stalledSince = null;
+      this.disconnectedSince = null;
+      return false;
+    }
+    if (current.disconnected || previous.disconnected) {
+      // A disconnected peer can recover without replacing the reader. Wait
+      // for a full quiet window independent of any earlier decoder freeze.
+      this.stalledSince = null;
+      if (
+        !silentDisconnect(current) ||
+        !silentDisconnect(previous) ||
+        current.videoBytesReceived !== previous.videoBytesReceived
+      ) {
+        this.disconnectedSince = null;
+        return false;
+      }
+      this.disconnectedSince ??= previous.atMs;
+      if (current.atMs - this.disconnectedSince < 5_000) return false;
+      this.disconnectedSince = null;
+      return this.requestRetry(current.atMs);
+    }
+    if (current.videoBytesReceived <= previous.videoBytesReceived) {
       this.stalledSince = null;
       return false;
     }

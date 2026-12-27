@@ -265,6 +265,30 @@ export function registerEdgeAdminRoutes(
     },
   );
 
+  app.post(
+    "/api/v1/admin/program/:queueId/items/:itemId/prepare",
+    {
+      schema: {
+        params: queueItemParamsSchema,
+        body: programQueueItemMutationRequestSchema,
+        response: { 200: programQueueSchema },
+      },
+    },
+    (request) => {
+      const host = authenticateHostMutation(request, authService);
+      const queue = programService.prepareItem(
+        request.params.queueId,
+        request.params.itemId,
+        request.body.expectedRevision,
+        host.account_id,
+      );
+      events.publish("program.queue.changed", queue.id);
+      events.publish("edge.transfer.changed");
+      events.publish("edge.cache.changed");
+      return queue;
+    },
+  );
+
   app.patch(
     "/api/v1/admin/program/:queueId/items/:itemId/pin",
     {

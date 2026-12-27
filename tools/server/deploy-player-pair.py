@@ -23,8 +23,9 @@ LOBBY_PAIR = Path("/opt/simplewatch/releases/20261227-prism-44f0bae6811d/ops/com
 VOICE_RELAY_PAIR = Path("/opt/simplewatch/releases/20261227-prism-dd1333493b77/ops/compose.player.json")
 OBS_PAIR = Path("/opt/simplewatch/releases/20261227-prism-be34bdf58f49/ops/compose.player.json")
 SALON_PAIR = Path("/opt/simplewatch/releases/20261228-prism-d8ab4b49f6d1/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-3e46890bef0b/ops/compose.player.json")
-OLD_IMAGE = "sha256:f817e8c8e5bd929fc81a1c257d85395d03c3cbd170a03dfa65408811014a899d"
+SALON_SCREEN_PAIR = Path("/opt/simplewatch/releases/20261228-prism-3e46890bef0b/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-7fbc1ac1ce60/ops/compose.player.json")
+OLD_IMAGE = "sha256:ae3f409c9786d8f6e713b3b0d46fe4b6cb91db5a2833c9495c4f98785da4c7d7"
 release = Path(sys.argv[1]).resolve()
 if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261228-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
@@ -123,7 +124,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, PREVIOUS_PAIR]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, PREVIOUS_PAIR]
 compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
 for layer in layers:
     compose.extend(["-f", str(layer)])

@@ -9,6 +9,7 @@ import {
   prepareEpisode,
   prepareEpisodePrompt,
   prepareEpisodeSuccess,
+  samePreparation,
 } from "../../program-prepare.js";
 import { useSession } from "../../store.js";
 
@@ -78,10 +79,9 @@ export function useEpisodePrepare(
         latest?.id !== queue.id ||
         latest.revision !== queue.revision ||
         !target ||
-        target.catalogVersionId !== item.catalogVersionId ||
-        target.pinned !== item.pinned ||
-        target.playbackState !== item.playbackState ||
-        !canPrepareEpisode(target)
+        latest.state !== "active" ||
+        latest.currentItemId === item.id ||
+        !samePreparation(item, target)
       ) {
         setNotice({
           id: item.id,

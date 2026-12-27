@@ -41,6 +41,13 @@ test("public server supports upload, room admission and two-party voice", async 
   const subtitleInput = page.getByLabel(`为 ${mediaName} 添加字幕`);
   await expect(subtitleInput).toBeVisible({ timeout: 30_000 });
   await subtitleInput.setInputFiles("test-data/subtitles/predeploy.vtt");
+  const subtitleDialog = page.getByRole("dialog", { name: "添加字幕" });
+  await expect(subtitleDialog).toContainText(mediaName);
+  await expect(subtitleDialog.getByLabel("字幕语言")).toHaveValue("und");
+  await subtitleDialog.getByLabel("字幕语言").selectOption("en");
+  await expect(subtitleDialog.getByLabel("显示名称")).toHaveValue("英语");
+  await subtitleDialog.getByRole("button", { name: "上传字幕" }).click();
+  await expect(page.getByText("字幕「英语」已进入处理队列")).toBeVisible();
   await uploadMp4(
     page,
     hevcName,

@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   bindSubtitles,
+  nextSubtitle,
+  rememberSubtitle,
   type SubtitleSelection,
 } from "../src/pages/room/subtitle-selection.js";
 
@@ -42,6 +44,34 @@ function fixture() {
 }
 
 describe("room subtitle selection", () => {
+  it("carries only a deliberate, unambiguous language or off within this seat", () => {
+    const english = { id: "old-en", language: "en", label: "English" };
+    const next = { ...english, id: "new-en", language: "EN" };
+    const chinese = { id: "cn", language: "zh-CN", label: "简体中文" };
+    const saved = rememberSubtitle("seat", [english, chinese], english.id);
+    expect(nextSubtitle("seat", [chinese, next], saved)).toBe(next.id);
+    expect(nextSubtitle("seat", [next, english], saved)).toBeUndefined();
+    expect(nextSubtitle("seat", [chinese], saved)).toBeUndefined();
+    expect(
+      nextSubtitle("seat", [{ ...next, language: "en-US" }], saved),
+    ).toBeUndefined();
+    expect(nextSubtitle("other", [next], saved)).toBeUndefined();
+    expect(
+      nextSubtitle("seat", [next], rememberSubtitle("seat", [english], "")),
+    ).toBe("");
+    expect(
+      rememberSubtitle("seat", [{ ...english, language: "und" }], english.id),
+    ).toBeUndefined();
+    const legacy = { ...chinese, label: "movie.eng.VTT" };
+    expect(rememberSubtitle("seat", [legacy], legacy.id)).toBeUndefined();
+    expect(
+      nextSubtitle(
+        "seat",
+        [legacy],
+        rememberSubtitle("seat", [chinese], chinese.id),
+      ),
+    ).toBeUndefined();
+  });
   it("retries only the chosen subtitle, even after multiple failures", () => {
     const { bind, zh, en, video, state } = fixture();
     const { select } = bind();
@@ -86,6 +116,20 @@ describe("room subtitle selection", () => {
     expect(state()).toEqual({ selected: "", failed: "" });
     select("zh");
     expect(zh.src).toContain("?retry=1");
+  });
+
+  it("resolves a late native collision without fighting a later native choice", () => {
+    const { bind, zh, en, video, state } = fixture();
+    bind().select("en");
+    expect(en.default).toBe(false);
+    zh.track.mode = "showing";
+    video.textTracks.dispatchEvent(new Event("change"));
+    expect(zh.track.mode).toBe("disabled");
+    expect(state()?.selected).toBe("en");
+    en.track.mode = "disabled";
+    zh.track.mode = "showing";
+    video.textTracks.dispatchEvent(new Event("change"));
+    expect(state()?.selected).toBe("zh");
   });
 
   it("recognizes a pre-existing failure and listens to native track changes", () => {

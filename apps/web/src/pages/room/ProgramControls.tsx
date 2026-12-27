@@ -13,7 +13,12 @@ import {
   bindPictureInPicture,
   type PictureInPictureState,
 } from "./picture-in-picture.js";
-import { bindSubtitles } from "./subtitle-selection.js";
+import {
+  bindSubtitles,
+  nextSubtitle,
+  rememberSubtitle,
+  type RoomCaptionChoice,
+} from "./subtitle-selection.js";
 import "./picture-in-picture.css";
 import "./subtitle-notice.css";
 
@@ -31,7 +36,10 @@ interface ControlsProps {
   readonly rate: number;
   readonly volume: number;
   readonly subtitles: MediaItem["subtitles"] | undefined;
+  readonly captionSeat: string;
+  readonly captionChoice: RefObject<RoomCaptionChoice | undefined>;
   readonly soundButtonLabel: string;
+  readonly restoreSoundOnly: boolean;
   readonly soundUnlocked: boolean;
   readonly canRestore: boolean;
   readonly fullscreen: boolean;
@@ -52,6 +60,8 @@ export function ProgramControls(props: ControlsProps) {
   const {
     videoRef,
     subtitles,
+    captionSeat,
+    captionChoice,
     live,
     native,
     canControl,
@@ -66,6 +76,7 @@ export function ProgramControls(props: ControlsProps) {
   const [caption, setCaption] = useState({ selected: "", failed: "" });
   const subtitleControl = useRef<ReturnType<typeof bindSubtitles> | null>(null);
   const subtitleSelect = useRef<HTMLSelectElement>(null);
+  const initializedCaptions = useRef<HTMLVideoElement | null>(null);
   const [audioOpen, setAudioOpen] = useState(false);
   const audioRef = useRef<HTMLDivElement>(null);
   const audioToggleRef = useRef<HTMLButtonElement>(null);
@@ -104,11 +115,32 @@ export function ProgramControls(props: ControlsProps) {
     }
     const binding = bindSubtitles(video, setCaption);
     subtitleControl.current = binding;
+    if (captionSeat && initializedCaptions.current !== video) {
+      initializedCaptions.current = video;
+      const restore = nextSubtitle(
+        captionSeat,
+        subtitles,
+        captionChoice.current,
+      );
+      // A deliberate choice in this seat wins over automatic track selection
+      // on a *new* film only. Never re-request a failed track in the background.
+      if (
+        !native &&
+        restore !== undefined &&
+        (restore === "" ||
+          !Array.from(video.querySelectorAll("track")).some(
+            (track) =>
+              track.dataset.captionId === restore &&
+              track.readyState === track.ERROR,
+          ))
+      )
+        binding.select(restore);
+    }
     return () => {
       binding.dispose();
       subtitleControl.current = null;
     };
-  }, [subtitles, videoRef, live]);
+  }, [subtitles, videoRef, live, native, captionChoice, captionSeat]);
 
   return (
     <div
@@ -184,7 +216,13 @@ export function ProgramControls(props: ControlsProps) {
             >
               <Icon name={volume ? "volume" : "volume-off"} size={18} />
               <span>
-                {canRestore ? "恢复节目" : startMuted ? "静音看" : "启用声音"}
+                {canRestore
+                  ? props.restoreSoundOnly
+                    ? "恢复声音"
+                    : "恢复节目"
+                  : startMuted
+                    ? "静音看"
+                    : "启用声音"}
               </span>
             </button>
           )}
@@ -283,9 +321,21 @@ export function ProgramControls(props: ControlsProps) {
                 aria-label="字幕"
                 ref={subtitleSelect}
                 value={caption.selected}
-                onChange={(event) =>
-                  subtitleControl.current?.select(event.target.value)
-                }
+                onChange={(event) => {
+                  const id = event.currentTarget.value;
+                  if (
+                    !native &&
+                    subtitles &&
+                    captionSeat &&
+                    subtitleControl.current
+                  )
+                    captionChoice.current = rememberSubtitle(
+                      captionSeat,
+                      subtitles,
+                      id,
+                    );
+                  subtitleControl.current?.select(id);
+                }}
               >
                 <option value="">关闭字幕</option>
                 {subtitles?.map((item) => (

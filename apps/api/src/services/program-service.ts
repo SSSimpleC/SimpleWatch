@@ -817,7 +817,7 @@ export class ProgramService {
           });
         const item = this.database
           .prepare(
-            `SELECT preparation_state, playback_state, media_id FROM program_queue_items
+            `SELECT preparation_state, playback_state, media_id, transfer_job_id FROM program_queue_items
          WHERE queue_id = ? AND id = ? AND playback_state != 'removed'`,
           )
           .get(queueId, itemId) as
@@ -825,19 +825,26 @@ export class ProgramService {
               preparation_state: string;
               playback_state: string;
               media_id: string | null;
+              transfer_job_id: string | null;
             }
           | undefined;
         if (!item) throw notFound("节目单项目不存在");
+        const firstRequest =
+          item.playback_state === "upcoming" &&
+          item.preparation_state === "pending" &&
+          item.transfer_job_id === null;
         if (
-          item.preparation_state !== "evicted" ||
+          (!firstRequest && item.preparation_state !== "evicted") ||
           item.playback_state === "current" ||
           item.media_id !== null
         )
           throw conflict(
             "PROGRAM_ITEM_NOT_EVICTED",
-            "只能重新准备已回收的影片",
+            "只能准备尚未传输的待放映影片或重新准备已回收的影片",
           );
         const timestamp = this.now();
+        // Fresh scans have no digest until the first upload authorization.
+        // Never extend this exception to a checkpoint or a real eviction.
         const target = this.database
           .prepare(
             `SELECT i.id, i.catalog_version_id, i.position, v.bytes, v.mtime_ms,
@@ -847,12 +854,31 @@ export class ProgramService {
          JOIN edge_catalog_items c ON c.id = v.catalog_item_id AND c.current_version_id = v.id
          LEFT JOIN edge_transfer_jobs old ON old.id = i.transfer_job_id
          WHERE i.id = ? AND c.source_state = 'present' AND v.source_state = 'present'
-           AND v.sha256 IS NOT NULL AND (old.id IS NULL OR (
+           AND (i.transfer_job_id IS NULL OR (
              old.catalog_version_id = v.id AND old.agent_id = c.agent_id
-             AND old.declared_bytes = v.bytes AND old.expected_sha256 = v.sha256
+             AND old.declared_bytes = v.bytes AND old.expected_sha256 IS v.sha256
+           ))
+           AND (v.sha256 IS NOT NULL OR (
+             i.playback_state = 'upcoming'
+             AND NOT EXISTS (SELECT 1 FROM program_play_history WHERE program_item_id = i.id)
+             AND (i.preparation_state = 'pending' OR (
+               old.state = 'cancelled' AND old.media_id IS NULL AND old.upload_id IS NULL
+               AND old.owner_account_id = ? AND EXISTS (
+                 SELECT 1 FROM audit_events a WHERE a.actor_kind = 'host' AND a.actor_id = old.owner_account_id
+                   AND a.action = 'program.item.prepare' AND a.target_id = i.id || ':' || old.id
+                   AND a.outcome IN ('queued','validating')
+               ) AND EXISTS (
+                 SELECT 1 FROM edge_agent_tasks a
+                 WHERE a.agent_id = c.agent_id AND a.kind = 'upload' AND a.state = 'cancelled'
+                   AND json_extract(a.payload_json, '$.edgeTransferId') = old.id
+                   AND json_extract(a.payload_json, '$.catalogVersionId') = v.id
+                   AND json_extract(a.payload_json, '$.expectedMtimeMs') = v.mtime_ms
+                   AND json_extract(a.payload_json, '$.expectedBytes') = v.bytes
+               )
+             ))
            ))`,
           )
-          .get(itemId) as PreparationTarget | undefined;
+          .get(itemId, ownerAccountId) as PreparationTarget | undefined;
         if (!target)
           throw conflict(
             "EDGE_SOURCE_UNAVAILABLE",
@@ -867,7 +893,12 @@ export class ProgramService {
           .get(target.agent_id, timestamp);
         if (!agent)
           throw conflict("EDGE_AGENT_UNAVAILABLE", "家庭端已停用或凭据已失效");
-        if (!this.prepareTransfer(target, ownerAccountId, timestamp))
+        if (
+          !this.prepareTransfer(target, ownerAccountId, timestamp, {
+            previousTransferId: item.transfer_job_id,
+            firstRequest,
+          })
+        )
           throw conflict(
             "EDGE_TRANSFER_UNAVAILABLE",
             "原缓存或传输状态已变化，请刷新后重试",
@@ -927,10 +958,73 @@ export class ProgramService {
     this.recomputeCacheProtection(queueId);
   }
 
+  // Removing a queued episode cancels the old transfer. A re-added row
+  // has a new ID; only an explicit first request may cross that boundary.
+  private cancelledPreparationForReaddedItem(
+    target: PreparationTarget,
+    ownerAccountId: string,
+  ): string | null {
+    const previous = this.database
+      .prepare(
+        `SELECT t.id, EXISTS (
+           SELECT 1 FROM program_queue_items old
+           JOIN program_queue_items fresh ON fresh.queue_id = old.queue_id
+           JOIN audit_events event ON event.target_id = old.id || ':' || t.id
+             AND event.actor_kind = 'host' AND event.actor_id = @owner
+             AND event.action = 'program.item.prepare'
+           JOIN edge_agent_tasks task ON task.agent_id = @agent AND task.kind = 'upload'
+             AND task.state = 'cancelled' AND task.lease_until IS NULL
+             AND json_extract(task.payload_json, '$.edgeTransferId') = t.id
+             AND json_extract(task.payload_json, '$.catalogVersionId') = @version
+             AND json_extract(task.payload_json, '$.catalogItemId') = @catalogItem
+             AND json_extract(task.payload_json, '$.localId') = @local
+             AND json_extract(task.payload_json, '$.expectedBytes') = @bytes
+             AND json_extract(task.payload_json, '$.expectedMtimeMs') = @mtime
+             AND json_extract(task.payload_json, '$.expectedSha256') IS @sha
+           WHERE fresh.id = @item AND old.playback_state = 'removed'
+             AND old.catalog_version_id = @version AND old.transfer_job_id = t.id
+             AND old.finished_at <= fresh.created_at AND old.media_id IS NULL
+             AND t.agent_id = @agent AND t.owner_account_id = @owner
+             AND t.declared_bytes = @bytes AND t.expected_sha256 IS @sha
+             AND t.media_id IS NULL AND t.error_code = 'CANCELLED_BY_HOST'
+             AND t.finished_at IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM program_queue_items WHERE transfer_job_id = t.id AND playback_state != 'removed'
+             ) AND NOT EXISTS (
+               SELECT 1 FROM edge_upload_credentials WHERE edge_job_id = t.id AND revoked_at IS NULL
+             ) AND (t.upload_id IS NULL OR EXISTS (
+               SELECT 1 FROM uploads WHERE id = t.upload_id AND edge_job_id = t.id
+                 AND state = 'cancelled' AND reserved_bytes = 0
+             ))
+         ) AS verified
+         FROM edge_transfer_jobs t WHERE t.state = 'cancelled' AND t.id = (
+           SELECT id FROM edge_transfer_jobs WHERE catalog_version_id = @version
+           ORDER BY created_at DESC, id DESC LIMIT 1
+         )`,
+      )
+      .get({
+        item: target.id,
+        owner: ownerAccountId,
+        agent: target.agent_id,
+        version: target.catalog_version_id,
+        catalogItem: target.catalog_item_id,
+        local: target.local_id,
+        bytes: target.bytes,
+        mtime: target.mtime_ms,
+        sha: target.sha256,
+      }) as { id: string; verified: number } | undefined;
+    if (previous && !previous.verified)
+      throw conflict(
+        "EDGE_TRANSFER_UNAVAILABLE",
+        "无法核实上次取消的传输是否来自已移除的同一原片或是否已清理，请检查传输记录",
+      );
+    return previous?.id ?? null;
+  }
+
   private prepareTransfer(
     target: PreparationTarget,
     ownerAccountId: string,
     timestamp: number,
+    manual?: { previousTransferId: string | null; firstRequest: boolean },
   ): boolean {
     const existing = this.database
       .prepare(
@@ -969,6 +1063,31 @@ export class ProgramService {
         (existing.state === "ready" && existing.usable !== 1)
       )
         return false;
+      // A dangling transfer row is not evidence that an agent will do work.
+      // Once received, the cloud worker can finish without a live agent task.
+      if (
+        manual &&
+        ["queued", "leased", "validating", "uploading"].includes(
+          existing.state,
+        ) &&
+        !this.database
+          .prepare(
+            `SELECT 1 FROM edge_agent_tasks
+             WHERE agent_id = ? AND kind = 'upload' AND state IN ('queued','leased')
+               AND json_extract(payload_json, '$.edgeTransferId') = ?
+               AND json_extract(payload_json, '$.catalogVersionId') = ?
+               AND json_extract(payload_json, '$.expectedMtimeMs') = ?
+               AND json_extract(payload_json, '$.expectedBytes') = ? LIMIT 1`,
+          )
+          .get(
+            target.agent_id,
+            existing.id,
+            target.catalog_version_id,
+            target.mtime_ms,
+            target.bytes,
+          )
+      )
+        return false;
       const preparation =
         existing.state === "ready"
           ? "ready"
@@ -989,6 +1108,44 @@ export class ProgramService {
         );
       return true;
     }
+    // A terminal transfer can still have a leased task or an upload awaiting
+    // cleanup. Never create another writer or bypass retry for a failed job.
+    if (
+      manual &&
+      this.database
+        .prepare(
+          `SELECT 1 FROM edge_agent_tasks a
+           LEFT JOIN edge_transfer_jobs t ON t.id = json_extract(a.payload_json, '$.edgeTransferId')
+           WHERE a.kind = 'upload' AND a.state IN ('queued','leased')
+             AND (t.catalog_version_id = @version OR json_extract(a.payload_json, '$.catalogVersionId') = @version)
+           UNION ALL
+           SELECT 1 FROM edge_transfer_jobs t JOIN uploads u
+             ON u.edge_job_id = t.id OR u.id = t.upload_id
+           WHERE t.catalog_version_id = @version
+             AND (u.reserved_bytes > 0 OR u.state IN ('authorized','uploading','received'))
+           UNION ALL
+           SELECT 1 FROM edge_transfer_jobs t
+           WHERE t.catalog_version_id = @version AND t.id = (
+             SELECT id FROM edge_transfer_jobs WHERE catalog_version_id = @version
+             ORDER BY created_at DESC, id DESC LIMIT 1
+           ) AND NOT (
+             (t.state = 'evicted' AND t.expected_sha256 IS @sha AND @sha IS NOT NULL
+               AND t.agent_id IS @agent AND t.declared_bytes = @bytes)
+             OR (t.state = 'cancelled' AND t.id IS @previous)
+           )
+           LIMIT 1`,
+        )
+        .get({
+          version: target.catalog_version_id,
+          previous: manual.firstRequest
+            ? this.cancelledPreparationForReaddedItem(target, ownerAccountId)
+            : manual.previousTransferId,
+          sha: target.sha256,
+          agent: target.agent_id,
+          bytes: target.bytes,
+        })
+    )
+      return false;
     const transferId = uuidv7();
     this.database
       .prepare(

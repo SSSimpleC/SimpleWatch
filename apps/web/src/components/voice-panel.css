@@ -684,6 +684,46 @@
   opacity: 0.52;
   cursor: default;
 }
+.room-shell .dock-orb[data-mic="true"][data-issue] {
+  color: var(--room-warn, #ffcc87);
+  box-shadow: inset 0 0 0 1.5px currentColor;
+  background: rgb(255 196 122 / 10%);
+}
+.voice-input-row > strong[data-issue],
+.voice-option-scroll .dock-tip {
+  color: var(--room-warn, #ffcc87);
+  line-height: 1.4;
+}
+.voice-option-scroll .dock-notice {
+  padding: 10px;
+  background: rgb(255 199 113 / 7%);
+  border-radius: 14px;
+  line-height: 1.5;
+}
+.voice-option-scroll .dock-notice > span[role="alert"] {
+  flex-basis: 100%;
+  text-wrap: pretty;
+}
+.voice-option-scroll .dock-notice > button {
+  flex: 1 auto;
+}
+.voice-option-scroll > .dock-connect {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin-bottom: 10px;
+}
+.voice-input-row:has(.voice-recover-audio) {
+  flex-wrap: wrap;
+}
+.voice-input-row .voice-recover-audio {
+  flex-basis: 100%;
+  color: var(--accent);
+}
+.voice-option-scroll .dock-notice button {
+  padding: 4px 12px;
+  min-height: 44px;
+}
 .room-shell :is(.dock-orb, .dock-more):enabled:active {
   transform: scale(0.94);
 }
@@ -1006,6 +1046,16 @@ body:has(.voice-panel__drawer[open]) {
 .voice-input-row > strong {
   font-size: 15px;
   font-weight: 560;
+  text-wrap: balance;
+}
+@media (max-width: 360px) {
+  .voice-options .voice-input-row {
+    padding-inline: 12px;
+    gap: 6px;
+  }
+  .room-shell .voice-options .voice-input-row button {
+    padding-inline: 10px;
+  }
 }
 .room-shell .voice-input-row button {
   margin-left: auto;

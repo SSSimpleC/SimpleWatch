@@ -11,12 +11,14 @@ import {
 import {
   api,
   ApiError,
+  readWithDeadline,
   openScreenRequest,
   type AccountSession,
   type ActiveRoomSummary,
   type MediaItem,
 } from "../api.js";
 import { useRoomContinuity } from "../room-continuity.js";
+import { requestInSeat } from "./room/seat-request.js";
 import { useSession } from "../store.js";
 import { logoutAccount } from "../session-lifecycle.js";
 import { currentSessionGeneration } from "../session-generation.js";
@@ -32,6 +34,7 @@ import {
 } from "./admin/AdminEdgeViews.js";
 import { useHostConfirmation } from "./admin/use-host-confirmation.js";
 import { useStudioUpload } from "./admin/use-studio-upload.js";
+import { useSubtitleUpload } from "./admin/SubtitleUpload.js";
 import { FilmSpine, HouseSeats } from "./admin/FilmSpine.js";
 import "./admin/studio.css";
 
@@ -70,7 +73,8 @@ export function AdminPage() {
       call.beforeReturn.current = null;
     };
   }, [call, upload, navigate]);
-  const { confirming, confirmHostAction } = useHostConfirmation(view);
+  const { confirming: hostConfirming, confirmHostAction } =
+    useHostConfirmation(view);
   const isAdmin = account?.role === "host" && Boolean(adminCsrf);
   const uploadBusy = upload.uploading || upload.departing;
   const currentView = useRef(location.key);
@@ -86,6 +90,8 @@ export function AdminPage() {
     )
       setMessage(text);
   };
+  const subtitle = useSubtitleUpload(location.key, notify);
+  const confirming = hostConfirming || subtitle.busy;
 
   useEffect(() => {
     setDragging(false);
@@ -305,15 +311,40 @@ export function AdminPage() {
           setMessage("当前放映室已变化，未执行关闭");
           return;
         }
+        const matches = () => {
+          const latest = queryClient.getQueryData<ActiveRoomSummary | null>(
+            adminQueryKeys.activeRoom,
+          );
+          return (
+            current() &&
+            latest?.id === room.id &&
+            latest.seatStamp === room.seatStamp
+          );
+        };
+        if (!matches()) {
+          setMessage("主持席位已变更，请重新确认");
+          return;
+        }
+        let recovered: string | null = null;
         try {
           call?.releaseRoom.current?.(room.id);
           // A new room can replace the one shown while the dialog is open.
           // Scope closure to the confirmed ID, not to whichever room exists now.
-          await api(`/api/v1/rooms/${room.id}`, {
-            method: "PATCH",
-            headers: { "x-csrf-token": adminCsrf },
-            body: JSON.stringify({ close: true }),
-          });
+          await requestInSeat(
+            {
+              account,
+              roomId: room.id,
+              memberId: room.host?.id ?? null,
+              stamp: room.seatStamp ?? null,
+              current: matches,
+              accept(token) {
+                recovered = token;
+              },
+            },
+            { kind: "admin-close" },
+            adminCsrf,
+            AbortSignal.timeout(9000),
+          );
           if (!current()) return;
           if (
             queryClient.getQueryData<ActiveRoomSummary | null>(
@@ -328,10 +359,38 @@ export function AdminPage() {
             queryKey: adminQueryKeys.activeRoom,
           });
         } catch (error) {
-          if (current())
-            setMessage(
-              error instanceof ApiError ? error.message : "强制关闭失败",
-            );
+          if (!current()) return;
+          const stillLive =
+            room.mode === "live" || room.live.state !== "offline";
+          const caution = stillLive ? " 如在推流，请同时在 OBS 停止直播。" : "";
+          if (error instanceof ApiError && error.status < 500) {
+            setMessage("未关闭放映室：" + error.message + caution);
+          } else {
+            // Never repeat a mutation with an unknown result.
+            const check = await readWithDeadline<ActiveRoomSummary | null>(
+              "/api/v1/admin/active-room",
+              3800,
+            ).catch(() => undefined);
+            if (!current()) return;
+            if (check !== undefined && check?.id !== room.id) {
+              if (matches()) setMemberId(null);
+              setMessage(
+                check ? "原放映室已关闭，新房间不受影响" : "已确认放映室关闭",
+              );
+            } else {
+              setMessage(
+                (check === undefined
+                  ? "网络异常，尚未确认关房。"
+                  : "放映室仍在开放，请重试。") + caution,
+              );
+            }
+          }
+          void queryClient.invalidateQueries({
+            queryKey: adminQueryKeys.activeRoom,
+          });
+        } finally {
+          // Preserve the confirmation guard until its last side effect.
+          if (recovered && current()) setRoomCsrf(recovered);
         }
       },
     );
@@ -344,45 +403,21 @@ export function AdminPage() {
     void upload.start(file);
   }
 
-  async function processMedia(mediaId: string, file?: File) {
+  async function rescanMedia(mediaId: string) {
     if (!adminCsrf || mediaPending || confirming) return;
     setMediaPending(mediaId);
     setMessage("");
     const generation = currentSessionGeneration();
     try {
-      const body = file
-        ? {
-            body: JSON.stringify({
-              language: "zh-CN",
-              label: file.name,
-              content: await file.text(),
-            }),
-          }
-        : {};
+      await api(`/api/v1/admin/media/${mediaId}/rescan`, {
+        method: "POST",
+        headers: { "x-csrf-token": adminCsrf },
+      });
       if (currentSessionGeneration() !== generation) return;
-      await api(
-        `/api/v1/admin/media/${mediaId}/${file ? "subtitles" : "rescan"}`,
-        {
-          method: "POST",
-          headers: { "x-csrf-token": adminCsrf },
-          ...body,
-        },
-      );
-      if (currentSessionGeneration() !== generation) return;
-      setMessage(
-        file
-          ? `字幕 ${file.name} 已进入处理队列`
-          : "已提交重检，状态将在片库中更新",
-      );
+      setMessage("已提交重检，状态将在片库中更新");
       await queryClient.invalidateQueries({ queryKey: adminQueryKeys.media });
     } catch (error) {
-      setMessage(
-        error instanceof ApiError
-          ? error.message
-          : file
-            ? "添加字幕失败"
-            : "重新检查失败",
-      );
+      notify(error instanceof ApiError ? error.message : "重新检查失败");
     } finally {
       setMediaPending(null);
     }
@@ -1121,7 +1156,7 @@ export function AdminPage() {
                                 title="按新规则重检"
                                 aria-label={`为 ${item.displayName} 按新规则重检`}
                                 disabled={Boolean(mediaPending) || confirming}
-                                onClick={() => void processMedia(item.id)}
+                                onClick={() => void rescanMedia(item.id)}
                               >
                                 <Icon name="refresh" size={19} />
                               </button>
@@ -1136,18 +1171,30 @@ export function AdminPage() {
                                     : "")
                                 }
                                 aria-disabled={
-                                  Boolean(mediaPending) || confirming
+                                  Boolean(mediaPending) || hostConfirming
                                 }
                               >
                                 <input
+                                  key={`${location.key}:${generationAtRender}:${account?.id}`}
                                   aria-label={`为 ${item.displayName} 添加字幕`}
                                   type="file"
                                   accept=".vtt,text/vtt"
-                                  disabled={Boolean(mediaPending) || confirming}
+                                  disabled={
+                                    Boolean(mediaPending) || hostConfirming
+                                  }
                                   onChange={(event) => {
                                     const file = event.target.files?.[0];
                                     event.currentTarget.value = "";
-                                    if (file) void processMedia(item.id, file);
+                                    if (
+                                      file &&
+                                      !mediaPending &&
+                                      !confirming &&
+                                      generationAtRender ===
+                                        currentSessionGeneration() &&
+                                      useSession.getState().adminCsrf ===
+                                        adminCsrf
+                                    )
+                                      subtitle.open(item, file);
                                   }}
                                 />
                                 <Icon name="subtitles" size={20} />
@@ -1192,6 +1239,7 @@ export function AdminPage() {
           </>
         )}
       </div>
+      {subtitle.dialog}
       {message && (
         <output className="studio-toast glass" aria-live="polite">
           <span>{message}</span>

@@ -51,6 +51,7 @@ export function registerMediaRoutes(
   roomService: RoomService,
   mediaService: MediaService,
   internalToken: string,
+  onSubtitlesReady: (mediaId: string) => void,
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
 
@@ -387,11 +388,18 @@ export function registerMediaRoutes(
     (request, reply) => {
       requireInternal(request, internalToken);
       const { leaseToken, ...result } = request.body;
-      mediaService.completeSubtitleJob(
+      const mediaId = mediaService.completeSubtitleJob(
         request.params.jobId,
         leaseToken,
         result,
       );
+      // The worker must receive its acknowledgement even if a room is
+      // already closing. The metadata itself still requires a media read.
+      try {
+        onSubtitlesReady(mediaId);
+      } catch {
+        request.log.warn("Subtitle metadata refresh notification skipped");
+      }
       return reply.status(204).send();
     },
   );

@@ -31,6 +31,7 @@ import {
   type VoiceCredentials,
   type VoiceDiagnostics,
   type VoiceMember,
+  type VoiceMicrophoneIssue,
   type VoiceSessionState,
   type VoiceSettings,
 } from "./types.js";
@@ -106,6 +107,8 @@ export class VoiceSession {
   private statsPending = false;
   private lastContextTime = 0;
   private lastContextAdvanceAt = 0;
+  private lastContextSampleAt = 0;
+  private clockStalled = false;
   private pttOwner: PushToTalkSource | "legacy" | null = null;
   private pttTurn = 0;
   private pttTail: ReturnType<typeof setTimeout> | null = null;
@@ -234,6 +237,8 @@ export class VoiceSession {
       context.addEventListener("statechange", this.onContextStateChange);
       this.lastContextTime = context.currentTime;
       this.lastContextAdvanceAt = performance.now();
+      this.lastContextSampleAt = this.lastContextAdvanceAt;
+      this.clockStalled = false;
       // beforeunload can be cancelled, for instance during an upload.
       // This owner handles the real pagehide, including a synchronous mic stop.
       const room = new Room({
@@ -297,7 +302,6 @@ export class VoiceSession {
               : "awaiting-gesture",
         });
       } else {
-        this.lastContextAdvanceAt = performance.now();
         // A running state alone is insufficient: the meter tick also observes clock progress.
         this.sampleLevels();
       }
@@ -389,6 +393,34 @@ export class VoiceSession {
   /** A source change must not turn a muted input into a live one. */
   isInputSilenced(): boolean {
     return Boolean(this.capture && this.inputGain(this.capture.deviceId) === 0);
+  }
+
+  /** A settings edit is not a request to recover a failed or suspended sender. */
+  canRecaptureOnSourceChange(): boolean {
+    return (
+      !this.disposed &&
+      document.visibilityState === "visible" &&
+      this.state.connection === "connected" &&
+      !this.capture?.republishing &&
+      !this.state.microphoneIssue &&
+      !this.currentMicrophoneIssue()
+    );
+  }
+
+  applyNoiseNow(): void {
+    const capture = this.capture;
+    if (
+      !capture ||
+      this.disposed ||
+      capture.pushToTalk ||
+      this.currentMicrophoneIssue() ||
+      this.state.connection !== "connected" ||
+      this.state.microphone !== "transmitting" ||
+      this.state.noiseState !== "waiting" ||
+      this.sourceChanged(capture)
+    )
+      return;
+    capture.processor.applyDuringPause();
   }
 
   private inputGain(deviceId: string): number {
@@ -543,6 +575,8 @@ export class VoiceSession {
       };
       this.capture = capture;
       this.preparingInput = null;
+      raw.addEventListener("mute", this.onInputStatusChange);
+      raw.addEventListener("unmute", this.onInputStatusChange);
       // Publish with a closed gate. Permission/publish races must never leak a first frame.
       await local.mute();
       if (!this.captureIsCurrent(room, generation)) return;
@@ -622,15 +656,9 @@ export class VoiceSession {
       raw.readyState === "live" &&
       processor.processedTrack?.readyState === "live" &&
       (pushToTalk || (raw.enabled && !local.isMuted));
-    if (this.opening) await this.opening;
-    if (
-      !current() ||
-      capture.republishing ||
-      this.state.connection !== "connected"
-    )
-      return;
-    capture.republishing = true;
     try {
+      if (this.opening) await this.opening;
+      if (!current() || this.state.connection !== "connected") return;
       if (!usable()) throw new Error("Microphone unavailable");
       if (published()) return;
       // No new permission or capture. Close the audio gate before negotiation
@@ -668,6 +696,7 @@ export class VoiceSession {
       });
     } finally {
       capture.republishing = false;
+      if (current()) this.refreshParticipants();
     }
   }
 
@@ -681,7 +710,7 @@ export class VoiceSession {
     if (pressed) {
       if (
         this.pttOwner !== null ||
-        capture.republishing ||
+        this.currentMicrophoneIssue() ||
         this.state.connection !== "connected" ||
         this.state.microphone !== "armed" ||
         document.visibilityState !== "visible"
@@ -800,6 +829,8 @@ export class VoiceSession {
     if (capture) {
       capture.processor.setSending(false);
       capture.raw.removeEventListener("ended", this.onInputEnded);
+      capture.raw.removeEventListener("mute", this.onInputStatusChange);
+      capture.raw.removeEventListener("unmute", this.onInputStatusChange);
       // Stop the actual device synchronously; do not wait for network acknowledgement.
       capture.raw.stop();
       capture.local.stop();
@@ -948,10 +979,15 @@ export class VoiceSession {
     room.on(RoomEvent.SignalReconnecting, reconnecting);
     room.on(RoomEvent.Reconnected, () => {
       if (!current()) return;
+      // Publish recovery and connectivity atomically, even if the first
+      // publish or SDK unmute is still pending. Duplicate events share it.
+      const capture = this.capture;
+      const verify = capture && !capture.republishing;
+      if (verify) capture.republishing = true;
       this.patch({ connection: "connected" });
       this.flushEntryCues();
       this.refreshParticipants();
-      if (this.capture) void this.checkMicrophonePublication(this.capture);
+      if (verify) void this.checkMicrophonePublication(capture);
       this.applyRemoteVolumes();
       void this.enableAudio();
     });
@@ -982,6 +1018,58 @@ export class VoiceSession {
       this.graph?.setTrackVolume(id, this.remoteVolume(remote.identity));
   }
 
+  // Check the actual paths, not meter silence, speaker activity, or whether
+  // the listener's output device is available. None of those gates capture.
+  private currentMicrophoneIssue(): VoiceMicrophoneIssue | null {
+    const capture = this.capture;
+    if (
+      !capture ||
+      (this.state.microphone !== "armed" &&
+        this.state.microphone !== "transmitting")
+    )
+      return null;
+    if (this.state.connection === "reconnecting" || capture.republishing)
+      return "recovering";
+    const { raw, processor, local, room } = capture;
+    const processed = processor.processedTrack;
+    if (
+      this.graph?.context.state !== "running" ||
+      this.clockStalled ||
+      raw.readyState !== "live" ||
+      raw.muted ||
+      processed?.readyState !== "live" ||
+      processed.muted
+    )
+      return "interrupted";
+    const participant = room.localParticipant;
+    const publications = participant.audioTrackPublications;
+    const publication =
+      publications &&
+      [...publications.values()].find(
+        (entry) => entry.track === sdkTrack(local),
+      );
+    if (
+      participant.permissions?.canPublish === false ||
+      (publications && !publication)
+    )
+      return "unpublished";
+    // LiveKit may still have the track published while device-mute recovery
+    // has paused its upstream. Let the SDK resume it; never unmute here.
+    if (local.isUpstreamPaused || publication?.isUpstreamPaused)
+      return "recovering";
+    // PTT deliberately disables the track while armed, including while an
+    // unmute is pending. Do not turn normal standby into a blocked button.
+    if (
+      this.state.microphone === "transmitting" &&
+      (local.isMuted ||
+        publication?.isMuted ||
+        !raw.enabled ||
+        !processed.enabled)
+    )
+      return "unpublished";
+    return null;
+  }
+
   // A final empty speaker report is not guaranteed on mute, unsubscribe or leave.
   // Only a fresh speaker report can add somebody; lifecycle events can only prune.
   private updateSpeakers(
@@ -997,7 +1085,7 @@ export class VoiceSession {
             !this.capture ||
             this.state.microphone !== "transmitting" ||
             (this.capture.pushToTalk && this.pttOwner === null) ||
-            this.capture.local.isMuted
+            this.currentMicrophoneIssue()
           )
             continue;
         } else if (
@@ -1025,6 +1113,11 @@ export class VoiceSession {
     levels?: ReadonlyMap<string, number>,
     reportedSpeakers?: readonly string[],
   ): void {
+    if (
+      (this.pttOwner !== null || this.pttTail !== null) &&
+      this.currentMicrophoneIssue()
+    )
+      this.cancelPress();
     // The existing meter tick can also observe a track ending before unsubscribe.
     if (reportedSpeakers || this.speaking.size)
       this.updateSpeakers(reportedSpeakers);
@@ -1069,7 +1162,6 @@ export class VoiceSession {
     this.patch({
       participants,
       localConnectionQuality: local?.connectionQuality ?? null,
-      localMicrophoneEnabled: Boolean(local?.isMicrophoneEnabled),
     });
   }
 
@@ -1098,17 +1190,30 @@ export class VoiceSession {
     const graph = this.graph;
     if (!graph || this.disposed) return;
     const time = graph.context.currentTime;
+    const now = performance.now();
+    const running = graph.context.state === "running";
+    const advanced = running && time > this.lastContextTime;
+    // The mic shares the render clock, not speaker routing or decoder
+    // permissions. A gap in observation is not evidence of a frozen clock.
+    if (
+      advanced ||
+      !running ||
+      document.visibilityState !== "visible" ||
+      now - this.lastContextSampleAt > 400
+    ) {
+      this.lastContextAdvanceAt = now;
+      if (advanced) this.clockStalled = false;
+    } else if (now - this.lastContextAdvanceAt > 600) {
+      this.clockStalled = true;
+    }
+    this.lastContextSampleAt = now;
     if (graph.playbackBlocked) {
       this.state = { ...this.state, output: "awaiting-gesture" };
-    } else if (
-      graph.context.state === "running" &&
-      time > this.lastContextTime
-    ) {
-      this.lastContextAdvanceAt = performance.now();
+    } else if (advanced) {
       this.state = { ...this.state, output: "running" };
     } else if (
       this.state.output === "running" &&
-      performance.now() - this.lastContextAdvanceAt > 600
+      (this.clockStalled || !running)
     ) {
       this.state = { ...this.state, output: "interrupted" };
     }
@@ -1235,6 +1340,18 @@ export class VoiceSession {
 
   private patch(change: Partial<VoiceSessionState>): void {
     this.state = { ...this.state, ...change };
+    const issue = this.currentMicrophoneIssue();
+    this.state.microphoneIssue = issue;
+    this.state.localMicrophoneEnabled = Boolean(
+      !issue &&
+      this.state.connection === "connected" &&
+      this.state.microphone === "transmitting" &&
+      this.room?.localParticipant.isMicrophoneEnabled,
+    );
+    if (issue) {
+      this.state.inputLevel = 0;
+      this.state.inputOverloaded = false;
+    }
     this.emit();
   }
 
@@ -1259,11 +1376,13 @@ export class VoiceSession {
         output:
           this.state.output === "running" ? "interrupted" : "awaiting-gesture",
       });
+    if (this.capture) this.refreshParticipants();
   };
 
   private readonly onVisibilityChange = (): void => {
     this.accumulator.reset();
     this.stats = { ...emptyVoiceStats };
+    this.lastContextAdvanceAt = performance.now();
     if (document.visibilityState !== "visible") {
       this.setPushToTalkPressed(false);
       return;
@@ -1304,6 +1423,11 @@ export class VoiceSession {
   };
   private readonly cancelPress = (): void => {
     this.setPushToTalkPressed(false);
+  };
+  private readonly onInputStatusChange = (): void => {
+    if (!this.capture) return;
+    if (this.sourceChanged(this.capture)) this.onInputEnded();
+    else this.refreshParticipants();
   };
   private readonly onInputEnded = (): void => {
     void this.closeMicrophone();

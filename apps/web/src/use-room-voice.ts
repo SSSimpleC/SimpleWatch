@@ -33,6 +33,7 @@ import {
 } from "./voice/types.js";
 
 interface RoomVoiceOptions {
+  seatStamp?: string | null;
   accountId: string | null;
   roomId: string;
   memberId: string | null;
@@ -67,7 +68,11 @@ export function audibleSpeech(
       const gain = state.activeInputDeviceId
         ? getMicrophoneGain(prefs, state.activeInputDeviceId)
         : (state.temporaryMicGain ?? 100);
-      return state.microphone === "transmitting" && gain > 0;
+      return (
+        state.microphone === "transmitting" &&
+        !state.microphoneIssue &&
+        gain > 0
+      );
     }
     if (!hearing) return false;
     const key = member.accountId ?? `member:${member.id}`;
@@ -289,7 +294,12 @@ export function useRoomVoice(options: RoomVoiceOptions) {
             getMicrophoneGain(latest.current.preferences, deviceId),
           getCredentials: (signal) =>
             requestSeatCredential(
-              { accountId, roomId, memberId },
+              {
+                accountId,
+                roomId,
+                memberId,
+                stamp: latest.current.seatStamp ?? null,
+              },
               signal,
               () => {
                 const value = latest.current;
@@ -482,8 +492,8 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     });
   }
 
-  // This callback is only called by this room's own mixer. Storage events from
-  // other tabs may change settings but cannot open the microphone.
+  // The settings page can also edit the retained room's mixer. Only the
+  // foreground room may carry a healthy capture across an explicit edit.
   function changePreferences(edit: AudioPreferenceEdit) {
     const accountId = latest.current.accountId;
     if (!accountId || useSession.getState().account?.id !== accountId) return;
@@ -497,7 +507,14 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     const changedPTT = before.pushToTalk !== next.pushToTalk;
     // Unidentified inputs have no persistent gain. Never promote a muted
     // track to an unidentified or different device at unity on a recapture.
-    const stopInstead = changedSource && owner?.isInputSilenced();
+    const silenced = changedSource && owner?.isInputSilenced();
+    const blocked =
+      changedSource &&
+      owner &&
+      (latest.current.away ||
+        !latest.current.enabled ||
+        latest.current.memberId !== useSession.getState().memberId ||
+        !owner.canRecaptureOnSourceChange());
     if (changedPTT) {
       // Arming a key is not permission to switch to an always-live mic.
       ++command.current;
@@ -508,10 +525,12 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     const intent = owner?.getState();
     savePreferences(edit, accountId);
     const saved = loadPreferences(accountId);
-    if (stopInstead) {
+    if (silenced || blocked) {
       ++command.current;
       micIntent.revoke();
-      setMicrophoneOnEntry(accountId, false);
+      // Keep the existing zero-gain safeguard. An interruption alone revokes
+      // this seat's retry, not the user's preference for the next room.
+      if (silenced) setMicrophoneOnEntry(accountId, false);
       void owner?.closeMicrophone();
       return;
     }
@@ -573,6 +592,16 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       void session.current?.enableAudio();
     },
     toggleMicrophone,
+    applyNoiseNow: () => {
+      const { accountId, enabled, away } = latest.current;
+      if (
+        enabled &&
+        !away &&
+        accountId &&
+        useSession.getState().account?.id === accountId
+      )
+        session.current?.applyNoiseNow();
+    },
     changeTemporaryGain: (value: number) => {
       const accountId = latest.current.accountId;
       const owner = session.current;

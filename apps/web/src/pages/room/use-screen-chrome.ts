@@ -147,12 +147,21 @@ export function useScreenChrome(options: ChromeOptions) {
       if (
         held ||
         root.querySelector(
-          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true], .dock-control[data-expanded=true], .seat-dock-content, .seat-mixer, .room-subtitle-notice",
+          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true], .dock-control[data-expanded=true], .seat-dock-content, .seat-mixer, .room-subtitle-notice, .room-pip[aria-busy=true], .room-pip-notice",
         )
       ) {
         if (autoHide) timer = window.setTimeout(hide, 1000);
         return;
       }
+      // A pointer click can leave focus on a now invisible mic or skip
+      // button. Never let Space activate it after the overlay fades.
+      const focused = document.activeElement;
+      if (
+        focused instanceof HTMLElement &&
+        root.contains(focused) &&
+        focused.closest(".room-transport, .audience-panel, .screen-meta")
+      )
+        focused.blur();
       root.dataset.controls = "hidden";
     };
     const show = () => {

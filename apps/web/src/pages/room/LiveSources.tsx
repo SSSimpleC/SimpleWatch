@@ -21,6 +21,26 @@ type SourceProps = {
   sourceState: LiveStatus["state"] | undefined;
 };
 
+export function tabShareControl(
+  {
+    eligible,
+    sourceState,
+    sourceType,
+  }: Pick<SourceProps, "eligible" | "sourceState" | "sourceType">,
+  interrupted: boolean,
+) {
+  const ready = eligible && sourceState === "offline" && !sourceType;
+  return {
+    ready,
+    label: interrupted ? "重新共享标签页" : "共享节目标签页",
+    notice: !interrupted
+      ? ""
+      : ready
+        ? "房间连接已恢复。请重新选择节目标签页，并勾选共享音频。"
+        : "房间连接或席位状态已变化，共享已停止。",
+  };
+}
+
 export function LiveSources({
   revision,
   authorize,
@@ -30,13 +50,18 @@ export function LiveSources({
   sourceState,
   sourceType,
 }: SourceProps) {
-  const [phase, setPhase] = useState<LiveTabPublisherState>("stopped");
+  const [phase, setPhase] = useState<LiveTabPublisherState | "interrupted">(
+    "stopped",
+  );
   const [failure, setFailure] = useState("");
   const released = useRef(false);
   const supported = privateTabMarked && supportsLiveTabPublisher();
   const active =
     phase === "selecting" || phase === "connecting" || phase === "live";
-  const ready = eligible && sourceState === "offline" && !sourceType;
+  const { ready, label, notice } = tabShareControl(
+    { eligible, sourceState, sourceType },
+    phase === "interrupted",
+  );
 
   useLayoutEffect(() => {
     if (sourceType === "obs" && publisher.current) {
@@ -44,6 +69,15 @@ export function LiveSources({
       setFailure("检测到 OBS 推流，标签页共享已停止。");
     }
   }, [publisher, sourceType]);
+
+  useLayoutEffect(() => {
+    if (!eligible && publisher.current) {
+      // stop() synchronously releases the capture and reports "stopped".
+      // Remember why it stopped, even once the socket has reconnected.
+      publisher.current.stop();
+      setPhase("interrupted");
+    }
+  }, [publisher, eligible]);
 
   useLayoutEffect(() => {
     released.current = false;
@@ -58,7 +92,7 @@ export function LiveSources({
       window.removeEventListener(SESSION_RELEASE_EVENT, release);
       release();
     };
-  }, [publisher, revision, eligible]);
+  }, [publisher, revision]);
 
   function start() {
     if (!ready || !supported || released.current || publisher.current) return;
@@ -87,7 +121,7 @@ export function LiveSources({
               ? "共享标签页需使用桌面版 Edge 或 Chrome，也可以用 OBS。"
               : !eligible
                 ? "正在确认房间连接…"
-                : sourceState !== "offline"
+                : sourceState !== "offline" || sourceType === "tab"
                   ? "正在确认直播信号…"
                   : "选择另一个节目标签页并共享音频，通话声不会混入。";
 
@@ -116,14 +150,21 @@ export function LiveSources({
               disabled={!ready}
             >
               <Icon name="monitor" size={17} />
-              共享节目标签页
+              {label}
             </button>
           )
         )}
       </header>
-      <p className="relay-note" role="status">
-        {note}
-      </p>
+      {(!notice || !ready) && (
+        <p className="relay-note" role="status">
+          {note}
+        </p>
+      )}
+      {notice && (
+        <p className="room-error-line" role="alert">
+          {notice}
+        </p>
+      )}
       {failure && (
         <p className="room-error-line" role="alert">
           {failure}

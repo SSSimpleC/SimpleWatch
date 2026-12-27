@@ -4,6 +4,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { expect, it } from "vitest";
 import { HostProgramQueue } from "../src/pages/room/HostProgramQueue.js";
+import { EpisodeEnd } from "../src/pages/room/EpisodeEnd.js";
+import {
+  samePreparation,
+  prepareEpisodePrompt,
+} from "../src/program-prepare.js";
 
 function episode(
   position: number,
@@ -28,6 +33,46 @@ function episode(
 const current = episode(0, { playbackState: "current" });
 const waiting = episode(2, { preparationState: "pending", mediaId: null });
 const retained = episode(1, { playbackState: "incomplete" });
+
+it("offers one extra episode without changing the film or presenting an unready item as playable", () => {
+  const unbound = { ...waiting, transferId: null };
+  const props = { onPrepare: () => undefined };
+  const html = render(
+    [{ ...retained, position: 0 }, { ...current, position: 1 }, unbound],
+    props,
+  );
+  expect(html).toContain(">提前准备<");
+  expect(html).not.toContain("播放下一集");
+  expect(render([current, waiting], props)).not.toContain(">提前准备<");
+  expect(
+    render([current, { ...unbound, playbackState: "incomplete" }], props),
+  ).not.toContain(">提前准备<");
+  const prompt = prepareEpisodePrompt(unbound);
+  expect(prompt.confirm).toBe("准备并置顶");
+  expect(prompt.description).toContain("不切换当前节目");
+  expect(samePreparation(unbound, waiting)).toBe(false);
+  expect(samePreparation(unbound, { ...unbound, pinned: true })).toBe(false);
+  const endProps = {
+    next: unbound,
+    transfers: [],
+    locked: false,
+    onReplay: () => undefined,
+    onPick: () => undefined,
+    onNext: () => undefined,
+    ...props,
+  };
+  expect(renderToStaticMarkup(createElement(EpisodeEnd, endProps))).toContain(
+    "提前准备",
+  );
+  expect(
+    renderToStaticMarkup(
+      createElement(EpisodeEnd, {
+        ...endProps,
+        notice: { id: unbound.id, failed: true, message: "网络中断" },
+      }),
+    ),
+  ).toContain("去选片");
+});
 
 it("only offers re-preparation for an evicted catalog item, never for an active job or missing source", () => {
   const item = {
@@ -117,7 +162,7 @@ it("does not jump past an unready item, even when searching", () => {
   ];
   const html = render(items);
   expect(html).toMatch(
-    /data-up-next="true".*?>雨夜<.*?云端空间不足.*?disabled="">尚未就绪/,
+    /data-up-next="true".*?>雨夜<.*?云端空间不足.*?href="\/admin\?view=transfers".*?>查看传输/,
   );
   expect(html).not.toContain("播放下一集");
   expect(render(items, { filter: "归途" })).not.toContain("下一集");

@@ -23,6 +23,7 @@ class SpeechFocus extends AudioWorkletProcessor {
     this.delayed = false;
     this.peak = 0;
     this.quietFrames = 0;
+    this.waiting = false;
     this.slow = 0;
     this.frames = 0;
     this.playing = null;
@@ -36,6 +37,7 @@ class SpeechFocus extends AudioWorkletProcessor {
     this.pool = buffers(channels);
     this.port.onmessage = ({ data }) => {
       if (data.type === "pipe") {
+        this.waiting = false;
         if (this.pipe) {
           // A manual retry after overload keeps the audio timeline, not the
           // old worker's in-flight buffers (which might never come back).
@@ -63,8 +65,19 @@ class SpeechFocus extends AudioWorkletProcessor {
         if (this.level < 2 && !this.delayed) this.port.postMessage("direct");
         if (this.level >= 2 && this.delayed) this.port.postMessage("active");
       }
-      if (data.type === "send" && data.open !== this.open) {
-        this.open = data.open;
+      // Explicitly re-align while the mic is already open. Never replay the
+      // last 50 ms of the direct path or turn on a closed gate. A fresh turn
+      // starts with silence until the new render window is full.
+      const apply =
+        data.type === "apply" &&
+        this.waiting &&
+        this.open &&
+        !this.delayed &&
+        this.level >= 2 &&
+        !this.bypass;
+      if ((data.type === "send" && data.open !== this.open) || apply) {
+        if (!apply) this.open = data.open;
+        this.waiting = false;
         this.turn++;
         this.offset = 0;
         this.seq = 0;
@@ -79,6 +92,7 @@ class SpeechFocus extends AudioWorkletProcessor {
           slot.audio = null;
           slot.original.fill(0);
         }
+        if (apply) this.port.postMessage("active");
       }
       if (data.type === "dispose") {
         this.pipe?.close();
@@ -148,7 +162,17 @@ class SpeechFocus extends AudioWorkletProcessor {
     const wantDelay = this.level >= 2;
     if (this.delayed !== wantDelay && slot && this.quietFrames >= DELAY) {
       this.delayed = wantDelay;
+      this.waiting = false;
       this.port.postMessage(wantDelay ? "active" : "direct");
+    } else if (
+      wantDelay &&
+      !this.delayed &&
+      !this.waiting &&
+      !this.bypass &&
+      this.seq >= 200
+    ) {
+      this.waiting = true;
+      this.port.postMessage("waiting");
     }
     const speech = slot?.speech ?? 0;
     // Blend a little time-aligned natural sound under the voice; suppress

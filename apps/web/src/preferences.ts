@@ -85,7 +85,7 @@ export function programOutputVolume(
 export function applyProgramOutput(
   video: Pick<HTMLMediaElement, "volume" | "muted">,
   { level, priming }: { level: number; priming: boolean },
-): void {
+): boolean {
   // Muting a paused-frame decode is temporary and must not override the
   // listener's mute. Use muted as well as volume for mobile playback.
   const muted = priming || level === 0;
@@ -98,7 +98,13 @@ export function applyProgramOutput(
       // intermediate levels after its user gesture has unlocked Web Audio.
     }
   }
-  if (!muted && video.muted) video.muted = false;
+  // Some platforms accept the assignment but still report an immutable 1.
+  // A missing or suspended gain bus must not turn a quiet mix into full volume.
+  const locked =
+    level > 0 && level < 1 && Math.abs(video.volume - level) > 0.01;
+  if (locked && !video.muted) video.muted = true;
+  if (!muted && !locked && video.muted) video.muted = false;
+  return !locked;
 }
 
 export function audioPreferencesKey(accountId: string): string | null {

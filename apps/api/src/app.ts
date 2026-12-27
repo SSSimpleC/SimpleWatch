@@ -58,6 +58,7 @@ import { OutboxService } from "./services/outbox-service.js";
 import { ProgramService } from "./services/program-service.js";
 import {
   RoomService,
+  roomSeatStamp,
   type AccountRoomEntry,
   type RoomIdentity,
 } from "./services/room-service.js";
@@ -357,6 +358,24 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     roomService,
     mediaService,
     options.internalHookToken ?? "test-internal-service-token-32-bytes",
+    (mediaId) => {
+      const row = database
+        .prepare(
+          `SELECT s.room_id FROM room_state s JOIN rooms r ON r.id=s.room_id
+          WHERE r.status='active' AND s.mode='vod' AND s.media_id=?`,
+        )
+        .get(mediaId) as { room_id: string } | undefined;
+      if (row)
+        hub.broadcast(
+          row.room_id,
+          createEnvelope(
+            row.room_id,
+            "media.subtitles.ready",
+            { mediaId },
+            now,
+          ),
+        );
+    },
   );
   registerTransportRoutes(app, roomService, transportService, outboxService);
   registerOutboxRoutes(
@@ -701,7 +720,10 @@ function registerUnifiedApiRoutes(
     async (request, reply) => {
       const account = authService.authenticate(getAccountCookie(request));
       authService.requireHost(account);
-      const room = roomService.getActiveRoomSummary(account.account_id);
+      const room = roomService.getActiveRoomSummary(
+        account.account_id,
+        account.id_hash,
+      );
       reply.header("Cache-Control", "no-store");
       if (!room) return null;
       const live =
@@ -771,6 +793,27 @@ function registerUnifiedApiRoutes(
       const account = authService.authenticate(getAccountCookie(request));
       authService.requireHost(account);
       authService.requireCsrf(account, getHeader(request, "x-csrf-token"));
+      const expected = getHeader(request, "x-expected-seat");
+      if (expected !== undefined) {
+        const seat = roomService.authenticate(
+          getAccountCookie(request),
+          request.params.roomId,
+        );
+        if (
+          expected !==
+          roomSeatStamp(
+            seat.roomId,
+            seat.memberId,
+            seat.deviceId,
+            seat.acquiredAt,
+          )
+        )
+          throw new AppError(
+            409,
+            "SESSION_CHANGED",
+            "席位已变化，请确认后再关闭放映室",
+          );
+      }
       const result = roomService.updateRoom(
         account.account_id,
         request.params.roomId,
@@ -877,6 +920,7 @@ function registerUnifiedApiRoutes(
           200: z.object({
             snapshot: roomSnapshotSchema,
             memberId: z.string().uuid(),
+            seatStamp: z.string().length(64),
             csrfToken: z.string(),
             serverNow: z.iso.datetime(),
             account: z.object({
@@ -893,12 +937,26 @@ function registerUnifiedApiRoutes(
         getAccountCookie(request),
         request.params.roomId,
       );
+      const seatStamp = roomSeatStamp(
+        identity.roomId,
+        identity.memberId,
+        identity.deviceId,
+        identity.acquiredAt,
+      );
+      const expected = getHeader(request, "x-expected-seat");
+      if (expected !== undefined && expected !== seatStamp)
+        throw new AppError(
+          409,
+          "SESSION_CHANGED",
+          "席位已经改变，请回到门厅确认",
+        );
       roomService.touch(identity);
       const account = authService.authenticate(getAccountCookie(request));
       reply.header("Cache-Control", "no-store");
       return {
         snapshot: roomService.getSnapshot(identity.roomId),
         memberId: identity.memberId,
+        seatStamp,
         csrfToken: roomService.rotateCsrf(identity),
         serverNow: new Date(now()).toISOString(),
         account: {

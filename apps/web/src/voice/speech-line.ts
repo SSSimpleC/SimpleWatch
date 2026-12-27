@@ -73,6 +73,16 @@ export class SpeechLine {
     return this.open && this.delayed && this.node !== null;
   }
 
+  applyDuringPause() {
+    if (
+      this.open &&
+      this.attached &&
+      this.level >= 2 &&
+      this.status === "waiting"
+    )
+      this.node?.port.postMessage({ type: "apply" });
+  }
+
   private async prepare() {
     const generation = ++this.generation;
     const existing = this.node;
@@ -137,6 +147,8 @@ export class SpeechLine {
         if (data === "direct" && this.node === node && this.level < 2)
           this.detach();
         if (!current()) return;
+        if (data === "waiting" && this.open && this.level >= 2 && !this.delayed)
+          this.state("waiting");
         if (data === "active") this.state("active");
         if (data !== "overload") return;
         this.stopWorker();

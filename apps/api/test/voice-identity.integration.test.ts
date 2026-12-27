@@ -180,6 +180,87 @@ describe("voice identity and lifecycle authorization", () => {
     expect(queuedRtcIdentities()).toEqual([]);
   });
 
+  it("binds CSRF recovery to an unchanged lease even if the same device takes the same member back", async () => {
+    const a = await joinViewer();
+    const bootstrap = (token: string, stamp?: string) =>
+      built.app.inject({
+        method: "GET",
+        url: `/api/v1/rooms/${roomId}/bootstrap`,
+        headers: {
+          cookie: `__Host-sw_session=${token}`,
+          ...(stamp ? { "x-expected-seat": stamp } : {}),
+        },
+      });
+    const first = (await bootstrap(a.sessionToken)).json<{
+      seatStamp: string;
+    }>();
+    expect(first.seatStamp).toMatch(/^[a-f0-9]{64}$/);
+    expect((await bootstrap(a.sessionToken, first.seatStamp)).statusCode).toBe(
+      200,
+    );
+    const b = await login();
+    built.roomService.takeoverAccountRoom(b.session);
+    built.roomService.takeoverAccountRoom(a.session);
+    const before = built.roomService.authenticate(a.sessionToken);
+    const stale = await bootstrap(a.sessionToken, first.seatStamp);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toMatchObject({ error: { code: "SESSION_CHANGED" } });
+    expect(built.roomService.authenticate(a.sessionToken).csrfHash).toBe(
+      before.csrfHash,
+    );
+    expect(
+      (await bootstrap(a.sessionToken)).json<{ seatStamp: string }>().seatStamp,
+    ).not.toBe(first.seatStamp);
+  });
+
+  it("scopes studio close recovery to the original active Host device and never closes a replacement lease", async () => {
+    const cookie = `__Host-sw_session=${hostToken}`;
+    const summary = async (value: string) =>
+      (
+        await built.app.inject({
+          method: "GET",
+          url: "/api/v1/admin/active-room",
+          headers: { cookie: value },
+        })
+      ).json<{ id: string; seatStamp: string | null }>();
+    const initial = await summary(cookie);
+    expect(initial.seatStamp).toMatch(/^[a-f0-9]{64}$/);
+    const other = await login("Host");
+    expect(
+      (await summary(`__Host-sw_session=${other.sessionToken}`)).seatStamp,
+    ).toBeNull();
+    built.roomService.takeoverAccountRoom(other.session);
+    expect((await summary(cookie)).seatStamp).toBeNull();
+    built.roomService.takeoverAccountRoom(
+      built.authService.authenticate(hostToken),
+    );
+    const renewed = await summary(cookie);
+    expect(renewed.seatStamp).not.toBe(initial.seatStamp);
+    const session = (
+      await built.app.inject({
+        method: "GET",
+        url: `/api/v1/rooms/${roomId}/bootstrap`,
+        headers: { cookie },
+      })
+    ).json<{ seatStamp: string; csrfToken: string }>();
+    expect(session.seatStamp).toBe(renewed.seatStamp);
+    const close = (stamp: string) =>
+      built.app.inject({
+        method: "PATCH",
+        url: `/api/v1/rooms/${roomId}`,
+        headers: {
+          cookie,
+          origin,
+          "x-expected-seat": stamp,
+          "x-csrf-token": session.csrfToken,
+        },
+        payload: { close: true },
+      });
+    expect((await close(initial.seatStamp!)).statusCode).toBe(409);
+    expect((await summary(cookie)).id).toBe(roomId);
+    expect((await close(session.seatStamp)).statusCode).toBe(200);
+  });
+
   it("preserves the lease epoch on status reads and 24 hour session rotation", async () => {
     const viewer = await joinViewer();
     const original = tokenIdentity(

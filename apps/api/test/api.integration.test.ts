@@ -976,17 +976,21 @@ describe("SimpleWatch API", () => {
     expect(result.statusCode).toBe(204);
 
     const subtitleContent = "WEBVTT\n\n00:00.000 --> 00:01.000\n你好\n";
-    const subtitleJobResponse = await built.app.inject({
-      method: "POST",
-      url: `/api/v1/admin/media/${mediaId}/subtitles`,
-      headers: {
-        cookie: admin.cookie,
-        origin,
-        "x-csrf-token": admin.csrfToken,
-      },
-      payload: { language: "zh-CN", label: "中文", content: subtitleContent },
-    });
+    const uploadTrack = (content = subtitleContent) =>
+      built.app.inject({
+        method: "POST",
+        url: `/api/v1/admin/media/${mediaId}/subtitles`,
+        headers: {
+          cookie: admin.cookie,
+          origin,
+          "x-csrf-token": admin.csrfToken,
+        },
+        payload: { language: "zh-CN", label: "中文", content },
+      });
+    expect((await uploadTrack("incorrect VTT header")).statusCode).toBe(400);
+    const subtitleJobResponse = await uploadTrack();
     expect(subtitleJobResponse.statusCode).toBe(202);
+    expect((await uploadTrack()).statusCode).toBe(409);
     const subtitleJobId = subtitleJobResponse.json<{ jobId: string }>().jobId;
     const subtitleClaim = await built.app.inject({
       method: "POST",
@@ -1000,6 +1004,7 @@ describe("SimpleWatch API", () => {
       payload: { storageKey: string; contentBase64: string };
     }>();
     expect(subtitleJob.id).toBe(subtitleJobId);
+    expect((await uploadTrack()).statusCode).toBe(409);
     const subtitleBytes = Buffer.from(
       subtitleJob.payload.contentBase64,
       "base64",
@@ -1039,6 +1044,7 @@ describe("SimpleWatch API", () => {
     expect(subtitle.statusCode).toBe(200);
     expect(subtitle.headers["content-type"]).toContain("text/vtt");
     expect(subtitle.body).toBe(subtitleContent);
+    expect((await uploadTrack()).statusCode).toBe(409);
 
     const content = await built.app.inject({
       method: "GET",

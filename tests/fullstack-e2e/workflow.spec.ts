@@ -17,9 +17,13 @@ test("real admin creates a room and a second browser joins read-only", async ({
   const subtitleInput = page.getByLabel("为 media-smoke.mp4 添加字幕");
   await expect(subtitleInput).toBeVisible({ timeout: 20_000 });
   await subtitleInput.setInputFiles("test-data/subtitles/predeploy.vtt");
-  await expect(
-    page.getByText(/字幕 predeploy.vtt 已进入处理队列/),
-  ).toBeVisible();
+  const subtitleDialog = page.getByRole("dialog", { name: "添加字幕" });
+  await expect(subtitleDialog).toContainText("media-smoke.mp4");
+  await expect(subtitleDialog.getByLabel("字幕语言")).toHaveValue("und");
+  await subtitleDialog.getByLabel("字幕语言").selectOption("en");
+  await expect(subtitleDialog.getByLabel("显示名称")).toHaveValue("英语");
+  await subtitleDialog.getByRole("button", { name: "上传字幕" }).click();
+  await expect(page.getByText("字幕「英语」已进入处理队列")).toBeVisible();
 
   await page.getByRole("button", { name: /开启放映室/ }).click();
   await page.getByRole("button", { name: "进入主持房间" }).click();

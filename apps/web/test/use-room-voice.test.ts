@@ -47,6 +47,9 @@ it("ducks only audible voices or your own active mic, even without another speak
   active.push("self");
   state.microphone = "transmitting";
   expect(level()).toBe(0);
+  state.microphoneIssue = "recovering";
+  expect(level()).toBe(1);
+  state.microphoneIssue = null;
   state.temporaryMicGain = 0;
   expect(level()).toBe(1);
 });

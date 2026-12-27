@@ -94,6 +94,52 @@ it("uses native volume without opening a context or moving playback", () => {
 });
 
 it.each(["locked", "throws"] as const)(
+  "never falls back to full volume for a quiet %s mix",
+  (mode) => {
+    const { media, report, context, output } = setup(mode);
+    const video = media();
+    const quiet = { level: 0.07, priming: false };
+    output.apply(video, quiet);
+    expect(video).toMatchObject({ muted: true, volume: 1, currentTime: 37 });
+    expect(report).toHaveBeenLastCalledWith(true);
+    context.state = "suspended";
+    context.resume.mockImplementation(() => Promise.resolve());
+    output.unlock();
+    output.apply(video, quiet);
+    expect(video.muted).toBe(true);
+    expect(context.createMediaElementSource).not.toHaveBeenCalled();
+    context.state = "running";
+    context.createMediaElementSource.mockImplementationOnce(() => {
+      throw new Error("media audio unavailable");
+    });
+    output.apply(video, quiet);
+    expect(report).toHaveBeenLastCalledWith(true);
+    expect(video.muted).toBe(true);
+    output.apply(video, quiet);
+    expect(report).toHaveBeenLastCalledWith(false);
+    expect(output.level(video)).toBe(0.07);
+    expect(video.currentTime).toBe(37);
+    output.dispose();
+  },
+);
+
+it("can still explicitly mute or choose full native volume if Web Audio is unavailable", () => {
+  const { media, output, report } = setup("locked");
+  vi.stubGlobal("AudioContext", undefined);
+  const video = media(new Stream([{}]));
+  output.unlock();
+  output.apply(video, mix);
+  expect(video.muted).toBe(true);
+  expect(report).toHaveBeenLastCalledWith(true);
+  output.apply(video, { ...mix, level: 0 });
+  expect(video.muted).toBe(true);
+  expect(report).toHaveBeenLastCalledWith(false);
+  output.apply(video, { ...mix, level: 1 });
+  expect(video.muted).toBe(false);
+  expect(report).toHaveBeenLastCalledWith(false);
+});
+
+it.each(["locked", "throws"] as const)(
   "restores %s VOD gain after priming and interruption",
   async (mode) => {
     const { media, opened, context, output, gain, report } = setup(mode);

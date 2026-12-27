@@ -59,6 +59,13 @@ export class ProgramOutput {
     if (this.current) this.apply(this.current, this.mix);
   }
 
+  private useNative(video: HTMLVideoElement, mix: Mix) {
+    const accepted = applyProgramOutput(video, mix);
+    if (!accepted) this.needsGain = true;
+    const audible = !mix.priming && mix.level > 0;
+    this.report(audible && (!accepted || this.sources.has(video)));
+  }
+
   // A MediaStreamAudioSourceNode keeps playing independently of the video.
   // Follow local playback without touching the microphone or the voice graph.
   private readonly followLivePlayback = () => this.restore();
@@ -84,13 +91,7 @@ export class ProgramOutput {
       !needRoute ||
       (!track && !video.hasAttribute("src"))
     ) {
-      applyProgramOutput(video, mix);
-      this.report(
-        !!this.needsGain &&
-          needRoute &&
-          !context &&
-          !!(track || video.hasAttribute("src")),
-      );
+      this.useNative(video, mix);
       return;
     }
     if (!this.path && context.state === "running") {
@@ -116,15 +117,13 @@ export class ProgramOutput {
           video.addEventListener("playing", this.followLivePlayback);
         }
       } catch {
-        applyProgramOutput(video, mix);
-        this.report(true);
+        this.useNative(video, mix);
         return;
       }
     }
     if (!this.path) {
       // Never move native audio into a suspended graph.
-      applyProgramOutput(video, mix);
-      this.report(true);
+      this.useNative(video, mix);
       return;
     }
     // The video element remains the sole VOD source. WebRTC has a distinct
@@ -135,7 +134,7 @@ export class ProgramOutput {
     param.cancelScheduledValues(time);
     if (this.level(video) === 0) param.setValueAtTime(0, time);
     else param.setTargetAtTime(mix.level, time, 0.012);
-    this.report(context.state !== "running");
+    this.report(context.state !== "running" && mix.level > 0 && !mix.priming);
   }
 
   public level(video: HTMLVideoElement) {

@@ -117,6 +117,7 @@ export interface LiveStatus {
 
 export interface ActiveRoomSummary {
   id: string;
+  seatStamp?: string | null;
   createdAt: string;
   memberCount: number;
   onlineCount: number;

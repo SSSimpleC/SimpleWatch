@@ -84,7 +84,10 @@ export class LiveFreezeRecovery {
     return true;
   }
 
-  public shouldRecover(current: FreezeObservation): boolean {
+  public shouldRecover(
+    current: FreezeObservation,
+    onRetryLimit?: () => void,
+  ): boolean {
     if (!current.foreground) this.latencyWindow = null;
     const previous = this.previous;
     this.previous = current;
@@ -123,7 +126,7 @@ export class LiveFreezeRecovery {
       this.disconnectedSince ??= previous.atMs;
       if (current.atMs - this.disconnectedSince < 5_000) return false;
       this.disconnectedSince = null;
-      return this.requestRetry(current.atMs);
+      return this.reserveRecovery(current.atMs, onRetryLimit);
     }
     if (current.videoBytesReceived <= previous.videoBytesReceived) {
       this.stalledSince = null;
@@ -131,9 +134,17 @@ export class LiveFreezeRecovery {
     }
     this.stalledSince ??= previous.atMs;
     if (current.atMs - this.stalledSince < 3_000) return false;
-    if (!this.requestRetry(current.atMs)) return false;
+    if (!this.reserveRecovery(current.atMs, onRetryLimit)) return false;
     this.stalledSince = null;
     return true;
+  }
+
+  // Notify only after a confirmed freeze or silent disconnect, not for
+  // optional live-edge optimisation or merely using the second retry.
+  private reserveRecovery(atMs: number, onRetryLimit?: () => void): boolean {
+    if (this.requestRetry(atMs)) return true;
+    onRetryLimit?.();
+    return false;
   }
 
   /** The same budget covers explicit connection errors, avoiding two independent retry loops. */

@@ -3,7 +3,13 @@ import type { VoiceSinkState } from "./audio-graph.js";
 
 export type VoiceMode = "dialogue" | "original";
 export type NoiseLevel = 0 | 1 | 2 | 3 | 4;
-export type NoiseState = "off" | "system" | "loading" | "active" | "fallback";
+export type NoiseState =
+  | "off"
+  | "system"
+  | "loading"
+  | "waiting"
+  | "active"
+  | "fallback";
 export const isNoiseLevel = (level: unknown): level is NoiseLevel =>
   typeof level === "number" &&
   Number.isInteger(level) &&
@@ -46,6 +52,8 @@ export type VoiceMicrophoneState =
   | "armed"
   | "transmitting"
   | "error";
+// Orthogonal to ownership: a blocked sender still has a closable microphone.
+export type VoiceMicrophoneIssue = "recovering" | "interrupted" | "unpublished";
 
 export interface VoiceParticipantState {
   memberId: string;
@@ -69,6 +77,7 @@ export interface VoiceSessionState {
   sink?: VoiceSinkState;
   output: VoiceOutputState;
   microphone: VoiceMicrophoneState;
+  microphoneIssue?: VoiceMicrophoneIssue | null;
   participants: readonly VoiceParticipantState[];
   inputLevel: number;
   inputOverloaded: boolean;
@@ -115,6 +124,7 @@ export const initialVoiceState: VoiceSessionState = {
   localMicrophoneEnabled: false,
   output: "awaiting-gesture",
   microphone: "off",
+  microphoneIssue: null,
   participants: [],
   inputLevel: 0,
   inputOverloaded: false,

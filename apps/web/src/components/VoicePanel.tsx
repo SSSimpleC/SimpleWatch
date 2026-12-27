@@ -14,7 +14,12 @@ import {
   type VoiceSinkState,
 } from "../voice/output-device.js";
 import type { PushToTalkSource } from "../voice/session.js";
-import type { NoiseState, NoiseLevel } from "../voice/types.js";
+import { isUnmodifiedPress } from "../voice/push-to-talk-key.js";
+import type {
+  NoiseState,
+  NoiseLevel,
+  VoiceMicrophoneIssue,
+} from "../voice/types.js";
 import "./voice-panel.css";
 
 export interface VoicePanelProps {
@@ -22,6 +27,7 @@ export interface VoicePanelProps {
   onPreferencesChange(edit: AudioPreferenceEdit): void;
   selfName: string;
   noiseState?: NoiseState;
+  onApplyNoise?(this: void): void;
   temporaryGain?: number;
   onTemporaryGain?(this: void, value: number): void;
   connection:
@@ -34,6 +40,7 @@ export interface VoicePanelProps {
     | "unsupported";
   output: "awaiting-gesture" | "running" | "interrupted" | "failed";
   microphone: "off" | "requesting" | "armed" | "transmitting" | "error";
+  microphoneIssue?: VoiceMicrophoneIssue | null;
   inputDevices: readonly { deviceId: string; label: string }[];
   outputDevices: readonly { deviceId: string; label: string }[];
   sink: VoiceSinkState;
@@ -75,8 +82,17 @@ const microphoneText: Record<VoicePanelProps["microphone"], string> = {
   requesting: "等待麦克风授权",
   armed: "按键待命 · 麦克风仍在使用",
   transmitting: "麦克风开启 · 正在发送",
-  error: "麦克风暂不可用 · 仍可收听",
+  error: "麦克风暂不可用",
 };
+
+const sendState = {
+  recovering: { title: "发言恢复中", detail: "正在核验麦克风连接" },
+  interrupted: { title: "输入中断", detail: "麦克风仍开启，音频暂时中断" },
+  unpublished: {
+    title: "发送中断",
+    detail: "未能发送语音，可关闭麦克风后重开",
+  },
+} as const;
 
 const avatarColors = [
   ["#abcaff", "#729ee7"],
@@ -149,9 +165,11 @@ export function NoiseDial({
         <output htmlFor={id}>
           {state === "loading"
             ? "正在准备"
-            : state === "fallback" && value > 1
-              ? "已回退到系统"
-              : labels[value]}
+            : state === "waiting" && value > 1
+              ? "等待停顿"
+              : state === "fallback" && value > 1
+                ? "已回退到系统"
+                : labels[value]}
         </output>
       </div>
       <div
@@ -236,6 +254,21 @@ export function VoicePanel(props: VoicePanelProps) {
   const volumeChange = (value: number) => update({ callVolume: value });
   const needsOutput = connection === "connected" && props.output !== "running";
   const warning = sinkWarning[props.sink];
+  const canResumeInHeader =
+    needsOutput && !warning && props.microphoneIssue === "interrupted";
+  const issue =
+    capturing && props.microphoneIssue
+      ? sendState[props.microphoneIssue]
+      : null;
+  const mutedInput = capturing && gain === 0;
+  const transmitting =
+    microphone === "transmitting" &&
+    !issue &&
+    !mutedInput &&
+    connection === "connected";
+  const micStatus =
+    issue?.detail ??
+    (mutedInput ? "增益为零 · 仍在采集" : microphoneText[microphone]);
   const listenLabel = p.callVolume === 0 ? "恢复语音总音量" : "静音所有语音";
   const micLabel = capturing
     ? "关闭麦克风"
@@ -245,7 +278,8 @@ export function VoicePanel(props: VoicePanelProps) {
         ? "启用按键说话"
         : "打开麦克风";
   const localState =
-    capturing && gain === 0
+    issue?.title ??
+    (mutedInput
       ? "增益为零"
       : (
           {
@@ -255,7 +289,7 @@ export function VoicePanel(props: VoicePanelProps) {
             transmitting: "麦克风开启",
             error: "开麦失败",
           } as const
-        )[microphone];
+        )[microphone]);
   const summary =
     connection === "connected" ? localState : connectionText[connection];
   const show = (key: StripKey | null) => {
@@ -267,7 +301,7 @@ export function VoicePanel(props: VoicePanelProps) {
     dismissTimer.current = window.setTimeout(() => {
       if (
         !root.current?.querySelector(
-          ".dock-gain:active, .dock-gain:focus-visible, .dock-control:hover",
+          ".dock-gain:active, .dock-control :focus-visible, .dock-control:hover",
         )
       )
         setActive(null);
@@ -307,7 +341,17 @@ export function VoicePanel(props: VoicePanelProps) {
         className="dock-control"
         data-expanded={active === key}
         onPointerEnter={(event) => {
-          if (event.pointerType === "mouse") show(key);
+          if (event.pointerType !== "mouse") return;
+          // Hover must not hide a keyboard adjustment and send the next
+          // arrow key to the Host's room-wide seek shortcut.
+          if (
+            active !== key &&
+            root.current?.querySelector(
+              ".dock-control[data-expanded=true] :focus-visible, .dock-gain:active",
+            )
+          )
+            return;
+          show(key);
         }}
         onPointerLeave={(event) => {
           if (event.pointerType === "mouse") hide();
@@ -330,8 +374,15 @@ export function VoicePanel(props: VoicePanelProps) {
           className="dock-orb"
           type="button"
           aria-label={action}
-          aria-description={label + "，" + value + "%。三点菜单可精确调节。"}
+          aria-description={
+            (mic && issue ? issue.detail + "。" : "") +
+            label +
+            "，" +
+            value +
+            "%。三点菜单可精确调节。"
+          }
           data-off={off}
+          data-issue={(mic && (Boolean(issue) || mutedInput)) || undefined}
           data-mic={mic}
           aria-pressed={mic ? capturing : off}
           disabled={mic && disabled}
@@ -405,78 +456,82 @@ export function VoicePanel(props: VoicePanelProps) {
       </div>
     );
   }
+  const listeningMessage = warning ? (
+    <div className="dock-notice">
+      <span role="alert">
+        {warning} 已暂停收听，
+        {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
+      </span>
+      <button type="button" onClick={props.onRetryOutput}>
+        重试收听
+      </button>
+      <button type="button" onClick={() => update({ outputDeviceId: "" })}>
+        改用系统默认
+      </button>
+    </div>
+  ) : connection === "other-tab" && props.onTakeover ? (
+    <button type="button" className="dock-connect" onClick={props.onTakeover}>
+      在此标签页使用语音
+    </button>
+  ) : connection === "error" || connection === "idle" ? (
+    <button type="button" className="dock-connect" onClick={props.onRetry}>
+      重新连接语音
+    </button>
+  ) : needsOutput ? (
+    <button
+      type="button"
+      className="dock-connect"
+      onClick={props.onEnableAudio}
+    >
+      <Icon name="headphones" size={18} />
+      {props.output === "awaiting-gesture" ? "启用语音收听" : "恢复语音收听"}
+    </button>
+  ) : null;
+  const captureMessage = (
+    <>
+      {props.restoreBlocked &&
+        !capturing &&
+        connection === "connected" &&
+        p.microphoneOnEntry && (
+          <p className="dock-tip" role="status">
+            暂未恢复麦克风，请手动开启。
+          </p>
+        )}
+      {props.microphoneError && (
+        <p className="dock-tip" role="alert">
+          {props.microphoneError}
+          {!warning &&
+            !needsOutput &&
+            !props.microphoneError.includes("收听") &&
+            "；收听与影片播放不受影响。"}
+        </p>
+      )}
+      {props.error && (
+        <p className="dock-tip" role="alert">
+          {props.error}
+        </p>
+      )}
+      {mutedInput && !issue && (
+        <p className="dock-tip" role="status">
+          当前增益为 0%，麦克风仍在采集。
+        </p>
+      )}
+    </>
+  );
   return (
     <div className="voice-panel" ref={root}>
       <div className="voice-panel__desktop" aria-label="同场声音" role="group">
         <div className="dock-messages">
-          {warning ? (
-            <div className="dock-notice">
-              <span role="alert">
-                {warning} 已暂停收听，
-                {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
-              </span>
-              <button type="button" onClick={props.onRetryOutput}>
-                重试收听
-              </button>
-              <button
-                type="button"
-                onClick={() => update({ outputDeviceId: "" })}
-              >
-                改用系统默认
-              </button>
-            </div>
-          ) : connection === "other-tab" && props.onTakeover ? (
-            <button
-              type="button"
-              className="dock-connect"
-              onClick={props.onTakeover}
-            >
-              在此标签页使用语音
-            </button>
-          ) : connection === "error" || connection === "idle" ? (
-            <button
-              type="button"
-              className="dock-connect"
-              onClick={props.onRetry}
-            >
-              重新连接语音
-            </button>
-          ) : needsOutput ? (
-            <button
-              type="button"
-              className="dock-connect"
-              onClick={props.onEnableAudio}
-            >
-              <Icon name="headphones" size={18} />
-              {props.output === "awaiting-gesture"
-                ? "启用语音收听"
-                : "恢复语音收听"}
-            </button>
-          ) : null}
-          {props.restoreBlocked &&
-            !capturing &&
-            connection === "connected" &&
-            p.microphoneOnEntry && (
-              <p className="dock-tip" role="status">
-                暂未恢复麦克风，请手动开启。
-              </p>
-            )}
-          {props.microphoneError && (
-            <p className="dock-tip" role="alert">
-              {props.microphoneError}
-              {!props.microphoneError.includes("收听") &&
-                "；收听与影片播放不受影响。"}
-            </p>
-          )}
-          {props.error && connection !== "error" && (
-            <p className="dock-tip" role="alert">
-              {props.error}
-            </p>
-          )}
-          {capturing && gain === 0 && (
-            <p className="dock-tip" role="status">
-              当前增益为 0%，麦克风仍在采集。
-            </p>
+          {!expanded && (
+            <>
+              {listeningMessage}
+              {captureMessage}
+              {issue && (
+                <p className="dock-tip" role="status">
+                  {issue.detail}
+                </p>
+              )}
+            </>
           )}
         </div>
         <div className="dock-main">
@@ -486,24 +541,19 @@ export function VoicePanel(props: VoicePanelProps) {
             onClick={open}
             aria-label="我的声音设置"
             aria-haspopup="dialog"
-            title={
-              connectionText[connection] + " · " + microphoneText[microphone]
-            }
+            title={connectionText[connection] + " · " + micStatus}
           >
             <VoiceAvatar
               size={36}
               name={props.selfName}
-              speaking={
-                microphone === "transmitting" &&
-                (props.microphoneLevel ?? 0) > 0.015
-              }
+              speaking={transmitting && (props.microphoneLevel ?? 0) > 0.015}
               level={props.microphoneLevel ?? 0}
             />
             <span className="dock-person-text">
               <strong>{props.selfName}</strong>
               <span>{summary}</span>
               <span className="sr-only">
-                {connectionText[connection]}，{microphoneText[microphone]}
+                {connectionText[connection]}，{micStatus}
               </span>
             </span>
           </button>
@@ -523,10 +573,10 @@ export function VoicePanel(props: VoicePanelProps) {
             <Icon name="dots" size={22} />
           </button>
         </div>
-        {p.pushToTalk && capturing && (
+        {p.pushToTalk && capturing && !issue && (
           <PushToTalkButton
             onPress={props.onPushToTalk}
-            transmitting={microphone === "transmitting"}
+            transmitting={transmitting}
           />
         )}
       </div>
@@ -567,7 +617,9 @@ export function VoicePanel(props: VoicePanelProps) {
           </button>
         </header>
         <div className="voice-input-row">
-          <strong>{microphoneText[microphone]}</strong>
+          <strong role="status" data-issue={Boolean(issue) || undefined}>
+            {micStatus}
+          </strong>
           {capturing && (
             <AudioMeter
               label="我的麦克风输入电平"
@@ -583,13 +635,18 @@ export function VoicePanel(props: VoicePanelProps) {
           >
             {micLabel}
           </button>
+          {expanded && canResumeInHeader && (
+            <button
+              type="button"
+              className="voice-recover-audio"
+              onClick={props.onEnableAudio}
+            >
+              恢复语音收听
+            </button>
+          )}
         </div>
         <div className="voice-option-scroll">
-          {props.error && connection === "error" && (
-            <p className="dock-tip" role="alert">
-              {props.error}
-            </p>
-          )}
+          {expanded && !warning && !canResumeInHeader && listeningMessage}
           <section className="voice-option-group">
             <VoiceModeSelect
               id={id + "-mode"}
@@ -606,6 +663,19 @@ export function VoicePanel(props: VoicePanelProps) {
                 })
               }
             />
+            {transmitting &&
+              !p.pushToTalk &&
+              props.noiseState === "waiting" &&
+              p.mode === "dialogue" &&
+              (p.noiseLevel ?? 2) >= 2 &&
+              props.onApplyNoise && (
+                <div className="dock-notice">
+                  <span role="status">底噪较大时，可在说话间隙手动切换。</span>
+                  <button type="button" onClick={props.onApplyNoise}>
+                    立即应用
+                  </button>
+                </div>
+              )}
             {p.mode === "original" && (
               <p>原声不请求回声消除，请戴耳机。系统处理不一定关闭。</p>
             )}
@@ -615,6 +685,7 @@ export function VoicePanel(props: VoicePanelProps) {
               devices={props.inputDevices}
               onChange={(inputDeviceId) => update({ inputDeviceId })}
             />
+            {expanded && captureMessage}
             <AudioLevelControl
               label="我的麦克风发送增益"
               displayLabel="麦克风增益"
@@ -642,6 +713,7 @@ export function VoicePanel(props: VoicePanelProps) {
               devices={props.outputDevices}
               onChange={(outputDeviceId) => update({ outputDeviceId })}
             />
+            {expanded && warning && listeningMessage}
             <AudioLevelControl
               label="语音总音量"
               id={id + "-volume"}
@@ -771,9 +843,9 @@ function PushToTalkButton({
       onLostPointerCapture={(event) => release(event.pointerId)}
       onKeyDown={(event) => {
         const source = buttonKey(event);
-        if (source) {
+        if (source && isUnmodifiedPress(event.nativeEvent)) {
           event.preventDefault();
-          if (!event.repeat) press(source);
+          press(source);
         }
       }}
       onKeyUp={(event) => {

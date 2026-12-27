@@ -70,10 +70,29 @@ describe("Host room relay status", () => {
     };
 
     expect(programRelayStatus(item, [transfer])).toEqual({
-      label: "正在传往云端",
-      eta: "约 20 秒后可用",
+      label: "正在传往云端 50%",
+      eta: "约 20 秒后传完",
       tone: "working",
     });
+    const queued = programItem({ preparationState: "queued", mediaId: null });
+    expect(programRelayStatus(queued, [transfer])).toEqual(
+      programRelayStatus(item, [transfer]),
+    );
+    expect(
+      programRelayStatus(queued, [{ ...transfer, catalogVersionId: "other" }]),
+    ).toEqual({ label: "等待家庭服务器", tone: "waiting", eta: null });
+    expect(
+      programRelayStatus(queued, [{ ...transfer, state: "ready" }]),
+    ).toEqual({ label: "正在关联云片", tone: "working", eta: null });
+    expect(
+      programRelayStatus(queued, [{ ...transfer, transferredBytes: 4000 }]),
+    ).toEqual({ label: "上传完成，等待核验", tone: "working", eta: null });
+    expect(
+      programRelayStatus(queued, [{ ...transfer, state: "source_changed" }]),
+    ).toMatchObject({ label: "家庭原片已更新", tone: "failed", eta: null });
+    expect(
+      programRelayStatus(queued, [{ ...transfer, state: "processing" }]),
+    ).toEqual({ label: "云端正在整理", tone: "working", eta: null });
     expect(
       programRelayStatus(item, [{ ...transfer, id: "old-upload" }]).eta,
     ).toBeNull();

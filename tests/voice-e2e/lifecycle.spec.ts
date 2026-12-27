@@ -748,6 +748,20 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         /按键待命 · 麦克风仍在使用$/,
       );
       const pttButton = page.locator(".voice-panel__ptt:visible");
+      await pttButton.focus();
+      for (const [modifier, key] of [
+        ["Shift", "Space"],
+        ["Control", "Enter"],
+      ] as const) {
+        await page.keyboard.down(modifier);
+        await page.keyboard.down(key);
+        try {
+          await expect(pttButton).toHaveAttribute("aria-pressed", "false");
+        } finally {
+          await page.keyboard.up(key);
+          await page.keyboard.up(modifier);
+        }
+      }
       await pttButton.hover();
       await page.mouse.down();
       try {

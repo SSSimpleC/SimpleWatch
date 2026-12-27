@@ -4,8 +4,10 @@ import {
   type AccountSession,
   type RoomSnapshot,
 } from "./api.js";
+import { refreshSeat } from "./refresh-seat.js";
 
 export interface VoiceBootstrap {
+  seatStamp?: string;
   account: AccountSession["account"];
   snapshot: RoomSnapshot;
   memberId: string;
@@ -13,6 +15,7 @@ export interface VoiceBootstrap {
 }
 
 export interface VoiceCredentialContext {
+  stamp?: string | null;
   accountId: string;
   roomId: string;
   memberId: string;
@@ -70,17 +73,20 @@ export async function requestSeatCredential(
       } catch (error) {
         if (
           !(error instanceof ApiError) ||
+          error.status !== 401 ||
           error.code !== "CSRF_INVALID" ||
           attempt !== 0
         )
           throw error;
-        const bootstrap = await api<VoiceBootstrap>(
-          `/api/v1/rooms/${expected.roomId}/bootstrap`,
-          { signal: controller.signal },
+        const bootstrap = await refreshSeat(
+          expected.roomId,
+          expected.stamp,
+          controller.signal,
         );
         assertCurrent();
         if (
           bootstrap.account.id !== expected.accountId ||
+          (expected.stamp && bootstrap.seatStamp !== expected.stamp) ||
           bootstrap.memberId !== expected.memberId ||
           bootstrap.snapshot.roomId !== expected.roomId ||
           bootstrap.snapshot.status !== "active" ||

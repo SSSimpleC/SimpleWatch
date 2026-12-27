@@ -648,6 +648,15 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       const master = dock.getByRole("slider", { name: "语音总音量" });
       await expect(master).toHaveValue("50");
       await expect(master).toHaveAttribute("aria-orientation", "vertical");
+      if (page === host.page) {
+        await master.press("ArrowUp");
+        await dock
+          .getByRole("button", { name: "打开麦克风", exact: true })
+          .hover();
+        await expect(master).toBeFocused();
+        await master.press("ArrowDown");
+        await expect(master).toHaveValue("50");
+      }
       await master.press("Escape");
       await expect(master).toBeHidden();
     }

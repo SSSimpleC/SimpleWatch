@@ -3,6 +3,56 @@ export interface SubtitleSelection {
   readonly failed: string;
 }
 
+type Caption = {
+  readonly id: string;
+  readonly language: string;
+  readonly label: string;
+};
+export interface RoomCaptionChoice {
+  readonly seat: string;
+  readonly language: string | null;
+}
+
+// Earlier uploaders labelled every filename as zh-CN regardless of language.
+// Do not guess from a file extension, the title, or a previous film's track ID.
+function reliableLanguage(track: Caption): string | undefined {
+  const tag = track.language.trim().toLowerCase();
+  if (
+    !tag ||
+    tag === "und" ||
+    tag === "mul" ||
+    tag === "zxx" ||
+    (tag === "zh-cn" && /\.vtt$/i.test(track.label.trim()))
+  )
+    return;
+  return tag;
+}
+
+export function rememberSubtitle(
+  seat: string,
+  tracks: readonly Caption[],
+  id: string,
+): RoomCaptionChoice | undefined {
+  if (!id) return { seat, language: null };
+  const selected = tracks.find((track) => track.id === id);
+  const language = selected && reliableLanguage(selected);
+  return language ? { seat, language } : undefined;
+}
+
+export function nextSubtitle(
+  seat: string,
+  tracks: readonly Caption[],
+  choice: RoomCaptionChoice | undefined,
+): string | undefined {
+  if (!seat || !choice || choice.seat !== seat) return;
+  if (choice.language === null) return "";
+  const matches = tracks.filter(
+    (track) => track.language.trim().toLowerCase() === choice.language,
+  );
+  if (matches.length === 1 && matches[0] && reliableLanguage(matches[0]))
+    return matches[0].id;
+}
+
 // Bind to one film's elements. Keep native subtitle choices (including off)
 // and never reload the video to recover a failed WebVTT request.
 export function bindSubtitles(
@@ -12,14 +62,24 @@ export function bindSubtitles(
   const entries = Array.from(video.querySelectorAll("track"));
   let failed = "";
   let retrying: HTMLTrackElement | undefined;
+  let preferred: HTMLTrackElement | undefined;
   let disposed = false;
 
   function sync() {
     if (disposed || !video.isConnected) return;
-    const visible = entries.find(
+    const showing = entries.filter(
       (entry) =>
         entry.parentElement === video && entry.track.mode === "showing",
     );
+    const visible =
+      preferred && showing.includes(preferred) ? preferred : showing[0];
+    // Automatic selection can run after explicit selection as tracks attach.
+    // Resolve only collisions; a single choice (including native "off") wins.
+    if (showing.length > 1) {
+      for (const entry of showing)
+        if (entry !== visible) entry.track.mode = "disabled";
+    }
+    preferred = visible;
     if (visible) {
       failed = "";
       // A failed track can already be selected before we attach. A new src
@@ -57,13 +117,18 @@ export function bindSubtitles(
       if (disposed || !video.isConnected) return;
       failed = "";
       retrying = undefined;
+      preferred = entries.find(
+        (entry) =>
+          entry.dataset.captionId === id && entry.parentElement === video,
+      );
       for (const entry of entries) {
         if (entry.parentElement !== video) continue;
         const show = entry.dataset.captionId === id;
         // A disabled, failed TextTrack won't schedule another load when
         // Chromium sees its src change. Enable it before replacing the URL.
         const retry = show && entry.readyState === entry.ERROR;
-        entry.default = show;
+        // default is a hint to the browser's automatic selector, not a
+        // second channel for changing the currently visible track.
         entry.track.mode = show ? "showing" : "disabled";
         if (retry) {
           const url = new URL(entry.src);

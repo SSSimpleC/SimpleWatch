@@ -72,12 +72,24 @@ export interface RoomIdentity {
   readonly sessionHash: string;
   readonly accountId: string;
   readonly deviceId: string;
+  readonly acquiredAt: number;
   readonly roomId: string;
   readonly memberId: string;
   readonly nickname: string;
   readonly role: "host" | "member";
   readonly csrfHash: string;
   readonly expiresAt: number;
+}
+
+// Not a credential. Rotation of the cookie preserves the marker; reacquiring
+// the same member from another device does not.
+export function roomSeatStamp(
+  roomId: string,
+  memberId: string,
+  deviceId: string,
+  acquiredAt: number,
+): string {
+  return hashToken(`seat:${roomId}:${memberId}:${deviceId}:${acquiredAt}`);
 }
 
 export type AccountRoomEntry =
@@ -463,7 +475,7 @@ export class RoomService {
     });
   }
 
-  public getActiveRoomSummary(adminId: string) {
+  public getActiveRoomSummary(adminId: string, sessionHash?: string) {
     const room = this.database
       .prepare(
         `SELECT id, created_at FROM rooms
@@ -477,8 +489,19 @@ export class RoomService {
     const host = snapshot.members.find(
       (member) => member.id === snapshot.hostMemberId,
     );
+    const lease =
+      host && sessionHash ? getRtcLease(this.database, host.id) : undefined;
     return {
       id: room.id,
+      seatStamp:
+        lease && lease.session_hash === sessionHash
+          ? roomSeatStamp(
+              room.id,
+              lease.member_id,
+              lease.device_id,
+              lease.acquired_at,
+            )
+          : null,
       createdAt: new Date(room.created_at).toISOString(),
       memberCount: snapshot.members.length,
       onlineCount: snapshot.members.filter((member) => member.online).length,
@@ -506,7 +529,7 @@ export class RoomService {
     if (!sessionToken) throw unauthorized();
     const row = this.database
       .prepare(
-        `SELECT s.id_hash, s.account_id, s.device_id, s.csrf_hash,
+        `SELECT s.id_hash, s.account_id, s.device_id, s.csrf_hash, l.acquired_at,
                 s.absolute_expires_at AS expires_at,
                 m.room_id, m.member_id, m.nickname, m.role
          FROM account_sessions s
@@ -525,6 +548,7 @@ export class RoomService {
       | (RoomSessionRow & {
           readonly account_id: string;
           readonly device_id: string;
+          readonly acquired_at: number;
         })
       | undefined;
     if (!row) throw unauthorized();
@@ -535,6 +559,7 @@ export class RoomService {
       sessionHash: row.id_hash,
       accountId: row.account_id,
       deviceId: row.device_id,
+      acquiredAt: row.acquired_at,
       roomId: row.room_id,
       memberId: row.member_id,
       nickname: row.nickname,

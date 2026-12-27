@@ -170,9 +170,35 @@ describe("voice mixer UI contract", () => {
       effectiveInputDeviceId: "physical-mic",
       preferences: withMicrophoneGain(baseline.preferences, 0, "physical-mic"),
     });
-    expect(html).toContain("麦克风开启 · 正在发送");
+    expect(html).not.toContain("正在发送");
     expect(html).toContain("当前增益为 0%，麦克风仍在采集");
   });
+
+  it.each([
+    ["recovering", "发言恢复中"],
+    ["interrupted", "输入中断"],
+    ["unpublished", "发送中断"],
+  ] as const)(
+    "keeps capture releasable, but never claims to send during %s",
+    (issue, summary) => {
+      const html = render({
+        microphone: "transmitting",
+        microphoneIssue: issue,
+        microphoneLevel: 0.7,
+        output: "running",
+        preferences: { ...baseline.preferences, pushToTalk: true },
+      });
+      expect(html).toContain(summary);
+      expect(html).not.toContain("正在发送");
+      expect(html).not.toContain("按住说话，松开停止发送");
+      expect(html).toMatch(
+        /<button class="dock-orb"[^>]*aria-label="关闭麦克风"[^>]*data-issue="true"/,
+      );
+      expect(html).not.toMatch(
+        /<button class="dock-orb"[^>]*aria-label="关闭麦克风"[^>]*disabled/,
+      );
+    },
+  );
 
   it("labels PTT armed capture honestly and does not call it off", () => {
     const html = render({
@@ -211,12 +237,34 @@ describe("voice mixer UI contract", () => {
   it("separates a capture error and output overload from channel connectivity", () => {
     const html = render({
       microphoneError: "麦克风权限被拒绝",
+      output: "running",
       outputOverloaded: true,
     });
     expect(html).toContain("麦克风权限被拒绝；收听与影片播放不受影响。");
     expect(html).toContain("混音声音过强");
     expect(html).toContain("已加入语音频道");
     expect(html).not.toContain("语音连接待重试");
+  });
+
+  it("offers a voluntary quiet break only on an already sending mic", () => {
+    const props = {
+      microphone: "transmitting",
+      noiseState: "waiting",
+      output: "running",
+      onApplyNoise: noop,
+    } as const;
+    expect(render(props)).toContain("等待停顿");
+    expect(render(props)).toContain("立即应用");
+    expect(render({ ...props, microphone: "off" })).not.toContain("立即应用");
+    expect(render({ ...props, microphoneIssue: "recovering" })).not.toContain(
+      "立即应用",
+    );
+    expect(
+      render({
+        ...props,
+        preferences: { ...baseline.preferences, pushToTalk: true },
+      }),
+    ).not.toContain("立即应用");
   });
 
   it("gives desktop and mobile controls unique ids and stable accessible slider names", () => {

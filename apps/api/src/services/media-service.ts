@@ -320,30 +320,58 @@ export class MediaService {
     const media = this.getMediaRow(mediaId);
     if (media.state !== "published")
       throw conflict("MEDIA_NOT_READY", "媒体尚未发布");
-    const content = validateWebVtt(input.content);
+    let content;
+    try {
+      content = validateWebVtt(input.content);
+    } catch (error) {
+      throw new AppError(
+        400,
+        "SUBTITLE_INVALID",
+        error instanceof Error ? error.message : "字幕格式有误",
+      );
+    }
+    const label = input.label.normalize("NFC").trim();
     const jobId = uuidv7();
     const storageKey = createOpaqueToken(32);
     const now = this.now();
+    const payload = JSON.stringify({
+      storageKey,
+      language: input.language,
+      label,
+      contentBase64: Buffer.from(content).toString("base64"),
+    });
     this.database
-      .prepare(
-        `INSERT INTO media_jobs(
+      .transaction(() => {
+        const labels = this.database
+          .prepare(
+            `SELECT label FROM subtitles WHERE media_id = @id
+         UNION ALL
+         SELECT json_extract(payload_json,'$.label') AS label
+         FROM media_jobs WHERE kind = 'subtitle' AND state IN ('pending','leased')
+           AND media_id = @id AND json_valid(payload_json)`,
+          )
+          .all({ id: mediaId }) as { label: string | null }[];
+        if (
+          labels.some(
+            (row) =>
+              row.label?.normalize("NFC").trim().toLowerCase() ===
+              label.toLowerCase(),
+          )
+        )
+          throw conflict(
+            "SUBTITLE_LABEL_TAKEN",
+            "同名字幕已存在或正在处理中，请换个显示名称",
+          );
+        this.database
+          .prepare(
+            `INSERT INTO media_jobs(
           id, media_id, kind, state, attempts, not_before, lease_until,
           error_code, created_at, updated_at, payload_json
         ) VALUES (?, ?, 'subtitle', 'pending', 0, ?, NULL, NULL, ?, ?, ?)`,
-      )
-      .run(
-        jobId,
-        mediaId,
-        now,
-        now,
-        now,
-        JSON.stringify({
-          storageKey,
-          language: input.language,
-          label: input.label,
-          contentBase64: Buffer.from(content).toString("base64"),
-        }),
-      );
+          )
+          .run(jobId, mediaId, now, now, now, payload);
+      })
+      .immediate();
     return { jobId };
   }
 
@@ -404,9 +432,9 @@ export class MediaService {
       readonly sha256: string;
       readonly bytes: number;
     },
-  ): void {
+  ): string {
     const now = this.now();
-    this.database.transaction(() => {
+    return this.database.transaction(() => {
       const job = this.database
         .prepare(
           `SELECT media_id, payload_json FROM media_jobs
@@ -449,6 +477,7 @@ export class MediaService {
           now,
           jobId,
         );
+      return job.media_id;
     })();
   }
 

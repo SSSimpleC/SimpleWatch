@@ -26,18 +26,24 @@ const controls = [
     .map((role) => `[role~="${role}"]`),
 ].join(",");
 
-export function canStartGlobalPushToTalk(event: KeyboardEvent): boolean {
-  if (
-    event.code !== "Space" ||
+export function isUnmodifiedPress(event: KeyboardEvent): boolean {
+  return !(
     event.defaultPrevented ||
     event.repeat ||
     event.isComposing ||
-    event.key !== " " ||
     event.altKey ||
     event.ctrlKey ||
     event.metaKey ||
     event.shiftKey ||
-    event.getModifierState("AltGraph") ||
+    event.getModifierState("AltGraph")
+  );
+}
+
+export function canStartGlobalPushToTalk(event: KeyboardEvent): boolean {
+  if (
+    event.code !== "Space" ||
+    event.key !== " " ||
+    !isUnmodifiedPress(event) ||
     document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')
   )
     return false;

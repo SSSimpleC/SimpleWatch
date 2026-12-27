@@ -114,14 +114,69 @@ export function programTransferNotice(
   transfer: EdgeTransfer | undefined,
 ): ProgramRelayStatus | null {
   if (item.preparationState === "ready") return null;
+  if (
+    transfer &&
+    (transfer.id !== item.transferId ||
+      !item.catalogVersionId ||
+      transfer.catalogVersionId !== item.catalogVersionId)
+  )
+    transfer = undefined;
   if (transfer?.state === "cancel_requested")
     return { label: "取消中", tone: "waiting", eta: null };
   if (transfer?.state === "cancelled")
     return { label: "传输已取消", tone: "waiting", eta: null };
-  if (
-    transfer?.state === "blocked_storage" ||
-    item.preparationState === "blocked"
-  )
+  if (item.preparationState === "evicted") return null;
+  if (transfer?.state === "blocked_storage")
+    return { label: "云端空间不足", tone: "blocked", eta: null };
+  // The queue only stores milestones. Progress lives on the exact linked
+  // transfer; even a finished upload does not make the film playable.
+  if (transfer) {
+    switch (transfer.state) {
+      case "source_missing":
+        return { label: "家庭原片已移走", tone: "failed", eta: null };
+      case "source_changed":
+        return { label: "家庭原片已更新", tone: "failed", eta: null };
+      case "permission_denied":
+        return { label: "无法读取原片", tone: "failed", eta: null };
+      case "incompatible":
+        return { label: "原片格式不兼容", tone: "failed", eta: null };
+      case "failed":
+        return { label: "传输失败", tone: "failed", eta: null };
+    }
+    if (item.preparationState === "failed") return null;
+    switch (transfer.state) {
+      case "leased":
+      case "validating":
+        return { label: "正在核验家庭原片", tone: "working", eta: null };
+      case "uploading": {
+        const {
+          declaredBytes: total,
+          transferredBytes: sent,
+          etaSeconds,
+        } = transfer;
+        if (total > 0 && sent >= total)
+          return { label: "上传完成，等待核验", tone: "working", eta: null };
+        const percent =
+          total > 0
+            ? ` ${Math.min(99, Math.floor((sent / total) * 100))}%`
+            : "";
+        return {
+          label: `正在传往云端${percent}`,
+          tone: "working",
+          eta:
+            etaSeconds != null && etaSeconds > 0
+              ? `约 ${formatEta(etaSeconds)}传完`
+              : null,
+        };
+      }
+      case "received":
+      case "processing":
+        return { label: "云端正在整理", tone: "working", eta: null };
+      case "ready":
+        return { label: "正在关联云片", tone: "working", eta: null };
+    }
+  }
+  if (item.preparationState === "blocked")
     return { label: "云端空间不足", tone: "blocked", eta: null };
   return null;
 }
@@ -150,18 +205,11 @@ export function programRelayStatus(
   const transfer = programTransfer(item, transfers);
   const notice = programTransferNotice(item, transfer);
   if (notice) return notice;
-  const eta =
-    item.preparationState !== "uploading" ||
-    transfer?.state !== "uploading" ||
-    transfer.etaSeconds === null ||
-    transfer.etaSeconds === undefined
-      ? null
-      : `约 ${formatEta(transfer.etaSeconds)}可用`;
   const states: Record<
     ProgramQueueItem["preparationState"],
     Omit<ProgramRelayStatus, "eta">
   > = {
-    pending: { label: "等待进入预取窗口", tone: "waiting" },
+    pending: { label: "待准备", tone: "waiting" },
     queued: { label: "等待家庭服务器", tone: "waiting" },
     validating: { label: "正在核验家庭原片", tone: "working" },
     uploading: { label: "正在传往云端", tone: "working" },
@@ -171,7 +219,7 @@ export function programRelayStatus(
     failed: { label: "准备失败", tone: "failed" },
     evicted: { label: "缓存已回收", tone: "waiting" },
   };
-  return { ...states[item.preparationState], eta };
+  return { ...states[item.preparationState], eta: null };
 }
 
 export function playbackStateLabel(

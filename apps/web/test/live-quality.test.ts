@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import type { LiveStatus } from "../src/api.js";
 import { LiveFreezeRecovery } from "../src/live-playback.js";
+import { tabShareControl } from "../src/pages/room/LiveSources.js";
 import {
   classifyViewerHealth,
+  liveCloseCopy,
   liveQualityExplanation,
   type LiveViewerStats,
 } from "../src/pages/RoomPage.js";
@@ -19,6 +21,54 @@ const healthySource: LiveStatus = {
   sourceHealth: "good",
   checkedAt: new Date(0).toISOString(),
 };
+
+describe("interrupted tab sharing", () => {
+  const idle = {
+    eligible: true,
+    sourceState: "offline",
+    sourceType: undefined,
+  } as const;
+
+  it("offers manual reselection only after eligibility and a vacant source return", () => {
+    for (const blocked of [
+      { eligible: false },
+      { sourceState: undefined },
+      { sourceState: "unknown" },
+      { sourceType: "obs" },
+      { sourceType: "tab" },
+      { sourceState: "online" },
+    ] as const) {
+      const control = tabShareControl({ ...idle, ...blocked }, true);
+      expect(control.ready).toBe(false);
+      expect(control.notice).toContain("共享已停止");
+    }
+    const restored = tabShareControl(idle, true);
+    expect(restored.ready).toBe(true);
+    expect(restored.label).toContain("重新共享");
+    expect(restored.notice).toContain("重新选择");
+    expect(tabShareControl(idle, false).notice).toBe("");
+  });
+});
+
+describe("live room closure", () => {
+  it("describes browser capture separately from OBS", () => {
+    expect(liveCloseCopy("tab").confirm).toContain("网页共享");
+    expect(liveCloseCopy("tab").unconfirmed).toContain("关房尚未确认");
+  });
+
+  it.each(["obs", undefined] as const)(
+    "distinguishes closing a room from stopping external OBS (%s)",
+    (source) => {
+      const copy = liveCloseCopy(source);
+      expect(copy.confirm).toContain("在 OBS 中停止推流");
+      expect(copy.unconfirmed).toContain("关房尚未确认");
+      expect(copy.unconfirmed).toContain("在 OBS 中停止推流");
+      expect(copy.unconfirmed).toContain("放映控制");
+      expect(copy.unconfirmed).not.toContain("本机已停播");
+      if (source !== "obs") expect(copy.confirm).toContain("如使用 OBS");
+    },
+  );
+});
 
 describe("live quality diagnosis", () => {
   it("does not reconnect for ordinary jitter, missing measurements, packet loss, stalls or tab suspension", () => {

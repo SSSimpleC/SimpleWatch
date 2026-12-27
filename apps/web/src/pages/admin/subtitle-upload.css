@@ -1,0 +1,52 @@
+.studio-subtitle-form {
+  grid-template-columns: minmax(0, 1fr);
+  padding: clamp(20px, 6vw, 28px);
+}
+.studio-subtitle-form h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.studio-subtitle-form h2 svg {
+  color: var(--accent);
+}
+.studio-subtitle-form #subtitle-target {
+  display: grid;
+  gap: 4px;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--accent);
+}
+.studio-subtitle-form strong {
+  color: var(--paper);
+}
+.studio-subtitle-form #subtitle-target span {
+  font: 14px/1.5 var(--mono);
+  color: var(--muted);
+}
+.studio-subtitle-form p[role="alert"] {
+  color: var(--danger);
+}
+@media (orientation: landscape) and (max-height: 450px) and (min-width: 500px) {
+  .sw-confirm:has(.studio-subtitle-form) {
+    width: min(560px, calc(100vw - 36px));
+  }
+  .sw-confirm__body.studio-subtitle-form {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding: 14px 20px;
+    gap: 7px 14px;
+  }
+  .studio-subtitle-form > :is(h2, p, .sw-confirm__actions) {
+    grid-column: 1 / -1;
+  }
+  .studio-subtitle-form > label {
+    min-width: 0;
+    gap: 3px;
+  }
+  .studio-subtitle-form > label > :is(input, select) {
+    width: 100%;
+    min-width: 0;
+  }
+  .studio-subtitle-form .sw-confirm__actions {
+    margin-top: 5px;
+  }
+}

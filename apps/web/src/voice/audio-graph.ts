@@ -440,6 +440,10 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     this.speech?.setLevel(level);
   }
 
+  applyDuringPause(): void {
+    if (this.sending && this.volume > 0) this.speech?.applyDuringPause();
+  }
+
   setSending(sending: boolean): void {
     this.sending = sending;
     if (this.inputGate && this.context)

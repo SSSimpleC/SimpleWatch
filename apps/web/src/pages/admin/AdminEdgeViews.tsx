@@ -35,6 +35,8 @@ import {
   prepareEpisode,
   prepareEpisodePrompt,
   prepareEpisodeSuccess,
+  prepareEpisodeLabel,
+  samePreparation,
 } from "../../program-prepare.js";
 import { currentSessionGeneration } from "../../session-generation.js";
 import { programTransfer, programTransferNotice } from "../../room-program.js";
@@ -260,10 +262,7 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
           latest.revision !== program.revision ||
           latest.currentItemId === item.id ||
           !episode ||
-          episode.catalogVersionId !== item.catalogVersionId ||
-          episode.playbackState !== item.playbackState ||
-          episode.pinned !== item.pinned ||
-          !canPrepareEpisode(episode)
+          !samePreparation(item, episode)
         ) {
           setMessage("节目单已更新，请重新选择影片");
           return;
@@ -445,14 +444,18 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                     >
                       {notice?.label ?? preparationLabel(item.preparationState)}
                     </span>
-                    {notice?.tone === "blocked" && (
-                      <Link
-                        className="studio-inline-link"
-                        to="/admin?view=transfers"
-                      >
-                        查看传输
-                      </Link>
-                    )}
+                    {notice?.eta && <span>{notice.eta}</span>}
+                    {item.transferId &&
+                      (notice?.tone === "blocked" ||
+                        notice?.tone === "failed" ||
+                        (!notice && item.preparationState === "failed")) && (
+                        <Link
+                          className="studio-inline-link"
+                          to="/admin?view=transfers"
+                        >
+                          查看传输
+                        </Link>
+                      )}
                     <span>{playbackLabel(item.playbackState)}</span>
                     {item.pinned && <span>已置顶</span>}
                     {program.state === "active" &&
@@ -462,12 +465,12 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                           type="button"
                           className="studio-inline-link"
                           disabled={busy || !adminCsrf}
-                          aria-label={`重新准备 ${item.displayName}`}
+                          aria-label={`${prepareEpisodeLabel(item)} ${item.displayName}`}
                           onClick={() => void prepareItem(item)}
                         >
                           {pendingAction === `prepare:${item.id}`
                             ? "提交中…"
-                            : "重新准备"}
+                            : prepareEpisodeLabel(item)}
                         </button>
                       )}
                   </div>

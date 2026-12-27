@@ -62,6 +62,51 @@ function focus(sampleRate: number, channels: number) {
 
 describe("speech focus render thread", () => {
   it.each([44100, 48000])(
+    "keeps a noisy direct mic live until an explicit break, never repeating old samples at %i Hz",
+    (rate) => {
+      const audio = focus(rate, 1);
+      const render = (value: number) =>
+        audio.render([new Float32Array(rate / 100).fill(value)])[0]!;
+      const apply = () => audio.control.onmessage!({ data: { type: "apply" } });
+      for (let i = 0; i < 236; i++) {
+        if (i === 199) apply();
+        expect(render(0.125).every((x) => x === 0.125)).toBe(true);
+        if (i !== 235) audio.reply(i);
+      }
+      expect(audio.control.postMessage.mock.calls).toEqual([["waiting"]]);
+      apply();
+      apply();
+      audio.reply(235); // late result from before the handoff
+      for (let i = 0; i < 5; i++)
+        expect(render(0.25).every((x) => x === 0)).toBe(true);
+      expect(render(0.375).every((x) => x === 0.25)).toBe(true);
+      expect(audio.control.postMessage.mock.calls).toEqual([
+        ["waiting"],
+        ["active"],
+      ]);
+      audio.send(false);
+      apply();
+      expect(render(0.5).every((x) => x === 0)).toBe(true);
+      expect(audio.control.postMessage).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("still takes the next natural pause after an extended wait, ignoring stale apply", () => {
+    const audio = focus(48000, 1);
+    for (let i = 0; i < 207; i++) {
+      audio.render([new Float32Array(480).fill(i < 202 ? 0.32 : 0)]);
+      audio.reply(i);
+    }
+    expect(audio.control.postMessage.mock.calls).toEqual([["waiting"]]);
+    audio.render([new Float32Array(480)]);
+    audio.control.onmessage!({ data: { type: "apply" } });
+    expect(audio.control.postMessage.mock.calls).toEqual([
+      ["waiting"],
+      ["active"],
+    ]);
+  });
+
+  it.each([44100, 48000])(
     "measures the 50 ms PTT tail discarded by immediate release at %i Hz",
     (rate) => {
       const audio = focus(rate, 1);

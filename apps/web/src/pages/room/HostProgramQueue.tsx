@@ -6,7 +6,10 @@ import type {
 import { Link } from "react-router";
 import type { MouseEventHandler } from "react";
 import { Icon } from "../../components/Prism.js";
-import { canPrepareEpisode } from "../../program-prepare.js";
+import {
+  canPrepareEpisode,
+  prepareEpisodeLabel,
+} from "../../program-prepare.js";
 
 import {
   formatMediaTime,
@@ -152,7 +155,7 @@ export function HostProgramQueue({
       )}
       {held && (
         <p className="room-program-notice" role="status">
-          未看完的影片占用了预取位置。看完或在片库整理后可继续预取。
+          未看完的影片占用了预取位置。可单独准备下一集，保留当前进度。
         </p>
       )}
       {!loading && !error && !rows.length && (
@@ -187,6 +190,10 @@ export function HostProgramQueue({
             const notice =
               preparationNotice?.id === item.id ? preparationNotice : null;
             const controlsLocked = !controlsReady || Boolean(pendingItemId);
+            const needsAttention =
+              !canPrepare &&
+              Boolean(item.transferId) &&
+              (relay.tone === "failed" || relay.tone === "blocked");
             return (
               <li
                 key={item.id}
@@ -198,7 +205,12 @@ export function HostProgramQueue({
                 aria-current={current ? "true" : undefined}
                 data-up-next={upNext || undefined}
                 data-info-only={
-                  (!current && !ready && !canPrepare && !upNext) || undefined
+                  (!current &&
+                    !ready &&
+                    !canPrepare &&
+                    !upNext &&
+                    !needsAttention) ||
+                  undefined
                 }
               >
                 <span className="room-program-index">
@@ -267,8 +279,19 @@ export function HostProgramQueue({
                       disabled={controlsLocked || Boolean(preparingId)}
                       onClick={() => onPrepare(item)}
                     >
-                      {preparingId === item.id ? "正在请求" : "重新准备"}
+                      {preparingId === item.id
+                        ? "正在请求"
+                        : prepareEpisodeLabel(item)}
                     </button>
+                  ) : needsAttention ? (
+                    <Link
+                      className="room-light-action"
+                      aria-describedby={`program-film-${item.id}`}
+                      to="/admin?view=transfers"
+                      onClick={onManage}
+                    >
+                      查看传输 <Icon name="chevron-right" size={16} />
+                    </Link>
                   ) : (
                     <button
                       type="button"

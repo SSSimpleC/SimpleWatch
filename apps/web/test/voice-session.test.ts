@@ -659,12 +659,175 @@ describe("voice session privacy and lifetime", () => {
     browser.window.dispatchEvent(new Event("blur"));
     context.state = "suspended";
     context.dispatchEvent(new Event("statechange"));
+    expect(session.getState()).toMatchObject({
+      microphone: "transmitting",
+      microphoneIssue: "interrupted",
+      localMicrophoneEnabled: false,
+    });
     browser.window.dispatchEvent(new Event("focus"));
     await flush();
     expect(context.state).toBe("running");
+    expect(session.getState().microphoneIssue).toBeNull();
     expect(session.getState().microphone).toBe("transmitting");
     expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
   });
+
+  it.each([false, true])(
+    "treats a frozen running render clock as an interruption, not a new capture (PTT %s)",
+    async (ptt) => {
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone(ptt);
+      const context = FakeAudioContext.instances[0]!;
+      const track = FakeLocalAudioTrack.instances[0]!;
+      if (ptt) expect(session.setPushToTalkPressed(true)).toBe(true);
+      await flush();
+      expect(session.canRecaptureOnSourceChange()).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(session.getState().microphoneIssue).toBeNull();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(context.state).toBe("running");
+      expect(session.getState()).toMatchObject({
+        microphone: ptt ? "armed" : "transmitting",
+        output: "interrupted",
+        microphoneIssue: "interrupted",
+        inputLevel: 0,
+        localMicrophoneEnabled: false,
+      });
+      expect(session.canRecaptureOnSourceChange()).toBe(false);
+      expect(track.isMuted).toBe(ptt);
+      expect(session.setPushToTalkPressed(true)).toBe(false);
+      context.currentTime += 0.03;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.getState().microphoneIssue).toBeNull();
+      expect(track.isMuted).toBe(ptt);
+      expect(track.unmute).toHaveBeenCalledOnce();
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("does not count hidden time against the microphone clock or recapture from a hidden tab", async () => {
+    const session = createSession();
+    await session.connect();
+    await session.openMicrophone();
+    const context = FakeAudioContext.instances[0]!;
+    visibility("hidden");
+    expect(session.canRecaptureOnSourceChange()).toBe(false);
+    await vi.advanceTimersByTimeAsync(8000);
+    context.resume.mockResolvedValue(undefined);
+    visibility("visible");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(session.getState().microphoneIssue).toBeNull();
+    expect(session.canRecaptureOnSourceChange()).toBe(true);
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "waits for SDK upstream recovery without unmuting or recapturing (PTT %s)",
+    async (ptt) => {
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone(ptt);
+      const room = FakeRoom.instances[0]!;
+      const track = Object.assign(FakeLocalAudioTrack.instances[0]!, {
+        isUpstreamPaused: false,
+      });
+      reconnectParticipant(room, track);
+      if (ptt) expect(session.setPushToTalkPressed(true)).toBe(true);
+      await flush();
+      const raw = Object.assign(track.raw, { muted: true });
+      raw.dispatchEvent(new Event("mute"));
+      await flush();
+      track.isUpstreamPaused = true;
+      raw.muted = false;
+      raw.dispatchEvent(new Event("unmute"));
+      expect(session.getState().microphoneIssue).toBe("recovering");
+      expect(session.canRecaptureOnSourceChange()).toBe(false);
+      expect(session.setPushToTalkPressed(true)).toBe(false);
+      track.isUpstreamPaused = false;
+      // The user still sees "recovering" until the next status refresh.
+      expect(session.canRecaptureOnSourceChange()).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.getState().microphoneIssue).toBeNull();
+      expect(session.canRecaptureOnSourceChange()).toBe(true);
+      expect(track.isMuted).toBe(ptt);
+      expect(track.unmute).toHaveBeenCalledOnce();
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+      if (ptt) expect(session.setPushToTalkPressed(true)).toBe(true);
+    },
+  );
+
+  it("reports system mute immediately and recovers only the same live, published sender", async () => {
+    const onSpeakers = vi.fn();
+    const session = createSession({ onSpeakers });
+    await session.connect();
+    await session.openMicrophone();
+    const room = FakeRoom.instances[0]!;
+    const track = FakeLocalAudioTrack.instances[0]!;
+    const participant = Object.assign(reconnectParticipant(room, track), {
+      isMicrophoneEnabled: true,
+    });
+    const raw = Object.assign(track.raw, { muted: false });
+    const local = { identity: memberId };
+    room.emit("activeSpeakersChanged", [local]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([memberId]);
+    expect(session.getState().localMicrophoneEnabled).toBe(true);
+    visibility("hidden");
+    raw.muted = true;
+    raw.dispatchEvent(new Event("mute"));
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+    expect(session.getState()).toMatchObject({
+      microphone: "transmitting",
+      microphoneIssue: "interrupted",
+      localMicrophoneEnabled: false,
+    });
+    room.emit("activeSpeakersChanged", [local]);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+    participant.audioTrackPublications.clear();
+    raw.muted = false;
+    raw.dispatchEvent(new Event("unmute"));
+    expect(session.getState().microphoneIssue).toBe("unpublished");
+    participant.audioTrackPublications.set("mic", { track });
+    track.isMuted = true;
+    room.emit("trackMuted");
+    expect(session.getState().microphoneIssue).toBe("unpublished");
+    track.isMuted = false;
+    room.emit("trackUnmuted");
+    expect(session.getState()).toMatchObject({
+      microphoneIssue: null,
+      localMicrophoneEnabled: true,
+    });
+    expect(raw.stop).not.toHaveBeenCalled();
+    expect(track.unmute).toHaveBeenCalledOnce();
+    expect(participant.publishTrack).toHaveBeenCalledOnce();
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    await session.closeMicrophone();
+    raw.muted = true;
+    raw.dispatchEvent(new Event("mute"));
+    expect(session.getState().microphoneIssue).toBeNull();
+  });
+
+  it.each(["muted", "unpublished", "reconnecting"] as const)(
+    "does not grant a settings recapture for a %s microphone",
+    async (issue) => {
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone();
+      const room = FakeRoom.instances[0]!;
+      const track = FakeLocalAudioTrack.instances[0]!;
+      const participant = reconnectParticipant(room, track);
+      if (issue === "muted") Object.assign(track.raw, { muted: true });
+      if (issue === "unpublished") participant.audioTrackPublications.clear();
+      if (issue === "reconnecting") room.emit("reconnecting");
+      // Recheck live state even if no mute / unpublish event arrived yet.
+      expect(session.canRecaptureOnSourceChange()).toBe(false);
+      session.updateSettings({ ...settings, inputDeviceId: "other" });
+      await flush();
+      expect(session.getState().microphone).toBe("off");
+      expect(track.raw.readyState).toBe("ended");
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    },
+  );
 
   it("does not cancel a pending permission request because its previous device disappeared", async () => {
     const session = createSession();
@@ -861,8 +1024,16 @@ describe("voice session privacy and lifetime", () => {
         participant.publishTrack.mock.calls[0],
       );
       expect(gate.value).toBe(0);
+      expect(session.getState()).toMatchObject({
+        connection: "connected",
+        microphoneIssue: "recovering",
+        localMicrophoneEnabled: false,
+      });
+      expect(session.canRecaptureOnSourceChange()).toBe(false);
+      if (ptt) expect(session.setPushToTalkPressed(true)).toBe(false);
       finish();
       await flush();
+      expect(session.getState().microphoneIssue).toBeNull();
       expect(gate.value).toBe(ptt ? 0 : 1);
       expect(track.isMuted).toBe(ptt);
       expect(track.raw.readyState).toBe("live");
@@ -1048,6 +1219,7 @@ describe("voice session privacy and lifetime", () => {
   it("does not hide blocked remote decoder playout behind an advancing AudioContext", async () => {
     const session = createSession();
     await session.connect();
+    await session.openMicrophone();
     FakeRoom.instances[0]!.emit(
       "trackSubscribed",
       {
@@ -1063,10 +1235,13 @@ describe("voice session privacy and lifetime", () => {
       new DOMException("gesture", "NotAllowedError"),
     );
     await session.enableAudio();
-    FakeAudioContext.instances[0]!.currentTime += 1;
-    await vi.advanceTimersByTimeAsync(250);
+    for (let i = 0; i < 4; i++) {
+      FakeAudioContext.instances[0]!.currentTime += 0.25;
+      await vi.advanceTimersByTimeAsync(250);
+    }
     expect(session.getState().connection).toBe("connected");
     expect(session.getState().output).toBe("awaiting-gesture");
+    expect(session.getState().microphoneIssue).toBeNull();
     playback.play.mockResolvedValue(undefined);
     await session.enableAudio();
     expect(session.getState().output).toBe("running");
@@ -1378,6 +1553,35 @@ describe("push-to-talk", () => {
     await flush();
     expect(session.getState().microphone).toBe("armed");
     expect(FakeLocalAudioTrack.instances[0]?.isMuted).toBe(true);
+  });
+
+  it("distinguishes PTT standby from a real interruption and requires a fresh press", async () => {
+    const session = createSession();
+    await session.connect();
+    await session.openMicrophone(true);
+    const track = FakeLocalAudioTrack.instances[0]!;
+    const raw = Object.assign(track.raw, { muted: false });
+    expect(raw.enabled).toBe(false);
+    expect(session.getState().microphoneIssue).toBeNull();
+    expect(session.setPushToTalkPressed(true)).toBe(true);
+    await flush();
+    raw.muted = true;
+    raw.dispatchEvent(new Event("mute"));
+    await flush();
+    expect(session.getState()).toMatchObject({
+      microphone: "armed",
+      microphoneIssue: "interrupted",
+    });
+    expect(session.setPushToTalkPressed(true)).toBe(false);
+    raw.muted = false;
+    raw.dispatchEvent(new Event("unmute"));
+    await flush();
+    expect(track.isMuted).toBe(true);
+    expect(session.getState().microphoneIssue).toBeNull();
+    expect(session.setPushToTalkPressed(true)).toBe(true);
+    await flush();
+    expect(track.isMuted).toBe(false);
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
   });
 
   it("requires explicit arming; release and blur leave the same microphone armed", async () => {

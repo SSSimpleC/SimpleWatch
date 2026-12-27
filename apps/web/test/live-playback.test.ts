@@ -73,6 +73,22 @@ describe("bounded live freeze recovery", () => {
     expect(detector.requestRetry(10_000)).toBe(false);
     expect(detector.requestRetry(60_000)).toBe(true);
   });
+
+  it("signals a confirmed freeze at the limit without consuming another retry", () => {
+    const detector = new LiveFreezeRecovery();
+    const limited = vi.fn();
+    detector.requestRetry(0);
+    detector.requestRetry(1000);
+    for (const at of [2000, 3000, 4000])
+      expect(detector.shouldRecover(observation(at), limited)).toBe(false);
+    expect(limited).not.toHaveBeenCalled();
+    expect(detector.shouldRecover(observation(5000), limited)).toBe(false);
+    expect(limited).toHaveBeenCalledOnce();
+    for (const at of [6000, 7000, 8000])
+      detector.shouldRecover(observation(at, { renderedFrames: 31 }), limited);
+    expect(limited).toHaveBeenCalledOnce();
+    expect(detector.requestRetry(60_000)).toBe(true);
+  });
 });
 
 describe("silent WHEP disconnect", () => {
@@ -99,10 +115,13 @@ describe("silent WHEP disconnect", () => {
       expect(detector.shouldRecover(disconnected(at))).toBe(false);
     expect(detector.shouldRecover(disconnected(6000))).toBe(true);
     expect(detector.requestRetry(7000)).toBe(false);
-    for (let at = 7000; at <= 12000; at += 1000)
-      expect(detector.shouldRecover(disconnected(at, { generation: 2 }))).toBe(
-        false,
-      );
+    const limited = vi.fn();
+    for (let at = 7000; at <= 12000; at += 1000) {
+      expect(
+        detector.shouldRecover(disconnected(at, { generation: 2 }), limited),
+      ).toBe(false);
+      expect(limited).toHaveBeenCalledTimes(at === 12000 ? 1 : 0);
+    }
   });
 
   it.each([

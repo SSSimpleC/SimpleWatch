@@ -212,6 +212,7 @@ export const liveStatusSchema = z.object({
 export const activeRoomSummarySchema = z
   .object({
     id: roomIdSchema,
+    seatStamp: z.string().length(64).nullable().optional(),
     createdAt: z.iso.datetime(),
     memberCount: z.number().int().min(1).max(5),
     onlineCount: z.number().int().min(0).max(5),

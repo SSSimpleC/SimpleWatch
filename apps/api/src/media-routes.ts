@@ -52,12 +52,19 @@ export function registerMediaRoutes(
   mediaService: MediaService,
   internalToken: string,
   onSubtitlesReady: (mediaId: string) => void,
+  onLibraryChange: () => void,
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
 
   app.get(
     "/api/v1/media",
-    { schema: { response: { 200: z.array(mediaSchema) } } },
+    {
+      schema: {
+        response: {
+          200: z.array(mediaSchema.extend({ inActiveProgram: z.boolean() })),
+        },
+      },
+    },
     (request) => {
       authenticateHost(request, authService);
       return mediaService.listMedia();
@@ -343,12 +350,14 @@ export function registerMediaRoutes(
     },
     (request) => {
       requireInternal(request, internalToken);
-      return mediaService.failJob(
+      const outcome = mediaService.failJob(
         request.params.jobId,
         request.body.leaseToken,
         request.body.error,
         request.body.errorCode,
       );
+      if (outcome.state === "failed") notifyLibrary(request);
+      return outcome;
     },
   );
 
@@ -364,6 +373,7 @@ export function registerMediaRoutes(
       requireInternal(request, internalToken);
       const { leaseToken, ...result } = request.body;
       mediaService.completeJob(request.params.jobId, leaseToken, result);
+      notifyLibrary(request);
       return reply.status(204).send();
     },
   );
@@ -403,6 +413,14 @@ export function registerMediaRoutes(
       return reply.status(204).send();
     },
   );
+
+  function notifyLibrary(request: FastifyRequest) {
+    try {
+      onLibraryChange();
+    } catch {
+      request.log.warn("Library refresh notification skipped");
+    }
+  }
 
   app.get("/api/v1/internal/media/authorize", (request, reply) => {
     requireInternal(request, internalToken);

@@ -293,9 +293,11 @@ async function voiceJoined(
   expect(state.allBridgesSilent).toBe(true);
 }
 
-async function receivedAudio(listener: Client, speaker: Client) {
-  await enableVoiceOutput(listener.page);
-  await expectRemoteLevel(listener.page, speaker.username);
+async function receivedAudio(listener: Client, speaker: Client, away = false) {
+  if (!away) {
+    await enableVoiceOutput(listener.page);
+    await expectRemoteLevel(listener.page, speaker.username);
+  }
   const bridge = listener.page.locator(
     'audio[data-simplewatch-voice="playout-bridge"]',
   );
@@ -643,6 +645,26 @@ test("room continuity keeps both original microphones across tools, isolates PTT
     await login(viewer);
     for (const current of clients) {
       await voiceJoined(current, roomId, 0);
+      if (current === viewer) {
+        const first = await receivedAudio(viewer, host);
+        const v = viewer.page;
+        await v.getByRole("link", { name: "设置", exact: true }).click();
+        await expect(bar(v)).toContainText("麦克风已关");
+        const next = await receivedAudio(viewer, host, true);
+        expect(next.receivedBytes).toBeGreaterThan(first.receivedBytes);
+        await bar(v).getByRole("button", { name: "静音所有语音" }).click();
+        await bar(v).getByRole("button", { name: "恢复语音总音量" }).click();
+        await v.goBack();
+        await expect(v).toHaveURL(origin + "/room/" + roomId);
+        await v.goForward();
+        await expect(bar(v)).toContainText("麦克风已关");
+        const back = await receivedAudio(viewer, host, true);
+        expect(back.receivedBytes).toBeGreaterThan(next.receivedBytes);
+        expect((await resources(v)).calls).toBe(0);
+        await bar(v).getByRole("button", { name: "回房间" }).click();
+        await expect(bar(v)).toHaveCount(0);
+        evidence.push({ listeningWhileMuted: [first, next, back] });
+      }
       await current.page
         .getByRole("button", { name: "打开麦克风", exact: true })
         .click();

@@ -64,7 +64,7 @@ export class VoiceOutputDevice {
   ) {
     context.addEventListener("sinkchange", this.onSinkChange);
     context.addEventListener("error", this.onSinkError);
-    navigator.mediaDevices?.addEventListener(
+    navigator.mediaDevices?.addEventListener?.(
       "devicechange",
       this.onDevicesChange,
     );
@@ -155,7 +155,7 @@ export class VoiceOutputDevice {
     ++this.revision;
     this.context.removeEventListener("sinkchange", this.onSinkChange);
     this.context.removeEventListener("error", this.onSinkError);
-    navigator.mediaDevices?.removeEventListener(
+    navigator.mediaDevices?.removeEventListener?.(
       "devicechange",
       this.onDevicesChange,
     );

@@ -128,6 +128,7 @@
   top: 0;
   z-index: 20;
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-items: center;
   gap: 12px;
@@ -161,8 +162,16 @@
 .room-call-bar button:hover {
   background: #ffffff20;
 }
-.room-call-bar:has(.call-warning) {
-  flex-wrap: wrap;
+.room-call-bar .call-listen {
+  padding-inline: 12px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.room-call-bar .call-offline {
+  color: #ffcca2;
+}
+.room-call-bar .call-listen[data-muted="true"] {
+  color: var(--paper);
 }
 .room-call-bar .call-warning {
   display: flex;
@@ -204,7 +213,16 @@ html:has(.room-call-bar .call-warning) {
   }
 }
 @media (max-width: 360px) {
-  .room-call-bar button svg {
+  .room-call-bar button:not(.call-listen) svg {
     display: none;
+  }
+}
+@media (max-width: 520px) {
+  .room-call-bar .call-listen:not([data-locked="true"]) span {
+    display: none;
+  }
+  .room-call-bar .call-listen:not([data-locked="true"]) {
+    width: 44px;
+    padding-inline: 0;
   }
 }

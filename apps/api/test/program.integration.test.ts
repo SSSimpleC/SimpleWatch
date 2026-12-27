@@ -45,6 +45,60 @@ afterEach(async () => {
 });
 
 describe("program queue watch coverage", () => {
+  it("lists new transfers as program choices without leaking bindings across media or after removal", async () => {
+    const { first, second, sessionToken } = await setupEpisodes();
+    const standalone = seedMedia("Special", 60_000);
+    const insert = built.database.prepare(
+      "INSERT INTO subtitles (id,media_id,storage_key,language,label,format,created_at) VALUES (?,?,?,'zh',?,'webvtt',?)",
+    );
+    for (const [id, n] of [
+      [first.mediaId, 2],
+      [second.mediaId, 3],
+      [first.mediaId, 1],
+    ] as const)
+      insert.run(uuidv7(), id, "key-" + n, "track-" + n, n);
+    const read = async () => {
+      const res = await built.app.inject({
+        method: "GET",
+        url: "/api/v1/media",
+        headers: { cookie: "__Host-sw_session=" + sessionToken },
+      });
+      expect(res.statusCode).toBe(200);
+      const rows = res.json<
+        Array<{
+          id: string;
+          inActiveProgram: boolean;
+          subtitles: Array<{ label: string }>;
+        }>
+      >();
+      return new Map(rows.map((row) => [row.id, row]));
+    };
+    const rows = await read();
+    expect(rows.get(first.mediaId)).toMatchObject({
+      inActiveProgram: true,
+      subtitles: [{ label: "track-1" }, { label: "track-2" }],
+    });
+    expect(rows.get(second.mediaId)).toMatchObject({
+      inActiveProgram: true,
+      subtitles: [{ label: "track-3" }],
+    });
+    expect(rows.get(standalone)).toMatchObject({
+      inActiveProgram: false,
+      subtitles: [],
+    });
+    expect(built.mediaService.getMedia(first.mediaId)).not.toHaveProperty(
+      "inActiveProgram",
+    );
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state='removed' WHERE id=?",
+      )
+      .run(first.programItemId);
+    const after = await read();
+    expect(after.get(first.mediaId)?.inActiveProgram).toBe(false);
+    expect(after.get(second.mediaId)?.inActiveProgram).toBe(true);
+  });
+
   it.each([
     ["confirm-complete", "manual"],
     ["continue-incomplete", "incomplete"],
@@ -805,7 +859,7 @@ async function setupEpisodes() {
     );
     return active.items[index]!.watchCoverage!;
   };
-  return { first, second, open, coverage };
+  return { first, second, open, coverage, sessionToken };
 }
 
 function seedMedia(displayName: string, durationMs: number): string {

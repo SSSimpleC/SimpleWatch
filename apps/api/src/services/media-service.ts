@@ -49,6 +49,13 @@ interface MediaRow {
   readonly created_at: number;
 }
 
+interface SubtitleTrack {
+  id: string;
+  language: string;
+  label: string;
+  format: "webvtt";
+}
+
 interface UploadRow {
   readonly id: string;
   readonly owner_admin_id: string;
@@ -135,7 +142,39 @@ export class MediaService {
          FROM media WHERE trashed_at IS NULL ORDER BY created_at DESC`,
       )
       .all() as MediaRow[];
-    return rows.map((row) => this.serializeMediaWithSubtitles(row));
+    if (!rows.length) return [];
+    // Read the binding alongside the list. Just-completed transfers can be
+    // visible here before a Host's next program snapshot. Do not turn them
+    // into standalone selections that lose episode history.
+    const active = this.database
+      .prepare(
+        `SELECT DISTINCT i.media_id FROM program_queue_items i
+       JOIN program_queues q ON q.id = i.queue_id
+       WHERE q.state = 'active' AND i.playback_state != 'removed'
+         AND i.media_id IS NOT NULL`,
+      )
+      .pluck()
+      .all() as string[];
+    const bound = new Set(active);
+    // A single ordered read, even when a whole season finishes together.
+    const tracks = this.database
+      .prepare(
+        `SELECT s.media_id, s.id, s.language, s.label, s.format FROM subtitles s
+       JOIN media m ON m.id = s.media_id WHERE m.trashed_at IS NULL
+       ORDER BY s.created_at ASC, s.rowid ASC`,
+      )
+      .all() as Array<SubtitleTrack & { media_id: string }>;
+    const byMedia = new Map<string, SubtitleTrack[]>();
+    for (const { media_id, ...track } of tracks) {
+      const list = byMedia.get(media_id);
+      if (list) list.push(track);
+      else byMedia.set(media_id, [track]);
+    }
+    return rows.map((row) => ({
+      ...serializeMedia(row),
+      subtitles: byMedia.get(row.id) ?? [],
+      inActiveProgram: bound.has(row.id),
+    }));
   }
 
   private purgeExpiredTrash(): void {
@@ -1617,14 +1656,9 @@ export class MediaService {
     const subtitles = this.database
       .prepare(
         `SELECT id, language, label, format FROM subtitles
-         WHERE media_id = ? ORDER BY created_at ASC`,
+         WHERE media_id = ? ORDER BY created_at ASC, rowid ASC`,
       )
-      .all(row.id) as Array<{
-      id: string;
-      language: string;
-      label: string;
-      format: "webvtt";
-    }>;
+      .all(row.id) as SubtitleTrack[];
     return { ...serializeMedia(row), subtitles };
   }
 

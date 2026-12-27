@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { ApiError, openScreenRequest, type AccountSession } from "../api.js";
 import { confirmAction } from "../components/ConfirmAction.js";
@@ -24,6 +24,12 @@ import {
 } from "../preferences.js";
 import { currentSessionGeneration } from "../session-generation.js";
 import { useRoomContinuity } from "../room-continuity.js";
+import { enumerateVoiceDevices } from "../voice/policy.js";
+import {
+  getStudioTask,
+  sameHost,
+  studioDepartureLink,
+} from "./admin/studio-transfer.js";
 import { useSession } from "../store.js";
 import { useAudioPreferences } from "../use-audio-preferences.js";
 import "./sound-space.css";
@@ -32,7 +38,9 @@ const roomRoute = /^\/room\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export function SoundNavigation() {
   const location = useLocation();
-  const inCall = useRoomContinuity()?.away;
+  const navigate = useNavigate();
+  const call = useRoomContinuity();
+  const inCall = call?.away;
   const { pathname } = location;
   const entry: unknown = location.state;
   const state = typeof entry === "object" && entry !== null ? entry : {};
@@ -46,7 +54,33 @@ export function SoundNavigation() {
     pathname.replace(/\/$/, "") === "/settings" ? "settings" : "diagnostics";
   const nextState = { returnTo, soundTab: tab };
   return (
-    <header className="sound-navigation">
+    <header
+      className="sound-navigation"
+      onClickCapture={(event) => {
+        const job = getStudioTask();
+        if (!job) return;
+        const link = studioDepartureLink(event, call?.roomPath ?? null);
+        if (!link) return;
+        event.preventDefault();
+        if (job.stopping) return;
+        const destination = link.pathname + link.search + link.hash;
+        void confirmAction({
+          title: "停止上传并离开？",
+          message: "离开会中断未完成的上传。取消可留在当前页面继续上传。",
+          confirm: "停止并离开",
+          danger: true,
+        }).then((accepted) => {
+          const task = getStudioTask();
+          if (
+            accepted &&
+            link.isConnected &&
+            sameHost(job.owner, job.generation) &&
+            (!task || task === job)
+          )
+            void navigate(destination);
+        });
+      }}
+    >
       <Link
         to="/"
         className="sound-navigation__home"
@@ -129,6 +163,35 @@ export function SettingsPage() {
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [notice, setNotice] = useState("");
+  const [micNotice, setMicNotice] = useState("");
+  async function prepareCheck() {
+    if (!call?.away || !account) return;
+    if (getStudioTask()) {
+      setMicNotice("当前正在上传，请在上传结束后试音。");
+      return;
+    }
+    const owner = account.id;
+    const generation = currentSessionGeneration();
+    const location = window.location.href;
+    if (
+      !(await confirmAction({
+        title: "暂停收听并准备试音？",
+        message:
+          "只停止本页的节目和通话，不影响其他人。准备好后需要另点一次「麦克风试音」才开始录制。",
+        confirm: "准备试音",
+      }))
+    )
+      return;
+    if (
+      generation !== currentSessionGeneration() ||
+      useSession.getState().account?.id !== owner ||
+      window.location.href !== location
+    )
+      return;
+    if (!call.detachForCheck.current?.())
+      setMicNotice("请先关闭本机麦克风、网页共享或画中画。");
+    else setMicNotice("");
+  }
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(""), 4000);
@@ -165,23 +228,20 @@ export function SettingsPage() {
   }, [account, setAccount, setAdminCsrf, connectionAttempt]);
 
   useEffect(() => {
-    if (!account || !navigator.mediaDevices?.enumerateDevices) return;
+    if (!account) return;
     let active = true;
+    let lastRead = 0;
     const refreshDevices = () => {
-      void navigator.mediaDevices
-        .enumerateDevices()
-        .then((items) => {
-          if (active) setDevices(items);
-        })
-        .catch(() => {
-          if (active) setDevices([]);
-        });
+      const request = ++lastRead;
+      void enumerateVoiceDevices().then((items) => {
+        if (active && request === lastRead && items) setDevices(items);
+      });
     };
     refreshDevices();
-    navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
+    navigator.mediaDevices?.addEventListener?.("devicechange", refreshDevices);
     return () => {
       active = false;
-      navigator.mediaDevices.removeEventListener?.(
+      navigator.mediaDevices?.removeEventListener?.(
         "devicechange",
         refreshDevices,
       );
@@ -393,7 +453,21 @@ export function SettingsPage() {
                 else setPreferences(edit);
               }}
             />
-            {!call?.away && (
+            {call?.away ? (
+              <section className="voice-check" aria-label="本机试音">
+                <div className="voice-check__label">
+                  <Icon name="waveform" size={19} />
+                  <span role="status">
+                    {micNotice || "试音前需要暂停本机收听"}
+                  </span>
+                </div>
+                <div className="voice-check__tools">
+                  <button type="button" onClick={() => void prepareCheck()}>
+                    准备试音
+                  </button>
+                </div>
+              </section>
+            ) : (
               <LocalVoiceCheck
                 accountId={account.id}
                 preferences={preferences}

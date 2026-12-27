@@ -283,10 +283,15 @@ export class RoomHub {
     return changed;
   }
 
-  public broadcast(roomId: string, payload: unknown): void {
+  public broadcast(
+    roomId: string,
+    payload: unknown,
+    audience: "room" | "host" = "room",
+  ): void {
     const serialized = JSON.stringify(payload);
     for (const connection of this.sockets.get(roomId) ?? []) {
       if (connection.socket.readyState !== OPEN_STATE) continue;
+      if (audience === "host" && connection.access?.role !== "host") continue;
       let authorized = false;
       try {
         authorized = connection.access?.authorize() ?? true;

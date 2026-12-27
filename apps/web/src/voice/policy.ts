@@ -67,6 +67,32 @@ export function captureChannels(settings: MediaTrackSettings): {
   };
 }
 
+/** Missing or rejected enumeration is not evidence that a device was removed. */
+export async function enumerateVoiceDevices(): Promise<
+  MediaDeviceInfo[] | null
+> {
+  try {
+    return (await navigator.mediaDevices?.enumerateDevices?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Anonymous tracks can honor an exact request without exposing a stable ID.
+ * Never copy a saved gain to them, or let unity gain bypass an explicit mute. */
+export function inputSelectionIssue(
+  requested: string,
+  actual: string,
+  gainFor: (deviceId: string) => number,
+): string | null {
+  if (!isRememberableMicrophoneDevice(requested)) return null;
+  if (actual && actual !== requested)
+    return "实际麦克风与所选设备不一致，请重新选择输入设备";
+  if (!actual && gainFor(requested) === 0)
+    return "无法确认所选麦克风，且该设备增益为 0%，请检查输入设备和增益";
+  return null;
+}
+
 /** Browser aliases are routes, not stable identities for per-microphone gain. */
 export function concreteInputDeviceId(
   settings: MediaTrackSettings,

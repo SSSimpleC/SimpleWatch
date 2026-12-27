@@ -10,6 +10,8 @@ import {
   buildPlaybackProgress,
   buildProgramActivationCommand,
   departureCoverageRatio,
+  indexProgramTransfers,
+  needsProgramTransfers,
   nextPlaybackSequence,
   PendingProgramCommands,
   programRelayStatus,
@@ -50,6 +52,39 @@ describe("Host room program isolation", () => {
 });
 
 describe("Host room relay status", () => {
+  it("polls linked work as automatic preparation starts, including failure and cancellation, then stops when ready", () => {
+    const queue = programQueue();
+    const next = programItem({
+      playbackState: "upcoming",
+      preparationState: "pending",
+      mediaId: null,
+      transferId: null,
+    });
+    const linked = {
+      ...next,
+      transferId: ids.transfer,
+      preparationState: "queued" as const,
+    };
+    const needs = (item: ProgramQueueItem) =>
+      needsProgramTransfers({ ...queue, items: [...queue.items, item] });
+    expect(needsProgramTransfers(undefined)).toBe(false);
+    expect(needsProgramTransfers(null)).toBe(false);
+    expect(needsProgramTransfers({ ...queue, items: [] })).toBe(false);
+    expect(needsProgramTransfers(queue)).toBe(false);
+    expect(needs(next)).toBe(false);
+    expect(needs(linked)).toBe(true);
+    expect(needs({ ...linked, preparationState: "failed" })).toBe(true);
+    expect(needs({ ...linked, preparationState: "evicted" })).toBe(true);
+    expect(needs({ ...linked, playbackState: "removed" })).toBe(false);
+    expect(needs({ ...linked, catalogVersionId: null })).toBe(false);
+    expect(
+      needs({ ...linked, preparationState: "ready", mediaId: ids.media }),
+    ).toBe(false);
+    expect(
+      needsProgramTransfers({ ...queue, state: "cleared", items: [linked] }),
+    ).toBe(false);
+  });
+
   it("joins an Edge transfer ETA to its program item without exposing paths", () => {
     const item = programItem({ preparationState: "uploading" });
     const transfer: EdgeTransfer = {
@@ -111,6 +146,31 @@ describe("Host room relay status", () => {
     ).toMatchObject({ eta: "可立即切换", tone: "ready" });
     const cancelled = { ...transfer, state: "cancelled" as const };
     const failed = programItem({ preparationState: "failed", mediaId: null });
+    const index = indexProgramTransfers([
+      transfer,
+      { ...cancelled, id: "old" },
+    ]);
+    expect(programRelayStatus(item, index)).toEqual(
+      programRelayStatus(item, [transfer]),
+    );
+    expect(
+      programRelayStatus({ ...queued, catalogVersionId: "other" }, index).eta,
+    ).toBeNull();
+    expect(
+      programRelayStatus(failed, indexProgramTransfers([cancelled])).label,
+    ).toBe("传输已取消");
+    expect(
+      programRelayStatus(
+        failed,
+        indexProgramTransfers([{ ...transfer, state: "source_missing" }]),
+      ).label,
+    ).toBe("家庭原片已移走");
+    expect(
+      programRelayStatus(
+        queued,
+        indexProgramTransfers([{ ...transfer, state: "cancel_requested" }]),
+      ).label,
+    ).toBe("取消中");
     expect(programRelayStatus(failed, [cancelled])).toMatchObject({
       label: "传输已取消",
       eta: null,

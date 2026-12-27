@@ -16,6 +16,7 @@ type SourceProps = {
   authorize: (signal: AbortSignal) => Promise<{ url: string; token: string }>;
   publisher: RefObject<{ stop(): void } | null>;
   eligible: boolean;
+  away?: boolean;
   onSharing: (active: boolean) => void;
   sourceType: LiveStatus["sourceType"];
   sourceState: LiveStatus["state"] | undefined;
@@ -46,6 +47,7 @@ export function LiveSources({
   authorize,
   publisher,
   eligible,
+  away = false,
   onSharing,
   sourceState,
   sourceType,
@@ -62,6 +64,13 @@ export function LiveSources({
     { eligible, sourceState, sourceType },
     phase === "interrupted",
   );
+
+  useLayoutEffect(() => {
+    if (away && (phase === "selecting" || phase === "connecting")) {
+      publisher.current?.stop();
+      setFailure("已取消未完成的共享。请重新选择节目标签页。");
+    }
+  }, [away, phase, publisher]);
 
   useLayoutEffect(() => {
     if (sourceType === "obs" && publisher.current) {
@@ -95,7 +104,8 @@ export function LiveSources({
   }, [publisher, revision]);
 
   function start() {
-    if (!ready || !supported || released.current || publisher.current) return;
+    if (away || !ready || !supported || released.current || publisher.current)
+      return;
     setFailure("");
     const owner = new LiveTabPublisher(authorize, (state, message) => {
       if (publisher.current !== owner) return;

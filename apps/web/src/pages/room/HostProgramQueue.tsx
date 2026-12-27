@@ -4,7 +4,13 @@ import type {
   ProgramQueueItem,
 } from "@simplewatch/contracts";
 import { Link } from "react-router";
-import type { MouseEventHandler } from "react";
+import {
+  memo,
+  useLayoutEffect,
+  useRef,
+  useMemo,
+  type MouseEventHandler,
+} from "react";
 import { Icon } from "../../components/Prism.js";
 import {
   canPrepareEpisode,
@@ -16,6 +22,8 @@ import {
   nextProgramItem,
   playbackStateLabel,
   programRelayStatus,
+  programTransfer,
+  type ProgramTransfers,
 } from "../../room-program.js";
 import "./host-program-queue.css";
 
@@ -31,7 +39,7 @@ const activeTransfers = new Set<EdgeTransfer["state"]>([
 // Mirror PROGRAM_WINDOW: an evicted checkpoint alone takes no cache slot.
 function prefetchPaused(
   items: readonly ProgramQueueItem[],
-  transfers: readonly EdgeTransfer[],
+  transfers: ProgramTransfers,
   current?: ProgramQueueItem,
 ) {
   const upcoming = items.find(
@@ -44,45 +52,21 @@ function prefetchPaused(
   let occupied = current ? 1 : 0;
   for (const item of items) {
     if (item.playbackState !== "incomplete") continue;
-    if (
-      item.mediaId ||
-      (item.transferId &&
-        transfers.some(
-          ({ id, state }) =>
-            id === item.transferId && activeTransfers.has(state),
-        ))
-    )
+    const transfer = programTransfer(item, transfers);
+    if (item.mediaId || (transfer && activeTransfers.has(transfer.state)))
       occupied++;
     if (occupied >= 2) return true;
   }
   return false;
 }
 
-export function HostProgramQueue({
-  controlsReady,
-  filter,
-  libraryAvailable,
-  program,
-  transfers,
-  loading,
-  error,
-  pendingItemId,
-  playingItemId,
-  suspendedItemId,
-  ended,
-  playing,
-  onShowCurrent,
-  onActivate,
-  onPrepare,
-  preparingId,
-  preparationNotice,
-  onManage,
-}: {
+type QueueProps = {
   readonly controlsReady: boolean;
   readonly filter: string;
   readonly libraryAvailable: boolean;
   readonly program: ProgramQueue | null | undefined;
-  readonly transfers: readonly EdgeTransfer[];
+  readonly transfers: ProgramTransfers;
+  readonly transferUnavailable?: boolean;
   readonly loading: boolean;
   readonly error: unknown;
   readonly pendingItemId: string | null;
@@ -104,7 +88,64 @@ export function HostProgramQueue({
     trigger: HTMLButtonElement,
     restart?: boolean,
   ) => void;
-}) {
+};
+
+// The player clock can tick several times a second. Only render the list
+// when its actual data or button states change. Actions still belong to
+// the latest committed render, including revision and confirmation guards.
+export function HostProgramQueue(props: QueueProps) {
+  const actions = useRef(props);
+  useLayoutEffect(() => {
+    actions.current = props;
+  });
+  const stable = useMemo(
+    () =>
+      ({
+        onActivate: (...args) => actions.current.onActivate(...args),
+        onShowCurrent: () => actions.current.onShowCurrent(),
+        onManage: (event) => actions.current.onManage?.(event),
+        onPrepare: (item) => actions.current.onPrepare?.(item),
+      }) satisfies Required<
+        Pick<
+          QueueProps,
+          "onActivate" | "onShowCurrent" | "onManage" | "onPrepare"
+        >
+      >,
+    [],
+  );
+  const { onPrepare, onManage, ...data } = props;
+  return (
+    <QueueRows
+      {...data}
+      onActivate={stable.onActivate}
+      onShowCurrent={stable.onShowCurrent}
+      {...(onPrepare ? { onPrepare: stable.onPrepare } : {})}
+      {...(onManage ? { onManage: stable.onManage } : {})}
+    />
+  );
+}
+
+const QueueRows = memo(function QueueRows({
+  controlsReady,
+  filter,
+  libraryAvailable,
+  program,
+  transfers,
+  transferUnavailable,
+  loading,
+  error,
+  pendingItemId,
+  playingItemId,
+  suspendedItemId,
+  ended,
+  playing,
+  onShowCurrent,
+  onActivate,
+  onPrepare,
+  preparingId,
+  preparationNotice,
+  onManage,
+}: QueueProps) {
   const items = program?.items ?? [];
   const rows = items.filter(
     ({ playbackState, displayName, position }) =>
@@ -138,8 +179,16 @@ export function HostProgramQueue({
             <span className="room-queue-count">{rows.length}</span>
           )}
         </h2>
-        <Link className="room-light-action" to="/admin" onClick={onManage}>
-          {program?.items.length ? "整理片库" : "去片库添加"}{" "}
+        <Link
+          className="room-light-action"
+          to={
+            program?.items.length
+              ? "/admin#program-title"
+              : "/admin?view=home-library"
+          }
+          onClick={onManage}
+        >
+          {program?.items.length ? "整理节目单" : "去片库添加"}{" "}
           <Icon name="chevron-right" size={16} />
         </Link>
       </header>
@@ -151,6 +200,11 @@ export function HostProgramQueue({
       {Boolean(error) && (
         <p className="room-program-notice error" role="alert">
           节目单暂时不可用，稍后会自动重试。
+        </p>
+      )}
+      {transferUnavailable && !error && (
+        <p className="room-program-notice" role="status">
+          传输进度暂时不可用，稍后会自动重试。
         </p>
       )}
       {held && (
@@ -358,4 +412,4 @@ export function HostProgramQueue({
       )}
     </section>
   );
-}
+});

@@ -110,6 +110,75 @@
   scroll-margin-top: 90px;
 }
 
+.room-shell .library-start {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 470px);
+}
+.room-shell .library-start h2 {
+  margin: 0;
+  color: var(--paper);
+  font-size: clamp(21px, 3cqw, 28px);
+  line-height: 1.3;
+  font-weight: 630;
+}
+.library-start > div {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.room-shell .library-start :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0 18px;
+  font: inherit;
+  font-weight: 580;
+  text-decoration: none;
+  color: var(--paper);
+  min-height: 48px;
+  background: #172636ce;
+  box-shadow: inset 0 1px 0 #d8f6ff15;
+  border: 1px solid #cbe6ff47;
+  border-radius: 100px;
+  cursor: pointer;
+  transition:
+    filter 0.2s ease,
+    transform 0.2s ease;
+}
+.room-shell .library-start :is(a, button):first-child {
+  color: #0d3029;
+  background: linear-gradient(170deg, #d7fff2, var(--accent));
+  border-color: transparent;
+  text-shadow: none;
+}
+.room-shell .library-start :is(a, button):hover {
+  filter: brightness(1.1);
+}
+.room-shell .library-start :is(a, button):active {
+  transform: scale(0.98);
+}
+@media (max-width: 650px) {
+  .room-shell .library-start {
+    gap: 10px;
+  }
+  .room-shell .library-start :is(a, button) {
+    flex: 1 1 auto;
+    padding-inline: 11px;
+    font-size: 15px;
+    min-height: 44px;
+  }
+  .room-shell .library-start h2 {
+    font-size: 18px;
+  }
+}
+@media (max-width: 375px) {
+  .room-shell .library-start :is(a, button) {
+    flex-basis: 100%;
+  }
+}
 /* Keep the sender/player and voice graph mounted while browsing. */
 .room-shell[data-picking="true"] .screen-frame > :not(.film-picker) {
   display: none;

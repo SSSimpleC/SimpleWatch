@@ -193,8 +193,57 @@ describe("local microphone check", () => {
     },
   );
 
+  it.each(["mic-two", ""])(
+    "stops before recording a mismatched or unverified muted selection: %s",
+    async (deviceId) => {
+      track = new FakeMediaTrack({ deviceId });
+      browser.mediaDevices.getUserMedia.mockResolvedValueOnce(
+        new FakeMediaStream([track]),
+      );
+      check = new LocalMicCheck(
+        account,
+        {
+          ...createDefaultAudioPreferences(),
+          mode: "original",
+          inputDeviceId: "mic-one",
+          microphoneGains: { "mic-one": deviceId ? 120 : 0 },
+        },
+        (state) => states.push(state),
+      );
+      await check.start();
+      const result = states.at(-1);
+      expect(result?.step).toBe("error");
+      if (result?.step === "error")
+        expect(result.message).toContain(deviceId ? "不一致" : "0%");
+      expect(track.stop).toHaveBeenCalledOnce();
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+      expect(FakeAudioContext.instances[0]!.destinations).toHaveLength(0);
+    },
+  );
+
+  it("rechecks an exact selection when a concrete ID appears during warm-up", async () => {
+    vi.spyOn(track, "getSettings")
+      .mockReturnValueOnce({})
+      .mockReturnValue({ deviceId: "mic-two" });
+    check = new LocalMicCheck(
+      account,
+      {
+        ...createDefaultAudioPreferences(),
+        mode: "original",
+        inputDeviceId: "mic-one",
+      },
+      (state) => states.push(state),
+    );
+    await check.start();
+    expect(states.at(-1)?.step).toBe("error");
+    expect(states.some((state) => state.step === "recording")).toBe(false);
+    expect(track.stop).toHaveBeenCalledOnce();
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+  });
+
   it("never borrows another device's gain for an anonymous input", async () => {
-    track = new FakeMediaTrack({ channelCount: 1 });
+    track = new FakeMediaTrack({ channelCount: 1, groupId: "usb" });
+    Object.assign(browser.mediaDevices, { enumerateDevices: undefined });
     browser.mediaDevices.getUserMedia.mockResolvedValueOnce(
       new FakeMediaStream([track]),
     );
@@ -204,11 +253,12 @@ describe("local microphone check", () => {
         ...createDefaultAudioPreferences(),
         mode: "original",
         inputDeviceId: "mic-one",
-        microphoneGains: { "mic-one": 0 },
+        microphoneGains: { "mic-one": 180 },
       },
       (state) => states.push(state),
     );
     const ctx = await record();
+    expect(ctx.gains[2]!.gain.value).toBe(1);
     ctx.recorder.port.onmessage?.({
       data: [new Float32Array(ctx.sampleRate * 4)],
     });

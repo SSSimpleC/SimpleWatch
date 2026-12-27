@@ -9,6 +9,12 @@ import {
   installVoiceBrowser,
 } from "./voice-fakes.js";
 import { VoiceSession } from "../src/voice/session.js";
+import {
+  createDefaultAudioPreferences,
+  getMicrophoneGain,
+  voiceMixSettings,
+  withMicrophoneGain,
+} from "../src/preferences.js";
 import { VoiceAudioGraph } from "../src/voice/audio-graph.js";
 import { SpeechLine } from "../src/voice/speech-line.js";
 import type { VoiceSessionOptions } from "../src/voice/session.js";
@@ -76,11 +82,11 @@ function reconnectParticipant(room: FakeRoom, published?: FakeLocalAudioTrack) {
   });
 }
 
-function expectSendingGateNeverOpened() {
+function expectSendingGateNeverOpened(fromWrite = 0) {
   const gate = FakeAudioContext.instances[0]!.gains[3]!.gain;
   expect(gate.value).toBe(0);
   // A later correction is insufficient: even a brief ramp would leak audio.
-  for (const write of gate.writes) {
+  for (const write of gate.writes.slice(fromWrite)) {
     if (write.kind === "set" || write.kind === "ramp")
       expect(write.value).toBe(0);
   }
@@ -262,6 +268,173 @@ describe("voice session privacy and lifetime", () => {
         FakeRoom.instances[0]?.localParticipant.unpublishTrack,
       ).toHaveBeenCalledOnce();
       expectSendingGateNeverOpened();
+    },
+  );
+
+  it.each([
+    { reported: "mic-two", gain: 100, ptt: false },
+    { reported: "default", gain: 100, ptt: true },
+    { reported: "", gain: 0, ptt: false },
+  ])(
+    "rejects a substituted or unsafely anonymous input before publication: $reported",
+    async ({ reported, gain, ptt }) => {
+      const raw = new FakeMediaTrack({ deviceId: reported, groupId: "usb" });
+      browser.mediaDevices.getUserMedia.mockResolvedValue(
+        new FakeMediaStream([raw]),
+      );
+      if (reported === "default")
+        browser.mediaDevices.enumerateDevices.mockResolvedValue([
+          { kind: "audioinput", deviceId: "mic-two", groupId: "usb" },
+        ]);
+      const session = createSession({
+        settings: { ...settings, inputDeviceId: "mic-one" },
+        resolveMicrophoneGain: (id) => (id === "mic-one" ? gain : 100),
+      });
+      await session.connect();
+      await session.openMicrophone(ptt, true);
+      expect(session.getState()).toMatchObject({
+        connection: "connected",
+        microphone: "error",
+      });
+      expect(session.getState().microphoneError).toContain(
+        gain ? "不一致" : "0%",
+      );
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+      expect(raw.stop).toHaveBeenCalledOnce();
+      expect(FakeLocalAudioTrack.instances).toHaveLength(0);
+      expect(
+        FakeRoom.instances[0]!.localParticipant.publishTrack,
+      ).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "checks an anonymous exact selection again before opening the gate (PTT %s)",
+    async (ptt) => {
+      const raw = new FakeMediaTrack({});
+      browser.mediaDevices.getUserMedia.mockResolvedValue(
+        new FakeMediaStream([raw]),
+      );
+      let gain = 160;
+      const session = createSession({
+        settings: { ...settings, inputDeviceId: "mic-one" },
+        resolveMicrophoneGain: () => gain,
+      });
+      await session.connect();
+      let release!: () => void;
+      FakeRoom.publishGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const opening = session.openMicrophone(ptt);
+      await flush();
+      expect(FakeAudioContext.instances[0]!.gains[2]!.gain.value).toBe(1);
+      if (!ptt) gain = 0;
+      release();
+      await opening;
+      if (ptt) {
+        expect(session.getState().microphone).toBe("armed");
+        raw.settings.deviceId = "mic-two";
+        session.setPushToTalkPressed(true);
+        await flush();
+      }
+      expectSendingGateNeverOpened();
+      expect(raw.readyState).toBe("ended");
+      expect(session.getState().microphone).toBe("off");
+    },
+  );
+
+  it.each([false, true])(
+    "latches a settings mute on a live anonymous exact input (PTT %s)",
+    async (ptt) => {
+      const raw = new FakeMediaTrack({});
+      browser.mediaDevices.getUserMedia.mockResolvedValue(
+        new FakeMediaStream([raw]),
+      );
+      let preferences = {
+        ...createDefaultAudioPreferences(),
+        inputDeviceId: "mic-one",
+      };
+      const initial = voiceMixSettings(preferences, {}, "");
+      const session = createSession({
+        settings: initial,
+        resolveMicrophoneGain: (id) => getMicrophoneGain(preferences, id),
+      });
+      await session.connect();
+      await session.openMicrophone(ptt);
+      if (ptt) {
+        session.setPushToTalkPressed(true);
+        await flush();
+      }
+      const active = session.getState().activeInputDeviceId;
+      expect(active).toBe("");
+      expect(session.getState().microphone).toBe("transmitting");
+      const gains = FakeAudioContext.instances[0]!.gains;
+      const gate = gains[3]!.gain;
+      expect(gate.value).toBe(1);
+
+      preferences = withMicrophoneGain(preferences, 0);
+      const muted = voiceMixSettings(preferences, {}, active);
+      // useRoomVoice only forwards a changed serialized mix.
+      expect(JSON.stringify(muted)).not.toBe(JSON.stringify(initial));
+      const fromMute = gate.writes.length;
+      session.updateSettings(muted);
+      expect(gate.value).toBe(0);
+      expect(gains[4]!.gain.value).toBe(0);
+      expect(session.getState().temporaryMicGain).toBe(0);
+      expect(session.isInputSilenced()).toBe(true);
+      expect(session.setTemporaryGain(150)).toBe(false);
+      browser.mediaDevices.dispatchEvent(new Event("devicechange"));
+      if (ptt) {
+        session.setPushToTalkPressed(false);
+        await flush();
+        session.setPushToTalkPressed(true);
+        await flush();
+      }
+      expect(raw.readyState).toBe("live");
+
+      preferences = withMicrophoneGain(preferences, 175);
+      const restored = voiceMixSettings(preferences, {}, active);
+      expect(restored).toEqual(initial);
+      session.updateSettings(restored);
+      expectSendingGateNeverOpened(fromMute);
+      expect(session.setTemporaryGain(120)).toBe(true);
+      expect(gains[2]!.gain.value).toBe(1.2);
+      expect(gate.value).toBe(1);
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["absent", "throws", "rejects"])(
+    "keeps default capture and active inputs usable when enumeration %s",
+    async (failure) => {
+      const raw = new FakeMediaTrack({ deviceId: "default", groupId: "usb" });
+      browser.mediaDevices.getUserMedia.mockResolvedValueOnce(
+        new FakeMediaStream([raw]),
+      );
+      const devices = browser.mediaDevices;
+      if (failure === "absent")
+        Object.assign(devices, { enumerateDevices: undefined });
+      else if (failure === "throws")
+        devices.enumerateDevices.mockImplementation(() => {
+          throw new Error("unsupported");
+        });
+      else devices.enumerateDevices.mockRejectedValue(new Error("unsupported"));
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone();
+      expect(session.getState()).toMatchObject({
+        microphone: "transmitting",
+        activeInputDeviceId: "",
+      });
+      await session.closeMicrophone();
+      await session.openMicrophone();
+      devices.dispatchEvent(new Event("devicechange"));
+      await flush();
+      expect(session.getState()).toMatchObject({
+        microphone: "transmitting",
+        activeInputDeviceId: "mic-one",
+      });
+      expect(devices.getUserMedia).toHaveBeenCalledTimes(2);
     },
   );
 

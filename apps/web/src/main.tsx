@@ -6,6 +6,7 @@ import {
   StrictMode,
   Suspense,
   type ComponentType,
+  useCallback,
   useLayoutEffect,
   useState,
   useRef,
@@ -23,6 +24,7 @@ import { Brand, FilmLeader, Icon } from "./components/Prism.js";
 import { AdminDataBoundary } from "./admin-data.js";
 import { SessionLifecycleBoundary } from "./SessionLifecycleBoundary.js";
 import { ConfirmationLayer } from "./components/ConfirmAction.js";
+import { setStudioTransferSurface } from "./pages/admin/studio-transfer.js";
 
 function UnavailablePage() {
   return (
@@ -98,6 +100,7 @@ function ScenePosition() {
 function Screens() {
   const location = useLocation();
   const accountId = useSession((state) => state.account?.id);
+  const isHost = useSession((state) => state.account?.role === "host");
   const memberId = useSession((state) => state.memberId);
   const [pinned, pin] = useState<{
     location: typeof location;
@@ -105,31 +108,63 @@ function Screens() {
     memberId: string;
   } | null>(null);
   const beforeReturn = useRef<(() => void) | null>(null);
+  const pickOnReturn = useRef<RoomContinuity["pickOnReturn"]["current"]>(null);
   const releaseRoom = useRef<RoomContinuity["releaseRoom"]["current"]>(null);
   const entry = useRef<RoomContinuity["entry"]["current"]>(null);
   const mixer = useRef<RoomContinuity["mixer"]["current"]>(null);
+  const detachForCheck =
+    useRef<RoomContinuity["detachForCheck"]["current"]>(null);
   const toolPage = ["/settings", "/diagnostics", "/admin"].includes(
     location.pathname.replace(/\/$/, "").toLowerCase(),
   );
-  const away =
-    !!pinned &&
-    pinned.accountId === accountId &&
-    pinned.memberId === memberId &&
-    toolPage;
+  // Only an already mounted room belonging to this exact Host can keep
+  // sending its file. Never start or restore an upload by visiting a URL.
+  const sameSeat =
+    !!pinned && pinned.accountId === accountId && pinned.memberId === memberId;
+  const away = sameSeat && toolPage;
+  const transferPage = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const route = JSON.stringify([location.key, accountId, memberId]);
+    // Releasing local playback before the close acknowledgement must not
+    // kill an independent upload. Valid only for this single history entry.
+    const keep =
+      isHost &&
+      (/^\/admin\/?$/i.test(location.pathname) ||
+        (sameSeat &&
+          (toolPage || pinned.location.pathname === location.pathname)) ||
+        transferPage.current === route);
+    transferPage.current = keep ? route : null;
+    setStudioTransferSurface(keep);
+  }, [
+    sameSeat,
+    toolPage,
+    isHost,
+    pinned,
+    location.key,
+    location.pathname,
+    accountId,
+    memberId,
+  ]);
   useLayoutEffect(() => {
     if (
       pinned &&
       !away &&
-      (pinned.location.key !== location.key ||
+      (pinned.location.pathname !== location.pathname ||
         pinned.accountId !== accountId ||
         pinned.memberId !== memberId)
     )
-      pin(null);
-  }, [pinned, away, location.key, accountId, memberId]);
-  const retain = () => {
+      pin((current) => (current === pinned ? null : current));
+  }, [pinned, away, location.pathname, accountId, memberId]);
+  const retain = useCallback(() => {
     if (accountId && memberId && location.pathname.startsWith("/room/"))
-      pin({ location, accountId, memberId });
-  };
+      pin((current) =>
+        current?.location.key === location.key &&
+        current.accountId === accountId &&
+        current.memberId === memberId
+          ? current
+          : { location, accountId, memberId },
+      );
+  }, [accountId, memberId, location]);
   const tools = (
     <>
       <Route path="/admin" element={<AdminPage />} />
@@ -145,7 +180,9 @@ function Screens() {
         retain,
         drop: () => pin(null),
         beforeReturn,
+        pickOnReturn,
         releaseRoom,
+        detachForCheck,
         entry,
         mixer,
       }}

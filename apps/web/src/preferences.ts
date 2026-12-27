@@ -345,7 +345,11 @@ export function voiceMixSettings(
       ...preferences.participantVolumes,
       ...transientVolumes,
     },
-    microphoneGain: getMicrophoneGain(preferences, activeDeviceId),
+    // Only a mute follows an exact selection onto an unidentified track.
+    microphoneGain:
+      !activeDeviceId && getMicrophoneGain(preferences) === 0
+        ? 0
+        : getMicrophoneGain(preferences, activeDeviceId),
     inputDeviceId: preferences.inputDeviceId,
     ...(preferences.outputDeviceId
       ? { outputDeviceId: preferences.outputDeviceId }

@@ -154,6 +154,16 @@ it("marks one existing row at the end of the current VOD, preserving replay", ()
   expect(render([current])).not.toContain("下一集");
 });
 
+it("keeps ready successors actionable when only transfer progress is unavailable", () => {
+  const html = render([current, episode(1), waiting], {
+    transferUnavailable: true,
+  });
+  expect(html).toContain("传输进度暂时不可用");
+  expect(html).not.toContain("节目单暂时不可用");
+  expect(html).toContain("播放下一集");
+  expect(html).toMatch(/<button (?![^>]*disabled)[^>]*>播放下一集<\/button>/);
+});
+
 it("does not jump past an unready item, even when searching", () => {
   const items = [
     current,

@@ -210,6 +210,8 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
         queryClient.setQueryData(adminQueryKeys.program, next);
       }
       setMessage(successCopy);
+      if (action.startsWith("remove:"))
+        await queryClient.invalidateQueries({ queryKey: adminQueryKeys.media });
       if (refreshCache) {
         await queryClient.invalidateQueries({
           queryKey: adminQueryKeys.edgeCache,

@@ -1,15 +1,19 @@
-import type { EdgeTransfer, ProgramQueueItem } from "@simplewatch/contracts";
+import type { ProgramQueueItem } from "@simplewatch/contracts";
 import { Icon } from "../../components/Prism.js";
 import {
   canPrepareEpisode,
   prepareEpisodeLabel,
 } from "../../program-prepare.js";
-import { formatMediaTime, programRelayStatus } from "../../room-program.js";
+import {
+  formatMediaTime,
+  programRelayStatus,
+  type ProgramTransfers,
+} from "../../room-program.js";
 import "./episode-end.css";
 
 interface Props {
   next: ProgramQueueItem | undefined;
-  transfers: readonly EdgeTransfer[];
+  transfers: ProgramTransfers;
   locked: boolean;
   onReplay: () => void;
   onPick: () => void;

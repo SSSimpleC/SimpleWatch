@@ -13,6 +13,8 @@ import {
   captureChannels,
   captureConstraints,
   concreteInputDeviceId,
+  enumerateVoiceDevices,
+  inputSelectionIssue,
   isPermissionError,
   isRelaxableCaptureError,
   memberForIdentity,
@@ -141,7 +143,7 @@ export class VoiceSession {
       this.onLostCapture,
       captureRelease,
     );
-    navigator.mediaDevices?.addEventListener(
+    navigator.mediaDevices?.addEventListener?.(
       "devicechange",
       this.onDevicesChanged,
     );
@@ -368,7 +370,12 @@ export class VoiceSession {
         microphoneError: "输入设备或音质模式已更新，请重新开启麦克风",
       });
     } else if (this.capture) {
-      this.capture.processor.setVolume(this.inputGain(this.capture.deviceId));
+      // Latch an exact selection's mute for this anonymous capture. Restoring
+      // a saved hardware gain must not reopen the anonymous sending gate.
+      if (!this.capture.deviceId && this.inputIssue(""))
+        this.setTemporaryGain(0);
+      else
+        this.capture.processor.setVolume(this.inputGain(this.capture.deviceId));
       this.capture.processor.setNoiseLevel(noiseLevelFor(next));
     }
   }
@@ -381,6 +388,7 @@ export class VoiceSession {
       !capture ||
       capture.deviceId ||
       !Number.isFinite(value) ||
+      (value > 0 && this.inputIssue("")) ||
       !["armed", "transmitting"].includes(this.state.microphone)
     )
       return false;
@@ -438,10 +446,24 @@ export class VoiceSession {
     const actual = capture.raw.getSettings();
     const concrete = concreteInputDeviceId(actual);
     if (concrete && capture.deviceId) return concrete !== capture.deviceId;
+    // A newly reported mismatch always stops capture. An exact-selection mute
+    // is safe only once latched at zero, never during initial publication.
+    if (
+      !capture.deviceId &&
+      ((this.state.temporaryMicGain !== 0 && this.inputIssue("")) ||
+        (concrete && this.inputIssue(concrete)))
+    )
+      return true;
     return !!(
       actual.groupId &&
       capture.groupId &&
       actual.groupId !== capture.groupId
+    );
+  }
+
+  private inputIssue(deviceId: string) {
+    return inputSelectionIssue(this.settings.inputDeviceId, deviceId, (id) =>
+      this.inputGain(id),
     );
   }
 
@@ -542,11 +564,16 @@ export class VoiceSession {
       const groupId = actual.groupId ?? "";
       let actualDeviceId = concreteInputDeviceId(actual);
       if (!actualDeviceId && actual.groupId) {
-        const devices = await navigator.mediaDevices
-          .enumerateDevices()
-          .catch(() => []);
+        const devices = await enumerateVoiceDevices();
         if (!this.captureIsCurrent(room, generation)) return;
-        actualDeviceId = concreteInputDeviceId(actual, devices);
+        if (devices) actualDeviceId = concreteInputDeviceId(actual, devices);
+      }
+      const issue = this.inputIssue(actualDeviceId);
+      if (issue) {
+        raw.removeEventListener("ended", this.onInputEnded);
+        this.preparingInput = null;
+        this.patch({ microphone: "error", microphoneError: issue });
+        return;
       }
       const channels = captureChannels(actual);
       processor = new MicrophoneGainProcessor(
@@ -888,7 +915,7 @@ export class VoiceSession {
       this.onLostCapture,
       captureRelease,
     );
-    navigator.mediaDevices?.removeEventListener(
+    navigator.mediaDevices?.removeEventListener?.(
       "devicechange",
       this.onDevicesChanged,
     );
@@ -1455,10 +1482,10 @@ export class VoiceSession {
     if (!capture && this.state.microphone === "requesting") return;
     const deviceId = capture?.deviceId ?? this.state.activeInputDeviceId;
     if (!deviceId) return;
-    void navigator.mediaDevices
-      .enumerateDevices()
+    void enumerateVoiceDevices()
       .then((devices) => {
         if (
+          !devices ||
           this.disposed ||
           generation !== this.captureGeneration ||
           this.capture !== capture ||

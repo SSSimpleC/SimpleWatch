@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { audibleSpeech, SeatMicrophoneIntent } from "../src/use-room-voice.js";
 import {
   createDefaultAudioPreferences,
@@ -55,6 +55,55 @@ it("ducks only audible voices or your own active mic, even without another speak
 });
 
 describe("seat microphone intent", () => {
+  it("invalidates a pending open across an immediate tool visit and return", () => {
+    const intent = new SeatMicrophoneIntent();
+    intent.begin("account", "room", "member", false);
+    const command = { current: 3 };
+    const pending = command.current;
+    intent.rememberOnSuccess(pending);
+    const closeMicrophone = vi.fn(async () => {});
+    intent.enterTools(
+      {
+        getState: () => ({ ...initialVoiceState, microphone: "requesting" }),
+        closeMicrophone,
+        setPushToTalkPressed: vi.fn(),
+      },
+      command,
+    );
+    expect(closeMicrophone).toHaveBeenCalledOnce();
+    expect(command.current).not.toBe(pending);
+    expect(intent.shouldRemember(pending)).toBe(false);
+    expect(intent.begin("account", "room", "member", false)).toBe(false);
+    expect(intent.begin("account", "next", "member", false)).toBe(true);
+  });
+
+  it.each(["armed", "transmitting"] as const)(
+    "preserves an established %s microphone and its retry intent on tool entry",
+    (microphone) => {
+      const intent = new SeatMicrophoneIntent();
+      const ptt = microphone === "armed";
+      intent.begin("account", "room", "member", ptt);
+      intent.opened(ptt);
+      const closeMicrophone = vi.fn(async () => {});
+      const setPushToTalkPressed = vi.fn();
+      intent.enterTools(
+        {
+          getState: () => ({
+            ...initialVoiceState,
+            connection: "reconnecting",
+            microphone,
+          }),
+          closeMicrophone,
+          setPushToTalkPressed,
+        },
+        { current: 3 },
+      );
+      expect(closeMicrophone).not.toHaveBeenCalled();
+      expect(setPushToTalkPressed).toHaveBeenCalledWith(false);
+      expect(intent.begin("account", "room", "member", ptt)).toBe(true);
+    },
+  );
+
   it("does not consume a future entry preference on a receive-only retry or after a failed open", () => {
     const intent = new SeatMicrophoneIntent();
     const begin = () => intent.begin("account", "room", "member", false);

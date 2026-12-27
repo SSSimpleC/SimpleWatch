@@ -9,9 +9,11 @@ export interface RoomContinuity {
   retain: () => void;
   drop: () => void;
   beforeReturn: RefObject<(() => void) | null>;
+  pickOnReturn: RefObject<(() => void) | null>;
   releaseRoom: RefObject<((roomId: string) => void) | null>;
   entry: RefObject<((enabled: boolean) => void) | null>;
   mixer: RefObject<((edit: AudioPreferenceEdit) => void) | null>;
+  detachForCheck: RefObject<(() => boolean) | null>;
 }
 export const RoomContinuityContext = createContext<RoomContinuity | null>(null);
 export const useRoomContinuity = () => useContext(RoomContinuityContext);

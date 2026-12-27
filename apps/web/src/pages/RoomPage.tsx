@@ -1,4 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  type QueryFilters,
+} from "@tanstack/react-query";
 import type {
   EdgeTransfer,
   ProgramQueue,
@@ -23,6 +27,7 @@ import { v7 as uuidv7 } from "uuid";
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -79,7 +84,14 @@ import {
   type VoiceBootstrap,
 } from "../voice-credentials.js";
 import { VoicePanel } from "../components/VoicePanel.js";
+import { BackgroundCall } from "./room/BackgroundCall.js";
+import { StudioReturn } from "./room/StudioReturn.js";
+import {
+  getStudioTask,
+  releaseStudioTransfer,
+} from "./admin/studio-transfer.js";
 import { sinkWarning } from "../voice/output-device.js";
+import { enumerateVoiceDevices } from "../voice/policy.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { Projector } from "../components/Projector.js";
 import { confirmAction } from "../components/ConfirmAction.js";
@@ -113,6 +125,8 @@ import {
   currentProgramItem,
   departureCoverageRatio,
   formatMediaTime,
+  indexProgramTransfers,
+  needsProgramTransfers,
   nextProgramItem,
   nextPlaybackSequence,
   PendingProgramCommands,
@@ -124,6 +138,8 @@ import { useRoomContinuity } from "../room-continuity.js";
 import { useSession } from "../store.js";
 import { DepartureDecisionDialog } from "./room/DepartureDecisionDialog.js";
 import { HostProgramQueue } from "./room/HostProgramQueue.js";
+import { FilmSelect } from "./room/FilmSelect.js";
+import { LibraryStart, type LibraryStartState } from "./room/LibraryStart.js";
 import { EpisodeEnd } from "./room/EpisodeEnd.js";
 import { bindPipPlayback } from "./room/pip-playback.js";
 import { useEpisodePrepare } from "./room/use-episode-prepare.js";
@@ -158,6 +174,7 @@ export function RoomPage() {
   dropCall.current = call?.drop;
   const retainedForPipOnly = useRef(false);
   const [picking, setPicking] = useState(false);
+  const pickerOnReturn = useRef(false);
   const [obsGuide, setObsGuide] = useState(false);
   const [sharing, setSharing] = useState(false);
   const queryClient = useQueryClient();
@@ -402,6 +419,50 @@ export function RoomPage() {
     priming: false,
   });
   const tabPublisher = useRef<{ stop(): void } | null>(null);
+  const mic = voice.state.microphone;
+  const micLive =
+    mic === "armed" || mic === "transmitting" || mic === "requesting";
+  const ongoingCall =
+    voiceState === "connected" ||
+    voiceState === "reconnecting" ||
+    voiceState === "connecting";
+  const keepRoom =
+    present &&
+    !closingRoom &&
+    (micLive || preferences.microphoneOnEntry || sharing || ongoingCall);
+  const retain = call?.retain;
+  // Mark only a live, already mounted seat. Browser Back and Forward can
+  // move to a tool page without ever clicking one of our links.
+  useLayoutEffect(() => {
+    if (away) return;
+    if (keepRoom) retain?.();
+    else if (!isProgramInPictureInPicture(videoRef.current) || closingRoom)
+      dropCall.current?.();
+  }, [keepRoom, away, retain, closingRoom]);
+  useLayoutEffect(() => {
+    const check = call?.detachForCheck;
+    if (!check || !away || !present) return;
+    check.current = () => {
+      if (
+        !guardCurrentSeat()() ||
+        closingRoomRef.current ||
+        micLive ||
+        sharing ||
+        tabPublisher.current ||
+        isProgramInPictureInPicture(videoRef.current) ||
+        getStudioTask()
+      )
+        return false;
+      sendPlaybackProgress(false);
+      stopRoomMedia();
+      void voice.disconnect();
+      dropCall.current?.();
+      return true;
+    };
+    return () => {
+      check.current = null;
+    };
+  }, [call?.detachForCheck, away, present, micLive, sharing, voice.disconnect]);
   useLayoutEffect(() => {
     const release = call?.releaseRoom;
     if (!release || !away || !present) return;
@@ -427,11 +488,47 @@ export function RoomPage() {
     activation: PendingProgramActivation;
     coveredRatio: number | null;
   } | null>(null);
+  useLayoutEffect(() => {
+    if (away) {
+      setDeparturePrompt(null);
+      activationStillValid.current = null;
+    }
+  }, [away]);
   const isHost = hasHostControls(
     account?.role,
     memberId,
     snapshot?.hostMemberId,
   );
+  useLayoutEffect(() => {
+    const pick = call?.pickOnReturn;
+    if (!present || !isHost || closingRoom) {
+      pickerOnReturn.current = false;
+      return;
+    }
+    if (!away) {
+      if (pickerOnReturn.current) {
+        pickerOnReturn.current = false;
+        setPicking(true);
+      }
+      return;
+    }
+    if (!pick) return;
+    pick.current = () => {
+      if (!closingRoomRef.current && guardCurrentSeat()())
+        pickerOnReturn.current = true;
+    };
+    return () => {
+      pick.current = null;
+    };
+  }, [
+    call?.pickOnReturn,
+    away,
+    present,
+    roomId,
+    memberId,
+    isHost,
+    closingRoom,
+  ]);
   const {
     config: publishConfig,
     error: publishConfigError,
@@ -459,7 +556,10 @@ export function RoomPage() {
   const library = useQuery({
     queryKey: adminQueryKeys.media,
     queryFn: ({ signal }) => api<MediaItem[]>("/api/v1/media", { signal }),
-    enabled: isHost && Boolean(adminCsrf),
+    // Start the first room read *after* subscribing. A just-scanned upload
+    // may have finished between leaving the studio and opening this socket.
+    enabled: isHost && Boolean(adminCsrf) && connected,
+    staleTime: 0,
   });
   const hostProgramEnabled = shouldLoadHostProgram(isHost, adminCsrf);
   const episodePrep = useEpisodePrepare(
@@ -477,13 +577,23 @@ export function RoomPage() {
     enabled: hostProgramEnabled,
     refetchInterval: hostProgramEnabled ? 5000 : false,
   });
+  const watchTransfers = useMemo(
+    () => hostProgramEnabled && needsProgramTransfers(program.data),
+    [hostProgramEnabled, program.data],
+  );
   const edgeTransfers = useQuery({
     queryKey: adminQueryKeys.edgeTransfers,
     queryFn: ({ signal }) =>
       api<EdgeTransfer[]>("/api/v1/admin/edge/transfers", { signal }),
-    enabled: hostProgramEnabled,
-    refetchInterval: hostProgramEnabled ? 5000 : false,
+    enabled: watchTransfers,
+    refetchInterval: watchTransfers ? 5000 : false,
   });
+  const transferRows =
+    watchTransfers && !edgeTransfers.isError ? edgeTransfers.data : undefined;
+  const programTransfers = useMemo(
+    () => indexProgramTransfers(transferRows),
+    [transferRows],
+  );
   const liveRevision = snapshot?.mode === "live" ? snapshot.revision : null;
   const liveStatus = useQuery({
     queryKey: ["live-status", roomId, liveRevision],
@@ -534,20 +644,40 @@ export function RoomPage() {
     snapshot?.members.filter((member) => member.online).length ?? 0;
   const aggregateBitrateMbps = bitrateMbps * onlinePlaybackEndpoints;
   const highLoadVod = isHighLoadVod(media.data);
-  const programMediaIds = new Set(
-    program.data?.items.flatMap((item) =>
-      item.mediaId ? [item.mediaId] : [],
-    ) ?? [],
-  );
   const isVod = snapshot?.mode === "vod";
-  const queueChoices =
-    program.data?.items.filter(
-      (item) =>
-        item.mediaId &&
-        item.preparationState === "ready" &&
-        item.playbackState !== "removed",
-    ) ?? [];
   const isLive = snapshot?.mode === "live";
+  const { programMediaIds, queueChoices } = useMemo(() => {
+    const items = program.data?.items ?? [];
+    return {
+      programMediaIds: new Set(
+        items.flatMap((item) => (item.mediaId ? [item.mediaId] : [])),
+      ),
+      queueChoices: items.filter(
+        (item) =>
+          item.mediaId &&
+          item.preparationState === "ready" &&
+          item.playbackState !== "removed",
+      ),
+    };
+  }, [program.data?.items]);
+  const hiddenMediaId = isLive ? snapshot?.media?.id : undefined;
+  const mediaChoices = useMemo(
+    () =>
+      program.isLoading
+        ? undefined
+        : library.data?.filter(
+            (item) =>
+              (item.state === "published" || item.state === "compatible") &&
+              !item.inActiveProgram &&
+              !programMediaIds.has(item.id) &&
+              item.id !== hiddenMediaId,
+          ),
+    [program.isLoading, library.data, programMediaIds, hiddenMediaId],
+  );
+  const activeItem = useMemo(
+    () => currentProgramItem(program.data, snapshot?.media?.id),
+    [program.data, snapshot?.media?.id],
+  );
   useEffect(() => {
     if (!isLive || !isHost || picking || away) setObsGuide(false);
   }, [isLive, isHost, picking, away]);
@@ -712,32 +842,27 @@ export function RoomPage() {
 
   useEffect(() => {
     let active = true;
-    const refresh = () =>
-      void navigator.mediaDevices
-        ?.enumerateDevices()
-        .then((devices) => {
-          if (active) {
-            setOutputDevices(
-              devices.filter((device) => device.kind === "audiooutput"),
-            );
-            setInputDevices(
-              devices
-                .filter((device) => device.kind === "audioinput")
-                .map(({ deviceId, label }) => ({ deviceId, label })),
-            );
-          }
-        })
-        .catch(() => {
-          if (active) {
-            setInputDevices([]);
-            setOutputDevices([]);
-          }
-        });
+    let lastRead = 0;
+    const refresh = () => {
+      const request = ++lastRead;
+      void enumerateVoiceDevices().then((devices) => {
+        if (active && request === lastRead && devices) {
+          setOutputDevices(
+            devices.filter((device) => device.kind === "audiooutput"),
+          );
+          setInputDevices(
+            devices
+              .filter((device) => device.kind === "audioinput")
+              .map(({ deviceId, label }) => ({ deviceId, label })),
+          );
+        }
+      });
+    };
     refresh();
-    navigator.mediaDevices?.addEventListener("devicechange", refresh);
+    navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
     return () => {
       active = false;
-      navigator.mediaDevices?.removeEventListener("devicechange", refresh);
+      navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
     };
   }, [voice.state.microphone]);
 
@@ -809,6 +934,7 @@ export function RoomPage() {
     let retryTimer = 0;
     let retryAttempt = 0;
     let missedSubtitleFor: string | undefined;
+    let libraryTimer = 0;
     let metadataRequest = 0;
 
     const connect = () => {
@@ -819,6 +945,47 @@ export function RoomPage() {
         "simplewatch.v1",
       );
       socketRef.current = socket;
+      let readingLibrary = false;
+      let pendingLibrary = false;
+      const refreshLibrary = () => {
+        if (!latestIsHostRef.current || libraryTimer) return;
+        if (readingLibrary) {
+          pendingLibrary = true;
+          return;
+        }
+        // Fold a batch of completed jobs into one read. An in-flight,
+        // pre-notification first load must not win over the new list.
+        libraryTimer = window.setTimeout(() => {
+          libraryTimer = 0;
+          const current = () =>
+            !disposed &&
+            latestIsHostRef.current &&
+            socket === socketRef.current &&
+            socket.readyState === WebSocket.OPEN &&
+            generation === socketGenerationRef.current;
+          if (!current()) return;
+          const targets: QueryFilters[] = [
+            { queryKey: adminQueryKeys.media, exact: true },
+            {
+              queryKey: [...adminQueryKeys.program, "room", roomId],
+              exact: true,
+            },
+          ];
+          readingLibrary = true;
+          void Promise.all(
+            targets.map(async (target) => {
+              await queryClient.cancelQueries(target);
+              if (current()) await queryClient.invalidateQueries(target);
+            }),
+          ).finally(() => {
+            readingLibrary = false;
+            if (current() && pendingLibrary) {
+              pendingLibrary = false;
+              refreshLibrary();
+            }
+          });
+        }, 280);
+      };
       const refreshSubtitles = async (id: string) => {
         const request = ++metadataRequest;
         const target = { queryKey: ["room-media", id], exact: true };
@@ -859,6 +1026,7 @@ export function RoomPage() {
         window.clearTimeout(refreshTimerRef.current);
         refreshRequestRef.current = null;
         if ([4001, 4003, 4010].includes(event.code)) {
+          if (event.code !== 4010) releaseStudioTransfer();
           stopRoomMedia();
           void voice.disconnect();
           if (awayRef.current) {
@@ -885,6 +1053,8 @@ export function RoomPage() {
           return;
         }
         missedSubtitleFor = latestSnapshotRef.current?.media?.id;
+        window.clearTimeout(libraryTimer);
+        libraryTimer = 0;
         const delay = Math.min(15_000, 1000 * 2 ** retryAttempt);
         retryAttempt += 1;
         retryTimer = window.setTimeout(connect, delay);
@@ -905,6 +1075,10 @@ export function RoomPage() {
         try {
           message = JSON.parse(String(event.data)) as typeof message;
         } catch {
+          return;
+        }
+        if (message.type === "library.changed" && message.roomId === roomId) {
+          refreshLibrary();
           return;
         }
         if (
@@ -1036,7 +1210,10 @@ export function RoomPage() {
             );
           if (pending) {
             setPendingProgramItemId(null);
-            if (rejection.code === "PROGRAM_DEPARTURE_DECISION_REQUIRED") {
+            if (
+              rejection.code === "PROGRAM_DEPARTURE_DECISION_REQUIRED" &&
+              !awayRef.current
+            ) {
               setDeparturePrompt({
                 activation: pending,
                 coveredRatio: departureCoverageRatio(rejection.details),
@@ -1097,6 +1274,7 @@ export function RoomPage() {
     addEventListener("online", recalibrate);
     return () => {
       disposed = true;
+      window.clearTimeout(libraryTimer);
       window.clearTimeout(retryTimer);
       window.clearInterval(calibrationTimer);
       window.clearTimeout(refreshTimerRef.current);
@@ -3120,6 +3298,7 @@ export function RoomPage() {
     const current = guardCurrentSeat();
     const active = () =>
       !signal.aborted &&
+      !awayRef.current &&
       !closingRoomRef.current &&
       current() &&
       socketRef.current?.readyState === WebSocket.OPEN &&
@@ -3421,9 +3600,6 @@ export function RoomPage() {
                 ? "节目连接中…"
                 : "节目声音已启用";
   const returnState = { returnTo: "/room/" + roomId };
-  const mic = voice.state.microphone;
-  const micLive =
-    mic === "armed" || mic === "transmitting" || mic === "requesting";
   const retainCall = (event: React.MouseEvent) => {
     if (
       !present ||
@@ -3436,11 +3612,8 @@ export function RoomPage() {
       event.shiftKey
     )
       return;
-    const retainAudio =
-      micLive ||
-      preferences.microphoneOnEntry ||
-      sharing ||
-      Boolean(tabPublisher.current);
+    if (closingRoomRef.current) return;
+    const retainAudio = keepRoom || Boolean(tabPublisher.current);
     const pip = isProgramInPictureInPicture(videoRef.current);
     if (retainAudio || pip) {
       retainedForPipOnly.current = pip && !retainAudio;
@@ -3462,17 +3635,10 @@ export function RoomPage() {
       ? "直播控制"
       : "同步直播"
     : snapshot?.media?.title;
-  const mediaChoices = (program.isLoading ? undefined : library.data)?.filter(
-    (item) =>
-      (item.state === "published" || item.state === "compatible") &&
-      !programMediaIds.has(item.id) &&
-      !(isLive && snapshot?.media?.id === item.id),
-  );
   const previousUnavailable =
     !snapshot?.media ||
     (media.error instanceof ApiError && media.error.status === 404) ||
     (!!media.data && !["published", "compatible"].includes(media.data.state));
-  const activeItem = currentProgramItem(program.data, snapshot?.media?.id);
   const atEnd = isVod && durationSec > 0 && playheadSec >= durationSec - 0.01;
   const showEnd =
     isHost &&
@@ -3505,9 +3671,10 @@ export function RoomPage() {
         }}
         controlsReady={sourceReady}
         program={program.data}
-        transfers={edgeTransfers.data ?? []}
+        transfers={programTransfers}
+        transferUnavailable={watchTransfers && edgeTransfers.isError}
         loading={program.isLoading}
-        error={program.error ?? edgeTransfers.error}
+        error={program.error}
         pendingItemId={pendingProgramItemId}
         preparingId={episodePrep.preparingId}
         preparationNotice={episodePrep.preparationNotice}
@@ -3551,145 +3718,109 @@ export function RoomPage() {
       onLive={switchToLive}
     />
   );
-  const hostSelection = isHost && (
-    <section className="host-controls" aria-label="主持控制">
-      <strong>主持控制</strong>
-      <label className="room-select-film">
-        <Icon name="film" size={20} />
-        <select
-          aria-label="选择点播影片"
-          disabled={!sourceReady}
-          value={
-            isVod
-              ? activeItem
-                ? "queue:" + activeItem.id
-                : (snapshot?.media?.id ?? "")
-              : ""
-          }
-          onChange={(event) => {
-            const trigger = event.currentTarget;
-            if (!trigger.value.startsWith("queue:")) {
-              chooseFilm(trigger.value, trigger);
-              return;
+  const hasProgram = program.data?.items.some(
+    (item) => item.playbackState !== "removed",
+  );
+  const startState: LibraryStartState | null =
+    !isHost ||
+    isVod ||
+    isLive ||
+    library.isPending ||
+    program.isLoading ||
+    queueChoices.length ||
+    mediaChoices?.length
+      ? null
+      : program.isError || library.isError
+        ? "unavailable"
+        : hasProgram
+          ? "queued"
+          : library.data?.some((item) => item.state === "scanning")
+            ? "scanning"
+            : library.data?.length
+              ? "unsupported"
+              : "empty";
+  const hostSelection = startState ? (
+    <LibraryStart
+      state={startState}
+      onManage={retainCall}
+      onBrowse={openPicker}
+      onRetry={() => {
+        void program.refetch();
+        void library.refetch();
+      }}
+    />
+  ) : (
+    isHost && (
+      <section className="host-controls" aria-label="主持控制">
+        <strong>主持控制</strong>
+        <label className="room-select-film">
+          <Icon name="film" size={20} />
+          <FilmSelect
+            ready={sourceReady}
+            hasSource={isLive || isVod}
+            current={
+              isVod
+                ? activeItem
+                  ? "queue:" + activeItem.id
+                  : (snapshot?.media?.id ?? "")
+                : ""
             }
-            const item = queueChoices.find(
-              (candidate) => "queue:" + candidate.id === trigger.value,
-            );
-            if (item)
-              void changeProgram(() =>
-                activateProgramItem(item, trigger, true),
+            loading={library.isLoading || program.isLoading}
+            failed={library.isError}
+            readingQueue={program.isLoading}
+            queueChoices={queueChoices}
+            mediaChoices={mediaChoices}
+            onChoose={(trigger) => {
+              if (!trigger.value.startsWith("queue:")) {
+                chooseFilm(trigger.value, trigger);
+                return;
+              }
+              const item = queueChoices.find(
+                (candidate) => "queue:" + candidate.id === trigger.value,
               );
-          }}
-        >
-          <option value="">
-            {isVod || isLive ? "从片库切换" : "选择片库影片"}
-          </option>
-          {queueChoices.length > 0 && (
-            <optgroup label="节目单 · 选中即放映">
-              {queueChoices.map((item) => (
-                <option key={item.id} value={"queue:" + item.id}>
-                  {item.displayName}
-                  {item.playbackState === "incomplete" && item.watchCoverage
-                    ? item.watchCoverage.resumePositionSec
-                      ? " · 继续 " +
-                        formatMediaTime(item.watchCoverage.resumePositionSec)
-                      : " · 从头放映"
-                    : ""}
-                </option>
-              ))}
-            </optgroup>
-          )}
-          {Boolean(mediaChoices?.length) && (
-            <optgroup label="云端片库 · 选择待播">
-              {mediaChoices?.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.displayName}
-                </option>
-              ))}
-            </optgroup>
-          )}
-          {(library.isLoading || program.isLoading) && (
-            <option disabled>正在读取片库…</option>
-          )}
-          {library.isError && <option disabled>片库暂不可用</option>}
-          {mediaChoices?.length === 0 &&
-            queueChoices.length === 0 &&
-            !program.isLoading && <option disabled>暂无可点播的影片</option>}
-        </select>
-        <Icon name="chevron-down" size={16} />
-      </label>
-      <button type="button" className="room-source-action" onClick={openPicker}>
-        <Icon name="list" size={19} />
-        浏览节目单
-      </button>
-      {library.isError && (
+              if (item)
+                void changeProgram(() =>
+                  activateProgramItem(item, trigger, true),
+                );
+            }}
+          />
+          <Icon name="chevron-down" size={16} />
+        </label>
         <button
           type="button"
-          className="room-light-action"
-          onClick={() => void library.refetch()}
+          className="room-source-action"
+          onClick={openPicker}
         >
-          重试片库
+          <Icon name="list" size={19} />
+          浏览节目单
         </button>
-      )}
-    </section>
+        {library.isError && (
+          <button
+            type="button"
+            className="room-light-action"
+            onClick={() => void library.refetch()}
+          >
+            重试片库
+          </button>
+        )}
+      </section>
+    )
   );
 
   return (
     <>
       {away && (
-        <aside className="room-call-bar" aria-label="后台放映室">
-          <button
-            type="button"
-            onClick={() => {
-              if (call?.beforeReturn.current) call.beforeReturn.current();
-              else void navigate(returnState.returnTo, { replace: true });
-            }}
-          >
-            <Icon name="arrow-left" size={18} />
-            回房间
-          </button>
-          {micLive ? (
-            <button
-              type="button"
-              onClick={voice.closeMicrophone}
-              className="call-live"
-            >
-              <Icon name="mic" size={18} />
-              {mic === "requesting"
-                ? "取消开麦"
-                : mic === "armed"
-                  ? "待命 · 关麦"
-                  : "麦开 · 关麦"}
-            </button>
-          ) : (
-            <span role="status">麦克风已关</span>
-          )}
-          {sharing && (
-            <button
-              type="button"
-              className="call-live"
-              onClick={() => tabPublisher.current?.stop()}
-            >
-              停止共享
-            </button>
-          )}
-          {hearingSuspended && (
-            <div className="call-warning">
-              <span role="alert">
-                {routeWarning ?? "通话输出已中断。"}{" "}
-                {micLive ? "收听暂停，麦克风仍在使用" : "收听已暂停"}
-              </span>
-              <button
-                type="button"
-                onClick={
-                  routeWarning ? voice.retryOutputDevice : voice.enableAudio
-                }
-              >
-                重试收听
-              </button>
-            </div>
-          )}
-        </aside>
+        <BackgroundCall
+          voice={voice}
+          volume={preferences.callVolume}
+          hearingSuspended={hearingSuspended}
+          warning={routeWarning}
+          onReturn={() => {
+            if (call?.beforeReturn.current) call.beforeReturn.current();
+            else void navigate(returnState.returnTo, { replace: true });
+          }}
+          onStopSharing={sharing ? () => tabPublisher.current?.stop() : null}
+        />
       )}
       <main
         hidden={away}
@@ -3718,18 +3849,7 @@ export function RoomPage() {
           </span>
           {switcher}
           <nav className="room-links" aria-label="放映室操作">
-            {isHost && (
-              <Link
-                to="/admin"
-                onClick={retainCall}
-                className="room-back"
-                aria-label="返回放映控制"
-                title="返回放映控制"
-              >
-                <Icon name="grid" size={19} />
-                <span>放映控制</span>
-              </Link>
-            )}
+            {isHost && <StudioReturn onReturn={retainCall} />}
             <Link
               to="/settings"
               className="room-tool"
@@ -4068,7 +4188,7 @@ export function RoomPage() {
                         ? nextProgramItem(program.data, activeItem.id)
                         : undefined
                     }
-                    transfers={edgeTransfers.data ?? []}
+                    transfers={programTransfers}
                     locked={!sourceReady}
                     onReplay={() => void toggleVodPlayback()}
                     onPick={openPicker}
@@ -4370,6 +4490,7 @@ export function RoomPage() {
             )}
             {isHost && isLive && (
               <LiveSources
+                away={away}
                 key={`${roomId}:${memberId}:${account?.id}`}
                 publisher={tabPublisher}
                 onSharing={setSharing}
@@ -4514,7 +4635,7 @@ export function RoomPage() {
           </aside>
           <div className="room-understage">
             {isVod && !picking && hostSelection}
-            {!picking && programQueue()}
+            {!picking && (!startState || hasProgram) && programQueue()}
             <details className="playback-diagnostics room-disclosure">
               <summary>
                 <Icon name="activity" size={19} />
@@ -4772,7 +4893,7 @@ export function RoomPage() {
           </div>
         </div>
         <DepartureDecisionDialog
-          open={Boolean(departurePrompt)}
+          open={!away && Boolean(departurePrompt)}
           waiting={!hostControlsReady || pendingCommandCount > 0}
           currentTitle={snapshot?.media?.title ?? ""}
           targetTitle={departurePrompt?.activation.displayName ?? ""}

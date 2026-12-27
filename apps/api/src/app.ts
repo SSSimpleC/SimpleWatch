@@ -376,6 +376,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           ),
         );
     },
+    () => {
+      // A private, content-free invalidation hint, never a public room event.
+      // The Host still fetches the authorized list with its regular session.
+      const room = database
+        .prepare("SELECT id FROM rooms WHERE status='active' LIMIT 1")
+        .get() as { id: string } | undefined;
+      if (room)
+        hub.broadcast(
+          room.id,
+          createEnvelope(room.id, "library.changed", {}, now),
+          "host",
+        );
+    },
   );
   registerTransportRoutes(app, roomService, transportService, outboxService);
   registerOutboxRoutes(

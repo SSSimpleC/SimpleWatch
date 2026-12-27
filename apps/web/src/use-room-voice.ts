@@ -129,6 +129,24 @@ export class SeatMicrophoneIntent {
   shouldRemember(command: number) {
     return this.manualCommand === command;
   }
+
+  enterTools(
+    owner: Pick<
+      VoiceSession,
+      "getState" | "closeMicrophone" | "setPushToTalkPressed"
+    > | null,
+    command: { current: number },
+  ) {
+    // Invalidate delayed permission checks even if the user returns immediately.
+    ++command.current;
+    if (!owner) return;
+    if (owner.getState().microphone === "requesting") {
+      this.revoke();
+      // Cancel this capture only. The user's saved entry choice is independent.
+      void owner.closeMicrophone();
+    }
+    owner.setPushToTalkPressed(false);
+  }
 }
 
 export function useRoomVoice(options: RoomVoiceOptions) {
@@ -282,7 +300,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
         restore =
           micIntent.begin(accountId, roomId, memberId, appliedPtt.current) &&
           restore;
-        let requesting = false;
+        let previous = initialVoiceState;
         owner = new Session({
           accountId,
           roomId,
@@ -322,14 +340,25 @@ export function useRoomVoice(options: RoomVoiceOptions) {
           onState: (next) => {
             if (!active) return;
             if (
-              requesting &&
+              previous.microphone === "requesting" &&
               (next.microphone === "armed" ||
                 next.microphone === "transmitting")
             )
               micIntent.opened(next.microphone === "armed");
             if (next.microphone === "error" || next.microphoneError)
               micIntent.revoke();
-            requesting = next.microphone === "requesting";
+            // Both the room slider and a retained call's settings can mute
+            // an anonymous track. Its temporary zero cannot survive a retry.
+            if (
+              previous.temporaryMicGain !== 0 &&
+              next.temporaryMicGain === 0 &&
+              current()
+            ) {
+              ++command.current;
+              micIntent.revoke();
+              setMicrophoneOnEntry(accountId, false);
+            }
+            previous = next;
             setState(next);
           },
           onSpeakers: (members) => {
@@ -412,7 +441,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   useLayoutEffect(() => {
     if (options.away) {
       cancelRestore.current?.();
-      session.current?.setPushToTalkPressed(false);
+      micIntent.enterTools(session.current, command);
       return;
     }
     if (!options.preferences.pushToTalk) return;
@@ -426,7 +455,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     };
     window.addEventListener("keydown", keyDown);
     return () => window.removeEventListener("keydown", keyDown);
-  }, [options.preferences.pushToTalk, options.away]);
+  }, [options.preferences.pushToTalk, options.away, micIntent]);
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible")
@@ -477,15 +506,19 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     ptt: boolean,
   ) {
     micIntent.rememberOnSuccess(id);
-    void owner.openMicrophone(ptt, true).then(() => {
-      if (
-        id !== command.current ||
-        session.current !== owner ||
-        latest.current.accountId !== accountId ||
-        !latest.current.enabled ||
-        useSession.getState().account?.id !== accountId
-      )
-        return;
+    const { memberId, roomId } = latest.current;
+    const current = () =>
+      id === command.current &&
+      session.current === owner &&
+      latest.current.accountId === accountId &&
+      latest.current.memberId === memberId &&
+      latest.current.roomId === roomId &&
+      latest.current.enabled &&
+      !latest.current.away &&
+      useSession.getState().account?.id === accountId &&
+      useSession.getState().memberId === memberId;
+    void owner.openMicrophone(ptt, true, current).then(() => {
+      if (!current()) return;
       const next = owner.getState().microphone;
       if (next === "armed" || next === "transmitting")
         setMicrophoneOnEntry(accountId, true);
@@ -611,11 +644,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
         useSession.getState().account?.id !== accountId
       )
         return;
-      if (owner.setTemporaryGain(value) && owner.isInputSilenced()) {
-        ++command.current;
-        micIntent.revoke();
-        setMicrophoneOnEntry(accountId, false);
-      }
+      owner.setTemporaryGain(value);
     },
     closeMicrophone,
     pressToTalk: (

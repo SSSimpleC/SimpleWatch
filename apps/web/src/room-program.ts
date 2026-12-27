@@ -181,21 +181,50 @@ export function programTransferNotice(
   return null;
 }
 
+// The programme poll stays live: automatic preparation can bind a new job
+// without a host action. Failed and evicted rows may still carry cancellation
+// or retry information that isn't represented in the queue itself.
+export function needsProgramTransfers(queue: ProgramQueue | null | undefined) {
+  return (
+    queue?.state === "active" &&
+    queue.items.some(
+      (item) =>
+        item.playbackState !== "removed" &&
+        item.preparationState !== "ready" &&
+        Boolean(item.transferId && item.catalogVersionId),
+    )
+  );
+}
+
+export type ProgramTransfers =
+  | readonly EdgeTransfer[]
+  | ReadonlyMap<string, EdgeTransfer>;
+
+export function indexProgramTransfers(
+  transfers: readonly EdgeTransfer[] | undefined,
+) {
+  const index = new Map<string, EdgeTransfer>();
+  for (const transfer of transfers ?? []) index.set(transfer.id, transfer);
+  return index;
+}
+
 export function programTransfer(
   item: ProgramQueueItem,
-  transfers: readonly EdgeTransfer[],
+  transfers: ProgramTransfers,
 ) {
-  return transfers.find(
-    (candidate) =>
-      candidate.id === item.transferId &&
-      item.catalogVersionId !== null &&
-      candidate.catalogVersionId === item.catalogVersionId,
-  );
+  if (!item.transferId || !item.catalogVersionId) return;
+  const transfer =
+    "get" in transfers
+      ? transfers.get(item.transferId)
+      : transfers.find((candidate) => candidate.id === item.transferId);
+  return transfer?.catalogVersionId === item.catalogVersionId
+    ? transfer
+    : undefined;
 }
 
 export function programRelayStatus(
   item: ProgramQueueItem,
-  transfers: readonly EdgeTransfer[],
+  transfers: ProgramTransfers,
 ): ProgramRelayStatus {
   if (item.preparationState === "ready") {
     if (!item.mediaId)

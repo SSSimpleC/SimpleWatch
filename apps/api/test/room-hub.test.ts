@@ -24,6 +24,33 @@ function access(authorize: () => boolean) {
 }
 
 describe("RoomHub broadcast authorization", () => {
+  it("sends studio invalidation hints only to a current Host, never viewers or unidentified sessions", () => {
+    const hub = createHub();
+    const [host, viewer, unknown, expired] = [
+      socket(),
+      socket(),
+      socket(),
+      socket(),
+    ] as const;
+    hub.add("room", "host", host, { ...access(() => true), role: "host" });
+    hub.add(
+      "room",
+      "viewer",
+      viewer,
+      access(() => true),
+    );
+    hub.add("room", "unknown", unknown);
+    hub.add("room", "revoked-host", expired, {
+      ...access(() => false),
+      role: "host",
+    });
+    hub.broadcast("room", { type: "library.changed", payload: {} }, "host");
+    expect(host.send).toHaveBeenCalledTimes(1);
+    expect(viewer.send).not.toHaveBeenCalled();
+    expect(unknown.send).not.toHaveBeenCalled();
+    expect(expired.send).not.toHaveBeenCalled();
+    expect(expired.close).toHaveBeenCalledTimes(1);
+  });
   it("keeps the previous host's strict liveStats and report shapes intact", () => {
     const hub = createHub();
     const host = socket();

@@ -33,6 +33,7 @@ import {
   useCacheReplicas,
 } from "./admin/AdminEdgeViews.js";
 import { useHostConfirmation } from "./admin/use-host-confirmation.js";
+import { studioDepartureLink } from "./admin/studio-transfer.js";
 import { useStudioUpload } from "./admin/use-studio-upload.js";
 import { useSubtitleUpload } from "./admin/SubtitleUpload.js";
 import { FilmSpine, HouseSeats } from "./admin/FilmSpine.js";
@@ -67,12 +68,12 @@ export function AdminPage() {
     if (!call?.roomPath) return;
     const destination = call.roomPath;
     call.beforeReturn.current = () => {
-      void upload.beforeLeaving("返回放映室", () => navigate(destination));
+      if (!upload.departing) void navigate(destination, { replace: true });
     };
     return () => {
       call.beforeReturn.current = null;
     };
-  }, [call, upload, navigate]);
+  }, [call, upload.departing, navigate]);
   const { confirming: hostConfirming, confirmHostAction } =
     useHostConfirmation(view);
   const isAdmin = account?.role === "host" && Boolean(adminCsrf);
@@ -254,7 +255,8 @@ export function AdminPage() {
     }
     const generation = currentSessionGeneration();
     if (call?.roomPath === "/room/" + activeRoom.data.id) {
-      void navigate(call.roomPath);
+      call.pickOnReturn.current?.();
+      void navigate(call.roomPath, { replace: true });
       return;
     }
     setRoomAction("enter");
@@ -533,6 +535,7 @@ export function AdminPage() {
   }
 
   const room = activeRoom.data;
+  const resumingRoom = Boolean(room && call?.roomPath === "/room/" + room.id);
   // The API retains the previous VOD selection while a live source is on air.
   const roomTitle =
     room?.mode === "live"
@@ -595,28 +598,12 @@ export function AdminPage() {
     <main
       className="studio"
       onClickCapture={(event) => {
-        if (
-          (!upload.uploading && !upload.departing) ||
-          event.defaultPrevented ||
-          event.button !== 0 ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.shiftKey ||
-          event.altKey
-        )
-          return;
-        const link =
-          event.target instanceof Element
-            ? event.target.closest<HTMLAnchorElement>("a[href]")
-            : null;
-        if (
-          !link ||
-          link.target === "_blank" ||
-          link.origin !== window.location.origin ||
-          link.pathname === "/admin" ||
-          link.hasAttribute("download")
-        )
-          return;
+        if (!upload.uploading && !upload.departing) return;
+        const link = studioDepartureLink(
+          event,
+          upload.departing ? null : (call?.roomPath ?? null),
+        );
+        if (!link) return;
         event.preventDefault();
         const destination = link.pathname + link.search + link.hash;
         void upload.beforeLeaving("离开控制台", () => navigate(destination));
@@ -784,11 +771,20 @@ export function AdminPage() {
                           !!activeRoom.error
                         }
                         onClick={() =>
-                          void upload.beforeLeaving("进入房间", enterHostRoom)
+                          resumingRoom
+                            ? void enterHostRoom()
+                            : void upload.beforeLeaving(
+                                "进入房间",
+                                enterHostRoom,
+                              )
                         }
                       >
-                        <Icon name="play" size={19} />
-                        {roomAction === "enter" ? "正在进入…" : "进入主持房间"}
+                        <Icon name={resumingRoom ? "film" : "play"} size={19} />
+                        {roomAction === "enter"
+                          ? "正在进入…"
+                          : resumingRoom
+                            ? "回房选片"
+                            : "进入主持房间"}
                       </button>
                       <button
                         type="button"

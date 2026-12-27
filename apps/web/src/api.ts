@@ -69,6 +69,8 @@ export function openScreenRequest<T>(path: string) {
 
 export interface MediaItem {
   id: string;
+  /** Returned only by the Host library, never by viewer detail endpoints. */
+  inActiveProgram?: boolean;
   displayName: string;
   state: "scanning" | "compatible" | "incompatible" | "failed" | "published";
   bytes: number;

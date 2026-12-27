@@ -9,6 +9,8 @@ import {
   captureChannels,
   captureConstraints,
   concreteInputDeviceId,
+  enumerateVoiceDevices,
+  inputSelectionIssue,
   isPermissionError,
   isRelaxableCaptureError,
   noiseLevelFor,
@@ -170,12 +172,17 @@ export class LocalMicCheck {
       const { channels } = captureChannels(settings);
       let id = concreteInputDeviceId(settings);
       if (!id && settings.groupId) {
-        const devices = await navigator.mediaDevices
-          .enumerateDevices()
-          .catch(() => []);
-        id = concreteInputDeviceId(settings, devices);
+        const devices = await enumerateVoiceDevices();
+        if (devices) id = concreteInputDeviceId(settings, devices);
       }
       if (this.closed) return;
+      const checkSelection = (requested: string, actual: string) => {
+        const issue = inputSelectionIssue(requested, actual, (key) =>
+          getMicrophoneGain(p, key),
+        );
+        if (issue) throw new CheckError(issue);
+      };
+      checkSelection(p.inputDeviceId, id);
       // Exactly like a new room capture: never apply a saved gain to an
       // unidentified physical input. Temporary gain only exists inside rooms.
       this.anonymous = !id;
@@ -205,6 +212,16 @@ export class LocalMicCheck {
       this.cancelWarmup = null;
       if (this.closed) return;
       this.checkForeground();
+      // Device labels can become available during the worklet warm-up.
+      const current = track.getSettings();
+      const currentId = concreteInputDeviceId(current);
+      if (currentId) checkSelection(id || p.inputDeviceId, currentId);
+      if (
+        settings.groupId &&
+        current.groupId &&
+        current.groupId !== settings.groupId
+      )
+        throw new CheckError("输入设备已切换，请重新试音");
       const send = processed.processedTrack;
       if (!send || send.readyState !== "live")
         throw new CheckError("未能准备试听音轨");

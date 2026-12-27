@@ -585,6 +585,31 @@
   min-width: 0;
   gap: 6px;
 }
+.room-links .room-back[data-transfer] {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+.room-links .room-back[data-transfer="failed"] {
+  color: var(--room-warn);
+}
+.room-links .room-back progress {
+  position: absolute;
+  width: calc(100% - 26px);
+  bottom: 5px;
+  height: 3px;
+  border: 0;
+  border-radius: 3px;
+  background-color: var(--room-rim);
+  accent-color: var(--accent);
+  pointer-events: none;
+  overflow: hidden;
+}
+.room-back progress::-webkit-progress-value {
+  background-color: var(--accent);
+}
+.room-back progress::-webkit-progress-bar {
+  background-color: var(--room-rim);
+}
 .room-shell .room-tool,
 .room-shell .room-back,
 .room-shell .room-exit,

@@ -17,7 +17,7 @@ import {
   requestSeatCredential,
   type VoiceBootstrap,
 } from "./voice-credentials.js";
-import type { VoiceSession } from "./voice/session.js";
+import type { PushToTalkSource, VoiceSession } from "./voice/session.js";
 import { RoomEntryCues } from "./voice/sound-cues.js";
 import { noiseLevelFor } from "./voice/policy.js";
 import { canStartGlobalPushToTalk } from "./voice/push-to-talk-key.js";
@@ -29,6 +29,7 @@ import {
   initialVoiceState,
   type VoiceDiagnostics,
   type VoiceMember,
+  type VoiceSessionState,
 } from "./voice/types.js";
 
 interface RoomVoiceOptions {
@@ -41,6 +42,40 @@ interface RoomVoiceOptions {
   preferences: AudioPreferences;
   transientVolumes: Readonly<Record<string, number>>;
   onBootstrap(value: VoiceBootstrap): void;
+}
+
+// Activity lights reflect actual senders. Local ducking follows only speech
+// in this listener's mix, not SDK activity from a muted or unroutable peer.
+export function audibleSpeech(
+  active: readonly string[],
+  options: Pick<
+    RoomVoiceOptions,
+    "accountId" | "members" | "preferences" | "transientVolumes"
+  >,
+  state: VoiceSessionState,
+) {
+  if (!active.length || state.connection !== "connected") return false;
+  const prefs = options.preferences;
+  const hearing =
+    state.output === "running" &&
+    prefs.callVolume > 0 &&
+    (!state.sink || state.sink === "default" || state.sink === "selected");
+  return active.some((id) => {
+    const member = options.members.find((entry) => entry.id === id);
+    if (!member) return false;
+    if (options.accountId && member.accountId === options.accountId) {
+      const gain = state.activeInputDeviceId
+        ? getMicrophoneGain(prefs, state.activeInputDeviceId)
+        : (state.temporaryMicGain ?? 100);
+      return state.microphone === "transmitting" && gain > 0;
+    }
+    if (!hearing) return false;
+    const key = member.accountId ?? `member:${member.id}`;
+    return (
+      (options.transientVolumes[key] ?? prefs.participantVolumes[key] ?? 100) >
+      0
+    );
+  });
 }
 
 export async function microphoneAlreadyAllowed(): Promise<boolean> {
@@ -57,6 +92,40 @@ export async function microphoneAlreadyAllowed(): Promise<boolean> {
   return false;
 }
 
+/** A retry is not a new room entry. Only a microphone that actually went
+ * live (or armed) on this seat can be resumed, in the same PTT mode. */
+export class SeatMicrophoneIntent {
+  private seat = "";
+  private liveMode: boolean | null = null;
+  private manualCommand = -1;
+
+  begin(accountId: string, roomId: string, memberId: string, ptt: boolean) {
+    const seat = JSON.stringify([accountId, roomId, memberId]);
+    const eligible = this.seat !== seat || this.liveMode === ptt;
+    this.seat = seat;
+    this.revoke();
+    return eligible;
+  }
+
+  revoke() {
+    this.liveMode = null;
+    this.manualCommand = -1;
+  }
+
+  opened(ptt: boolean) {
+    this.liveMode = ptt;
+    this.manualCommand = -1;
+  }
+
+  rememberOnSuccess(command: number) {
+    this.manualCommand = command;
+  }
+
+  shouldRemember(command: number) {
+    return this.manualCommand === command;
+  }
+}
+
 export function useRoomVoice(options: RoomVoiceOptions) {
   const latest = useRef(options);
   latest.current = options;
@@ -67,9 +136,11 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   const [diagnostics, setDiagnostics] = useState<VoiceDiagnostics | null>(null);
   const [retry, setRetry] = useState(0);
   const [released, setReleased] = useState(false);
-  const [anyoneSpeaking, setAnyoneSpeaking] = useState(false);
+  const [speakers, setSpeakers] = useState<readonly string[]>([]);
+  const anyoneSpeaking = audibleSpeech(speakers, options, state);
   const [restoreBlocked, setRestoreBlocked] = useState(false);
   const command = useRef(0);
+  const [micIntent] = useState(() => new SeatMicrophoneIntent());
   const cancelRestore = useRef<(() => void) | null>(null);
   const appliedPtt = useRef(options.preferences.pushToTalk);
 
@@ -93,6 +164,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   useEffect(() => {
     const release = () => {
       ++command.current;
+      micIntent.revoke();
       setReleased(true);
       void session.current?.disconnect();
     };
@@ -114,13 +186,13 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     // A lost seat or a released session has no new owner to update the UI.
     setState(initialVoiceState);
     setDiagnostics(null);
-    setAnyoneSpeaking(false);
+    setSpeakers([]);
     setRestoreBlocked(false);
     if (!enabled || !accountId || !memberId || released) return;
     let active = true;
     let owner: VoiceSession | null = null;
     const intent = ++command.current;
-    const restore = recheckMicrophoneOnEntry(accountId);
+    let restore = recheckMicrophoneOnEntry(accountId);
     appliedPtt.current = latest.current.preferences.pushToTalk;
     const current = () =>
       active &&
@@ -172,19 +244,21 @@ export function useRoomVoice(options: RoomVoiceOptions) {
         void target.closeMicrophone();
         if (current()) setRestoreBlocked(true);
       };
+      const ptt = loadPreferences(accountId).pushToTalk;
+      const allowRestore = () =>
+        current() &&
+        !latest.current.away &&
+        document.visibilityState === "visible" &&
+        loadPreferences(accountId).pushToTalk === ptt &&
+        recheckMicrophoneOnEntry(accountId);
       const check = () => {
-        if (
-          !current() ||
-          document.visibilityState !== "visible" ||
-          !recheckMicrophoneOnEntry(accountId)
-        )
-          cancel();
+        if (!allowRestore()) cancel();
       };
       const unsubscribe = subscribeAudioPreferences(check);
       cancelRestore.current = cancel;
       document.addEventListener("visibilitychange", check);
       try {
-        await target.openMicrophone(loadPreferences(accountId).pushToTalk);
+        await target.openMicrophone(ptt, false, allowRestore);
       } finally {
         finish();
       }
@@ -199,6 +273,11 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       .then(() => import("./voice/session.js"))
       .then(({ VoiceSession: Session }) => {
         if (!active) return;
+        // Do not consume entry in StrictMode's discarded first effect.
+        restore =
+          micIntent.begin(accountId, roomId, memberId, appliedPtt.current) &&
+          restore;
+        let requesting = false;
         owner = new Session({
           accountId,
           roomId,
@@ -231,10 +310,20 @@ export function useRoomVoice(options: RoomVoiceOptions) {
               (bootstrap) => latest.current.onBootstrap(bootstrap),
             ),
           onState: (next) => {
-            if (active) setState(next);
+            if (!active) return;
+            if (
+              requesting &&
+              (next.microphone === "armed" ||
+                next.microphone === "transmitting")
+            )
+              micIntent.opened(next.microphone === "armed");
+            if (next.microphone === "error" || next.microphoneError)
+              micIntent.revoke();
+            requesting = next.microphone === "requesting";
+            setState(next);
           },
           onSpeakers: (members) => {
-            if (active) setAnyoneSpeaking(members.length > 0);
+            if (active) setSpeakers(members);
           },
         });
         session.current = owner;
@@ -296,6 +385,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     if (appliedPtt.current === options.preferences.pushToTalk) return;
     appliedPtt.current = options.preferences.pushToTalk;
     ++command.current;
+    micIntent.revoke();
     setRestoreBlocked(false);
     void session.current?.closeMicrophone();
   }, [options.preferences.pushToTalk]);
@@ -303,6 +393,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     () =>
       subscribeAudioPreferenceResets(() => {
         ++command.current;
+        micIntent.revoke();
         setRestoreBlocked(false);
         void session.current?.closeMicrophone();
       }),
@@ -316,12 +407,12 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     }
     if (!options.preferences.pushToTalk) return;
     const keyDown = (event: KeyboardEvent) => {
-      // Release remains unconditional in VoiceSession, even if focus moved.
+      // VoiceSession observes the matching keyup even if focus moved.
       if (!canStartGlobalPushToTalk(event)) return;
       const microphone = session.current?.getState().microphone;
       if (microphone !== "armed" && microphone !== "transmitting") return;
       event.preventDefault();
-      session.current?.setPushToTalkPressed(true);
+      session.current?.setPushToTalkPressed(true, false, "Space");
     };
     window.addEventListener("keydown", keyDown);
     return () => window.removeEventListener("keydown", keyDown);
@@ -339,6 +430,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   function closeMicrophone() {
     cancelRestore.current?.();
     ++command.current;
+    micIntent.revoke();
     setRestoreBlocked(false);
     void session.current?.closeMicrophone(true);
     const accountId = latest.current.accountId;
@@ -374,6 +466,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     accountId: string,
     ptt: boolean,
   ) {
+    micIntent.rememberOnSuccess(id);
     void owner.openMicrophone(ptt, true).then(() => {
       if (
         id !== command.current ||
@@ -417,6 +510,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     const saved = loadPreferences(accountId);
     if (stopInstead) {
       ++command.current;
+      micIntent.revoke();
       setMicrophoneOnEntry(accountId, false);
       void owner?.closeMicrophone();
       return;
@@ -438,6 +532,9 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       session.current === owner &&
       latest.current.enabled
     ) {
+      const remember =
+        intent.microphone === "requesting" &&
+        micIntent.shouldRemember(command.current);
       ++command.current;
       owner.updateSettings(
         voiceMixSettings(
@@ -446,7 +543,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
           intent.activeInputDeviceId,
         ),
       );
-      if (intent.microphone === "requesting")
+      if (remember)
         openAndRemember(owner, command.current, accountId, saved.pushToTalk);
       else void owner.openMicrophone(saved.pushToTalk);
     }
@@ -461,7 +558,10 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     changeEntry: (enabled: boolean) => {
       const accountId = latest.current.accountId;
       if (!accountId || useSession.getState().account?.id !== accountId) return;
-      if (!enabled) cancelRestore.current?.();
+      if (!enabled) {
+        cancelRestore.current?.();
+        micIntent.revoke();
+      }
       ++command.current;
       setRestoreBlocked(false);
       setMicrophoneOnEntry(accountId, enabled);
@@ -484,13 +584,16 @@ export function useRoomVoice(options: RoomVoiceOptions) {
         return;
       if (owner.setTemporaryGain(value) && owner.isInputSilenced()) {
         ++command.current;
+        micIntent.revoke();
         setMicrophoneOnEntry(accountId, false);
       }
     },
     closeMicrophone,
-    pressToTalk: (pressed: boolean, regularRelease = false) => {
-      void session.current?.setPushToTalkPressed(pressed, regularRelease);
-    },
+    pressToTalk: (
+      pressed: boolean,
+      regularRelease = false,
+      source?: PushToTalkSource,
+    ) => session.current?.setPushToTalkPressed(pressed, regularRelease, source),
     retry: () => {
       setReleased(false);
       setRetry((value) => value + 1);
@@ -500,10 +603,11 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     },
     disconnect: async () => {
       ++command.current;
+      micIntent.revoke();
       setReleased(true);
       const stopped = session.current?.disconnect();
       setState(initialVoiceState);
-      setAnyoneSpeaking(false);
+      setSpeakers([]);
       await stopped;
     },
   };

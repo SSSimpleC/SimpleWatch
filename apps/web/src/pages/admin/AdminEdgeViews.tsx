@@ -12,6 +12,7 @@ import type {
   EdgeCatalogRefreshResponse,
   EdgeTransfer,
   ProgramQueue,
+  ProgramQueueMoveRequest,
 } from "@simplewatch/contracts";
 import {
   type FormEvent,
@@ -25,6 +26,7 @@ import {
 import { Link, useLocation } from "react-router";
 import { Icon } from "../../components/Prism.js";
 import { useHostConfirmation } from "./use-host-confirmation.js";
+import { CatalogReview } from "./CatalogReview.js";
 import { FilmSpine } from "./FilmSpine.js";
 import { adminQueryKeys, adminQueryKeysForEvent } from "../../admin-data.js";
 import { api, ApiError, type MediaItem } from "../../api.js";
@@ -35,6 +37,7 @@ import {
   prepareEpisodeSuccess,
 } from "../../program-prepare.js";
 import { currentSessionGeneration } from "../../session-generation.js";
+import { programTransfer, programTransferNotice } from "../../room-program.js";
 import { useSession } from "../../store.js";
 
 export type AdminView =
@@ -50,7 +53,7 @@ interface EdgeAdminSummary {
 }
 
 type ProgramItem = ProgramQueue["items"][number];
-type CatalogSourceFilter = "all" | "present" | "missing";
+type CatalogSourceFilter = "all" | "present" | "missing" | "changed";
 
 interface PendingCatalogScan {
   readonly baselineLastCompleteScanAt: string | null;
@@ -77,17 +80,14 @@ export function adminViewFromSearch(search: string): AdminView {
     : "screening";
 }
 
-export function reorderProgramItemIds(
-  items: readonly Pick<ProgramItem, "id">[],
-  itemId: string,
-  direction: -1 | 1,
-): string[] | null {
-  const itemIds = items.map((item) => item.id);
-  const from = itemIds.indexOf(itemId);
-  const to = from + direction;
-  if (from < 0 || to < 0 || to >= itemIds.length) return null;
-  [itemIds[from], itemIds[to]] = [itemIds[to]!, itemIds[from]!];
-  return itemIds;
+export function buildProgramMoveRequest(
+  queue: { revision: number; items: readonly Pick<ProgramItem, "id">[] },
+  index: number,
+  direction: ProgramQueueMoveRequest["direction"],
+): ProgramQueueMoveRequest | null {
+  const item = queue.items[index];
+  if (!item || !queue.items[index + (direction === "up" ? -1 : 1)]) return null;
+  return { expectedRevision: queue.revision, itemId: item.id, direction };
 }
 
 export function filterCatalogItems(
@@ -147,6 +147,12 @@ export function buildCatalogScanRequest(
 
 type Feedback = { setMessage: (message: string) => void };
 
+const transferQuery = {
+  queryKey: adminQueryKeys.edgeTransfers,
+  queryFn: ({ signal }: { signal: AbortSignal }) =>
+    api<EdgeTransfer[]>("/api/v1/admin/edge/transfers", { signal }),
+};
+
 export function ProgramQueuePanel({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
@@ -157,6 +163,15 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
       api<ProgramQueue | null>("/api/v1/admin/program", { signal }),
   });
   const program = queue.data;
+  const transfers = useQuery({
+    ...transferQuery,
+    enabled: Boolean(
+      adminCsrf &&
+      program?.items.some(
+        (item) => item.transferId && item.preparationState !== "ready",
+      ),
+    ),
+  });
   const { confirming, confirmHostAction } = useHostConfirmation("program");
 
   async function applyQueueMutation(
@@ -263,20 +278,20 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
     );
   }
 
-  function moveItem(itemId: string, direction: -1 | 1) {
+  function moveItem(
+    index: number,
+    direction: ProgramQueueMoveRequest["direction"],
+  ) {
     if (!program || !adminCsrf) return;
-    const itemIds = reorderProgramItemIds(program.items, itemId, direction);
-    if (!itemIds) return;
+    const move = buildProgramMoveRequest(program, index, direction);
+    if (!move) return;
     void applyQueueMutation(
-      `move:${itemId}`,
+      `move:${move.itemId}`,
       () =>
         api<ProgramQueue>(`/api/v1/admin/program/${program.id}/order`, {
           method: "PUT",
           headers: { "x-csrf-token": adminCsrf },
-          body: JSON.stringify({
-            expectedRevision: program.revision,
-            itemIds,
-          }),
+          body: JSON.stringify(move),
         }),
       "节目顺序已更新",
     );
@@ -404,6 +419,10 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
         <ol className="program-strip">
           {program.items.map((item, index) => {
             const current = item.id === program.currentItemId;
+            const notice = programTransferNotice(
+              item,
+              programTransfer(item, transfers.data ?? []),
+            );
             const busy = !!pendingAction || confirming;
             return (
               <li key={item.id} aria-current={current ? "true" : undefined}>
@@ -422,10 +441,18 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                   <div className="studio-queue-detail">
                     <span
                       className="studio-state"
-                      data-state={item.preparationState}
+                      data-state={notice?.tone ?? item.preparationState}
                     >
-                      {preparationLabel(item.preparationState)}
+                      {notice?.label ?? preparationLabel(item.preparationState)}
                     </span>
+                    {notice?.tone === "blocked" && (
+                      <Link
+                        className="studio-inline-link"
+                        to="/admin?view=transfers"
+                      >
+                        查看传输
+                      </Link>
+                    )}
                     <span>{playbackLabel(item.playbackState)}</span>
                     {item.pinned && <span>已置顶</span>}
                     {program.state === "active" &&
@@ -449,10 +476,10 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                       <progress
                         max={100}
                         value={item.watchCoverage.coveredRatio * 100}
-                        aria-label={`${item.displayName} 已观看 ${Math.round(item.watchCoverage.coveredRatio * 100)}%`}
+                        aria-label={`${item.displayName} 已观看 ${Math.floor(item.watchCoverage.coveredRatio * 100)}%`}
                       />
                       <span>
-                        已看 {Math.round(item.watchCoverage.coveredRatio * 100)}
+                        已看 {Math.floor(item.watchCoverage.coveredRatio * 100)}
                         %
                       </span>
                     </div>
@@ -468,7 +495,7 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                     className="icon-button"
                     title="上移"
                     disabled={busy || index === 0}
-                    onClick={() => moveItem(item.id, -1)}
+                    onClick={() => moveItem(index, "up")}
                     aria-label={`上移 ${item.displayName}`}
                   >
                     <Icon name="chevron-up" size={18} />
@@ -478,7 +505,7 @@ export function ProgramQueuePanel({ setMessage }: Feedback) {
                     className="icon-button"
                     title="下移"
                     disabled={busy || index === program.items.length - 1}
-                    onClick={() => moveItem(item.id, 1)}
+                    onClick={() => moveItem(index, "down")}
                     aria-label={`下移 ${item.displayName}`}
                   >
                     <Icon name="chevron-down" size={18} />
@@ -530,6 +557,51 @@ export function AdminEdgeView({
   return <SystemView />;
 }
 
+export function catalogSelectionOrder(
+  selected: readonly string[],
+  selectable: readonly Pick<EdgeCatalogItem, "versionId">[],
+) {
+  const ranks = new Map(selected.map((id, index) => [id, index + 1]));
+  const sorted = selectable
+    .map(({ versionId }) => versionId)
+    .filter((id) => ranks.has(id));
+  const canSort =
+    sorted.length === selected.length &&
+    sorted.some((id, index) => id !== selected[index]);
+  return { ranks, sorted, canSort };
+}
+
+// A search result is a partial view, not an assertion that other selections
+// no longer exist. Never substitute a newer version under a familiar name.
+export function reconcileCatalogPicks(
+  picks: readonly EdgeCatalogItem[],
+  latest: readonly EdgeCatalogItem[],
+  queue: readonly Pick<ProgramItem, "catalogVersionId">[],
+) {
+  const current = new Map(
+    latest.filter((item) => item.id).map((item) => [item.id, item]),
+  );
+  const queued = new Set(queue.map((item) => item.catalogVersionId));
+  return picks.filter((item) => {
+    const entry = current.get(item.id);
+    return (
+      !queued.has(item.versionId) &&
+      (!entry ||
+        (entry.sourceState === "present" && entry.versionId === item.versionId))
+    );
+  });
+}
+
+export function toggleCatalogGroup(
+  previous: readonly EdgeCatalogItem[],
+  visible: readonly EdgeCatalogItem[],
+  remove: boolean,
+) {
+  const group = new Set(visible.map((item) => item.versionId));
+  const kept = previous.filter((item) => !group.has(item.versionId));
+  return remove ? kept : [...kept, ...visible];
+}
+
 function HomeLibraryView({ setMessage }: Feedback) {
   const queryClient = useQueryClient();
   const adminCsrf = useSession((state) => state.adminCsrf);
@@ -560,7 +632,11 @@ function HomeLibraryView({ setMessage }: Feedback) {
   const [cloudState, setCloudState] = useState<
     "all" | EdgeCatalogItem["cloudState"]
   >("all");
-  const [selected, setSelected] = useState<string[]>([]);
+  const [picks, setPicks] = useState<EdgeCatalogItem[]>([]);
+  const [review, setReview] = useState(false);
+  const [pickWarning, setPickWarning] = useState("");
+  const allBox = useRef<HTMLInputElement>(null);
+  const selected = picks.map((item) => item.versionId);
   const [adding, setAdding] = useState(false);
   const [pendingScans, setPendingScans] = useState<
     Record<string, PendingCatalogScan>
@@ -583,26 +659,43 @@ function HomeLibraryView({ setMessage }: Feedback) {
     (item) =>
       item.sourceState === "present" && !queuedVersions.has(item.versionId),
   );
+  const ordered = useMemo(() => mergeCatalogPages([{ items: picks }]), [picks]);
+  const { ranks, canSort } = catalogSelectionOrder(selected, ordered);
+  const pickedHere = selectable.filter((item) =>
+    ranks.has(item.versionId),
+  ).length;
   const allVisibleSelected =
-    selectable.length > 0 &&
-    selectable.every((item) => selected.includes(item.versionId));
-
+    selectable.length > 0 && selectable.length === pickedHere;
+  const hiddenCount = selected.length - pickedHere;
+  const selectionLocked = adding || queue.isPending || Boolean(queue.error);
+  const atLimit = selected.length >= 500;
+  const batchLimit = selectable.length + hiddenCount > 500;
   useEffect(() => {
-    const queued = new Set(
-      queue.data?.items.flatMap((item) =>
-        item.catalogVersionId ? [item.catalogVersionId] : [],
-      ),
+    if (allBox.current)
+      allBox.current.indeterminate = !allVisibleSelected && pickedHere > 0;
+  }, [allVisibleSelected, pickedHere]);
+  useEffect(() => {
+    if (!picks.length) setReview(false);
+  }, [picks.length]);
+  useEffect(() => {
+    if (adding || !picks.length) return;
+    const valid = reconcileCatalogPicks(
+      picks,
+      catalogItems,
+      queue.data?.items ?? [],
     );
-    const valid = new Set(
-      filtered
-        .filter(
-          (item) =>
-            item.sourceState === "present" && !queued.has(item.versionId),
-        )
-        .map((item) => item.versionId),
-    );
-    setSelected((previous) => previous.filter((id) => valid.has(id)));
-  }, [filtered, queue.data?.items]);
+    if (valid.length !== picks.length) {
+      setPicks(valid);
+      setPickWarning(
+        `有 ${picks.length - valid.length} 项已入单或片源发生变化，已移出本次选择。`,
+      );
+    }
+  }, [catalogItems, queue.data?.items, adding, picks]);
+  const clearPicks = () => {
+    setPicks([]);
+    setPickWarning("");
+    setReview(false);
+  };
 
   useEffect(() => {
     if (!agents.data) return;
@@ -691,13 +784,12 @@ function HomeLibraryView({ setMessage }: Feedback) {
       !adminCsrf ||
       selected.length === 0 ||
       selected.length > 500 ||
-      adding ||
-      queue.isLoading ||
-      queue.error
+      selectionLocked
     )
       return;
     const generation = currentSessionGeneration();
     setAdding(true);
+    setPickWarning("");
     setMessage("");
     try {
       const next = await api<ProgramQueue>("/api/v1/admin/program/items", {
@@ -715,7 +807,7 @@ function HomeLibraryView({ setMessage }: Feedback) {
         return;
       queryClient.setQueryData(adminQueryKeys.program, next);
       setMessage(`已将 ${selected.length} 条影片加入节目单`);
-      setSelected([]);
+      clearPicks();
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: adminQueryKeys.edgeCatalog }),
         queryClient.invalidateQueries({
@@ -724,7 +816,10 @@ function HomeLibraryView({ setMessage }: Feedback) {
         queryClient.invalidateQueries({ queryKey: adminQueryKeys.edgeSummary }),
       ]);
     } catch (error) {
-      setMessage(mutationErrorCopy(error));
+      if (generation !== currentSessionGeneration()) return;
+      const message = mutationErrorCopy(error);
+      if (review) setPickWarning(message);
+      else setMessage(message);
       await queryClient.invalidateQueries({ queryKey: adminQueryKeys.program });
     } finally {
       setAdding(false);
@@ -734,14 +829,14 @@ function HomeLibraryView({ setMessage }: Feedback) {
   function toggleVisibleSelection() {
     // Selecting the complete series always uses the natural episode order.
     // Explicit, individual picks retain the order the host chose.
-    setSelected(
-      allVisibleSelected ? [] : selectable.map((item) => item.versionId),
+    if (selectionLocked || (batchLimit && !allVisibleSelected)) return;
+    setPicks((previous) =>
+      toggleCatalogGroup(previous, selectable, allVisibleSelected),
     );
   }
 
   function applyCatalogSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setSelected([]);
     const nextSearch = searchDraft.trim();
     if (nextSearch === catalogSearch) {
       void catalog.refetch();
@@ -836,6 +931,7 @@ function HomeLibraryView({ setMessage }: Feedback) {
               <option value="all">全部</option>
               <option value="present">当前存在</option>
               <option value="missing">源已缺失</option>
+              <option value="changed">源已变化</option>
             </select>
           </label>
           <label className="studio-select">
@@ -877,7 +973,6 @@ function HomeLibraryView({ setMessage }: Feedback) {
             onClick={() => {
               setSearchDraft("");
               setCatalogSearch("");
-              setSelected([]);
             }}
             aria-label="清除已提交的搜索"
           >
@@ -891,13 +986,18 @@ function HomeLibraryView({ setMessage }: Feedback) {
         >
           <label>
             <input
+              ref={allBox}
               aria-label="选择当前已加载结果"
               type="checkbox"
               checked={allVisibleSelected}
-              disabled={selectable.length === 0 || adding}
+              disabled={
+                selectable.length === 0 ||
+                selectionLocked ||
+                (!allVisibleSelected && batchLimit)
+              }
               onChange={toggleVisibleSelection}
             />
-            <span>全选</span>
+            <span>{catalog.hasNextPage ? "全选已加载" : "全选"}</span>
           </label>
           <span>
             {filtered.length} 部{catalog.hasNextPage ? "已加载" : ""}
@@ -905,8 +1005,30 @@ function HomeLibraryView({ setMessage }: Feedback) {
           {selected.length > 0 && (
             <button
               type="button"
-              className="studio-clear"
-              onClick={() => setSelected([])}
+              className="studio-clear catalog-picked"
+              aria-haspopup="dialog"
+              aria-label={`查看已选 ${selected.length} 部`}
+              onClick={() => setReview(true)}
+            >
+              <Icon name="list" size={17} />
+              已选 {selected.length}
+            </button>
+          )}
+          {canSort && (
+            <button
+              type="button"
+              className="studio-clear catalog-sort-wide"
+              disabled={selectionLocked}
+              onClick={() => setPicks(ordered)}
+            >
+              已选按列表排序
+            </button>
+          )}
+          {selected.length > 0 && (
+            <button
+              type="button"
+              className="studio-clear catalog-clear-wide"
+              onClick={clearPicks}
               disabled={adding}
             >
               清空
@@ -916,25 +1038,50 @@ function HomeLibraryView({ setMessage }: Feedback) {
             type="button"
             className="button-primary"
             disabled={
-              !selected.length ||
-              selected.length > 500 ||
-              adding ||
-              queue.isLoading ||
-              Boolean(queue.error)
+              !selected.length || selected.length > 500 || selectionLocked
             }
-            onClick={() => void addSelectedToProgram()}
+            aria-label={
+              selected.length
+                ? `加入节目单（${selected.length}）`
+                : "加入节目单"
+            }
+            onClick={() =>
+              hiddenCount > 0 ? setReview(true) : void addSelectedToProgram()
+            }
           >
             <Icon name="plus" size={17} />
-            {adding
-              ? "正在添加…"
-              : selected.length
-                ? `加入节目单（${selected.length}）`
-                : "加入节目单"}
+            {adding ? "正在添加…" : "加入节目单"}
           </button>
         </div>
-        {selected.length > 500 && (
-          <p className="studio-notice" role="alert">
-            每次最多添加 500 条影片，请减少选择。
+        {review && picks.length > 0 && (
+          <CatalogReview
+            items={picks}
+            locked={selectionLocked}
+            adding={adding}
+            canSort={canSort}
+            onSort={() => setPicks(ordered)}
+            onRemove={(id) =>
+              setPicks((prev) => prev.filter((item) => item.versionId !== id))
+            }
+            onClose={() => setReview(false)}
+            onClear={clearPicks}
+            onSubmit={() => void addSelectedToProgram()}
+            warning={pickWarning}
+          />
+        )}
+        {(batchLimit || atLimit) && (
+          <p className="studio-notice" role="status">
+            每次最多加入 500 部，请分批选择。
+          </p>
+        )}
+        {pickWarning && (
+          <p className="studio-notice" role="status">
+            {pickWarning}
+          </p>
+        )}
+        {queue.isPending && (
+          <p className="studio-notice" role="status">
+            正在核对已加入节目单的影片…
           </p>
         )}
         {queue.error && (
@@ -966,29 +1113,31 @@ function HomeLibraryView({ setMessage }: Feedback) {
               const disabled =
                 item.sourceState !== "present" ||
                 alreadyQueued ||
-                adding ||
-                queue.isLoading ||
-                Boolean(queue.error);
+                (atLimit && !ranks.has(item.versionId)) ||
+                selectionLocked;
               return (
                 <article
                   key={item.versionId}
                   role="listitem"
-                  data-selected={selected.includes(item.versionId)}
+                  data-selected={ranks.has(item.versionId)}
                 >
                   <label className="studio-pick-source">
                     <input
                       type="checkbox"
                       id={`catalog-select-${item.versionId}`}
                       aria-label={`选择 ${item.displayName}`}
-                      checked={selected.includes(item.versionId)}
+                      checked={ranks.has(item.versionId)}
                       disabled={disabled}
-                      onChange={(event) =>
-                        setSelected((previous) =>
-                          event.target.checked
-                            ? [...new Set([...previous, item.versionId])]
-                            : previous.filter((id) => id !== item.versionId),
-                        )
-                      }
+                      onChange={(event) => {
+                        const checked = event.currentTarget.checked;
+                        setPicks((previous) =>
+                          checked
+                            ? [...previous, item]
+                            : previous.filter(
+                                (pick) => pick.versionId !== item.versionId,
+                              ),
+                        );
+                      }}
                     />
                     <FilmSpine identity={item.versionId} />
                   </label>
@@ -1003,14 +1152,21 @@ function HomeLibraryView({ setMessage }: Feedback) {
                     </p>
                   </div>
                   <div className="studio-file-origin">
+                    {ranks.has(item.versionId) && (
+                      <span>本次第 {ranks.get(item.versionId)} 项</span>
+                    )}
                     {alreadyQueued && (
                       <span>
                         <Icon name="check" size={15} />
                         已在节目单
                       </span>
                     )}
-                    {item.sourceState === "missing" && (
-                      <span className="studio-source-missing">源已缺失</span>
+                    {item.sourceState !== "present" && (
+                      <span className="studio-source-missing">
+                        {item.sourceState === "changed"
+                          ? "源已变化"
+                          : "源已缺失"}
+                      </span>
                     )}
                   </div>
                   <span className="studio-file-bytes">
@@ -1326,9 +1482,7 @@ function TransfersView({ setMessage }: Feedback) {
   const [filter, setFilter] = useState<"all" | "active" | "attention">("all");
   const [pendingTransfer, setPendingTransfer] = useState<string | null>(null);
   const transfers = useQuery({
-    queryKey: adminQueryKeys.edgeTransfers,
-    queryFn: ({ signal }) =>
-      api<EdgeTransfer[]>("/api/v1/admin/edge/transfers", { signal }),
+    ...transferQuery,
     refetchInterval: 15_000,
   });
 

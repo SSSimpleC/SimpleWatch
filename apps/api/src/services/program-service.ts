@@ -4,6 +4,7 @@ import type {
   ActivateProgramQueueItemCommand,
   PlaybackProgress,
   ProgramQueue,
+  ProgramQueueMoveRequest,
   TransportAnchor,
 } from "@simplewatch/contracts";
 
@@ -34,6 +35,16 @@ export const PROGRAM_WINDOW = `
       ), -1)
     ORDER BY position
     LIMIT MAX(0, 2 - (SELECT COUNT(*) FROM retained WHERE occupies_slot))
+  )`;
+
+// Both callers independently verify the transfer against the catalog version.
+const USABLE_REPLICA = `
+  m.id IS NOT NULL AND m.trashed_at IS NULL
+  AND m.state IN ('compatible', 'published')
+  AND r.state IN ('ready','protected','eligible')
+  AND r.source_sha256 = t.expected_sha256 AND NOT EXISTS (
+    SELECT 1 FROM edge_eviction_jobs e WHERE e.cache_replica_id = r.id
+      AND e.state IN ('queued','verifying_source','evicting')
   )`;
 
 // Select the latest activation first: an older incomplete history must never
@@ -83,6 +94,14 @@ interface QueueRow {
   readonly revision: number;
   readonly created_at: number;
   readonly updated_at: number;
+}
+
+interface ActiveViewing {
+  readonly id: string;
+  readonly mode: string;
+  readonly history_id: string;
+  readonly duration_ms: number | null;
+  readonly covered_ms: number | null;
 }
 
 export class ProgramService {
@@ -150,13 +169,13 @@ export class ProgramService {
         )
         .get(queue.id) as { readonly position: number };
       let nextPosition = position.position + 1;
-      for (const versionId of catalogVersionIds) {
+      for (const [index, versionId] of catalogVersionIds.entries()) {
         const version = this.database
           .prepare(
             `SELECT v.id, i.display_name, i.source_state
              FROM edge_catalog_versions v
              JOIN edge_catalog_items i ON i.id = v.catalog_item_id
-             WHERE v.id = ? AND i.current_version_id = v.id`,
+             WHERE v.id = ? AND i.current_version_id = v.id AND v.source_state = 'present'`,
           )
           .get(versionId) as
           | {
@@ -168,7 +187,7 @@ export class ProgramService {
         if (!version || version.source_state !== "present") {
           throw conflict(
             "EDGE_SOURCE_UNAVAILABLE",
-            "节目单影片已不在家庭片库中",
+            `已选第 ${index + 1} 项的家庭源已变化或缺失，请移除该项或刷新片库后重新选择。此次未添加影片。`,
           );
         }
         const duplicate = this.database
@@ -212,6 +231,33 @@ export class ProgramService {
           );
         nextPosition += 1;
       }
+      // A cached episode is playable even outside the two automatic slots.
+      // Repair older unbound upcoming rows on this same mutation, never on GET.
+      // Pick the same newest ready job as prepareTransfer; don't fall back to
+      // stale replicas when that job is unusable.
+      this.database
+        .prepare(
+          `UPDATE program_queue_items AS i
+           SET transfer_job_id = t.id, media_id = m.id,
+               preparation_state = 'ready', updated_at = ?
+           FROM edge_catalog_versions v
+           JOIN edge_catalog_items c ON c.id = v.catalog_item_id AND c.current_version_id = v.id
+           JOIN edge_transfer_jobs t ON t.id = (
+             SELECT id FROM edge_transfer_jobs
+             WHERE catalog_version_id = v.id AND state = 'ready'
+             ORDER BY created_at DESC, id DESC LIMIT 1
+           )
+           JOIN media m ON m.id = t.media_id
+           JOIN edge_cache_replicas r ON r.media_id = m.id AND r.transfer_job_id = t.id
+             AND r.agent_id = t.agent_id AND r.catalog_version_id = t.catalog_version_id
+           WHERE i.queue_id = ? AND i.catalog_version_id = v.id
+             AND i.playback_state = 'upcoming' AND i.preparation_state = 'pending'
+             AND i.transfer_job_id IS NULL AND i.media_id IS NULL AND i.pinned = 0
+             AND c.source_state = 'present' AND v.source_state = 'present'
+             AND t.agent_id = c.agent_id AND t.declared_bytes = v.bytes
+             AND t.expected_sha256 = v.sha256 AND ${USABLE_REPLICA}`,
+        )
+        .run(timestamp, queue.id);
       this.renumberItems(queue.id, timestamp);
       this.bumpQueue(queue.id, timestamp);
     })();
@@ -222,36 +268,56 @@ export class ProgramService {
   public reorder(
     queueId: string,
     expectedRevision: number,
-    itemIds: readonly string[],
+    order:
+      | readonly string[]
+      | Omit<ProgramQueueMoveRequest, "expectedRevision">,
   ): ProgramQueue {
-    const queue = this.requireQueue(queueId);
-    if (queue.state !== "active")
-      throw conflict("PROGRAM_CLOSED", "节目单已结束");
-    if (queue.revision !== expectedRevision) {
-      throw conflict("PROGRAM_REVISION_CONFLICT", "节目单版本已经变化", {
-        currentRevision: queue.revision,
-      });
-    }
-    const existing = this.database
-      .prepare(
-        `SELECT id FROM program_queue_items
-         WHERE queue_id = ? AND playback_state != 'removed' ORDER BY position`,
-      )
-      .all(queueId) as Array<{ readonly id: string }>;
-    if (
-      existing.length !== itemIds.length ||
-      new Set(existing.map((row) => row.id)).size !== new Set(itemIds).size ||
-      itemIds.some((id) => !existing.some((row) => row.id === id))
-    ) {
-      throw conflict("PROGRAM_ITEMS_MISMATCH", "节目单排序项目不完整");
-    }
-    const timestamp = this.now();
-    this.database.transaction(() => {
-      this.renumberItems(queueId, timestamp, itemIds);
-      this.bumpQueue(queueId, timestamp);
-    })();
-    if (queue.owner_account_id)
-      this.reconcilePrefetch(queueId, queue.owner_account_id);
+    const owner = this.database
+      .transaction(() => {
+        const queue = this.requireQueue(queueId);
+        if (queue.state !== "active")
+          throw conflict("PROGRAM_CLOSED", "节目单已结束");
+        if (queue.revision !== expectedRevision) {
+          throw conflict("PROGRAM_REVISION_CONFLICT", "节目单版本已经变化", {
+            currentRevision: queue.revision,
+          });
+        }
+        const existing = this.database
+          .prepare(
+            `SELECT id FROM program_queue_items
+             WHERE queue_id = ? AND playback_state != 'removed' ORDER BY position`,
+          )
+          .all(queueId) as Array<{ readonly id: string }>;
+        let itemIds: readonly string[];
+        if ("itemId" in order) {
+          const ids = existing.map(({ id }) => id);
+          const from = ids.indexOf(order.itemId);
+          if (from < 0) throw notFound("节目单项目不存在");
+          const to = from + (order.direction === "up" ? -1 : 1);
+          const neighbor = ids[to];
+          if (!neighbor)
+            throw conflict("PROGRAM_MOVE_BOUNDARY", "该节目已在队首或队尾");
+          ids[from] = neighbor;
+          ids[to] = order.itemId;
+          itemIds = ids;
+        } else {
+          const requested = new Set(order);
+          if (
+            existing.length !== order.length ||
+            requested.size !== order.length ||
+            existing.some(({ id }) => !requested.has(id))
+          ) {
+            throw conflict("PROGRAM_ITEMS_MISMATCH", "节目单排序项目不完整");
+          }
+          itemIds = order;
+        }
+        const timestamp = this.now();
+        this.renumberItems(queueId, timestamp, itemIds);
+        this.bumpQueue(queueId, timestamp);
+        return queue.owner_account_id;
+      })
+      .immediate();
+    if (owner) this.reconcilePrefetch(queueId, owner);
     return this.serializeQueue(this.requireQueue(queueId));
   }
 
@@ -374,6 +440,103 @@ export class ProgramService {
     return this.serializeQueue(this.requireQueue(queueId));
   }
 
+  public departForLibraryWithinTransaction(
+    roomId: string,
+    queueId: string,
+    itemId: string,
+    mediaId: string,
+    intent:
+      | "prompt"
+      | NonNullable<ActivateProgramQueueItemCommand["departureDecision"]>,
+  ): boolean {
+    // Match only the binding being replaced in this room revision. Never
+    // apply a manual completion to a detached, resumed or older activation.
+    const current = this.database
+      .prepare(
+        `SELECT i.id, h.id AS history_id, h.duration_ms, h.covered_ms, s.mode
+       FROM room_state s JOIN program_queue_items i ON i.id = s.current_program_item_id
+         AND i.queue_id = s.program_queue_id AND i.media_id = s.media_id
+       JOIN program_play_history h ON h.room_id = s.room_id AND h.queue_id = i.queue_id
+         AND h.program_item_id = i.id AND h.media_id = i.media_id
+       WHERE s.room_id = ? AND s.mode = 'vod' AND i.playback_state = 'current'
+         AND i.queue_id = ? AND i.id = ? AND i.media_id = ?
+         AND h.departed_at IS NULL AND h.completion_kind IS NULL
+       ORDER BY h.activation_sequence DESC LIMIT 1`,
+      )
+      .get(roomId, queueId, itemId, mediaId) as ActiveViewing | undefined;
+    if (!current)
+      throw conflict(
+        "PROGRAM_RESUME_CONFLICT",
+        "当前节目状态已变化，请刷新节目单。",
+      );
+    const timestamp = this.now();
+    const finished = this.finishViewing(
+      current,
+      timestamp,
+      intent === "prompt" ? undefined : intent,
+      false,
+    );
+    this.bumpQueue(queueId, timestamp);
+    this.recomputeCacheProtection(queueId);
+    return finished;
+  }
+
+  private finishViewing(
+    current: ActiveViewing,
+    timestamp: number,
+    decision: ActivateProgramQueueItemCommand["departureDecision"],
+    replaying: boolean,
+  ) {
+    const coveredRatio =
+      current.duration_ms && current.duration_ms > 0
+        ? Math.min(1, (current.covered_ms ?? 0) / current.duration_ms)
+        : 0;
+    if (
+      current.mode === "vod" &&
+      !replaying &&
+      coveredRatio < COMPLETION_RATIO &&
+      !decision
+    ) {
+      throw conflict(
+        "PROGRAM_DEPARTURE_DECISION_REQUIRED",
+        "当前影片观看不足 90%，请选择确认看完或继续保留未完成状态",
+        { coveredRatio },
+      );
+    }
+    const completionKind =
+      coveredRatio >= COMPLETION_RATIO
+        ? "automatic"
+        : decision === "confirm-complete"
+          ? "manual"
+          : "incomplete";
+    this.database
+      .prepare(
+        `UPDATE program_queue_items
+           SET playback_state = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        completionKind === "incomplete" ? "incomplete" : "completed",
+        timestamp,
+        timestamp,
+        current.id,
+      );
+    if (current.history_id) {
+      this.database
+        .prepare(
+          `UPDATE program_play_history
+             SET last_playing = 0, completion_kind = ?, departed_at = ?, completed_at = ?
+             WHERE id = ?`,
+        )
+        .run(
+          completionKind,
+          timestamp,
+          completionKind === "incomplete" ? null : timestamp,
+          current.history_id,
+        );
+    }
+    return completionKind !== "incomplete";
+  }
+
   public activateWithinRoomTransaction(
     roomId: string,
     command: ActivateProgramQueueItemCommand,
@@ -451,15 +614,7 @@ export class ProgramService {
          JOIN room_state s ON s.room_id = h.room_id AND s.room_id = ?
          WHERE i.queue_id = ? AND i.playback_state = 'current' LIMIT 1`,
       )
-      .get(roomId, item.queue_id) as
-      | {
-          readonly id: string;
-          readonly mode: string;
-          readonly history_id: string | null;
-          readonly duration_ms: number | null;
-          readonly covered_ms: number | null;
-        }
-      | undefined;
+      .get(roomId, item.queue_id) as ActiveViewing | undefined;
     if (
       replayAtEnd &&
       (current?.id !== item.id ||
@@ -471,55 +626,13 @@ export class ProgramService {
     if (current?.id === item.id && current.mode === "vod" && !replayAtEnd) {
       throw conflict("PROGRAM_ITEM_ALREADY_CURRENT", "该影片已经是当前节目");
     }
-    if (current) {
-      const coveredRatio =
-        current.duration_ms && current.duration_ms > 0
-          ? Math.min(1, (current.covered_ms ?? 0) / current.duration_ms)
-          : 0;
-      if (
-        current.mode === "vod" &&
-        !replayAtEnd &&
-        coveredRatio < COMPLETION_RATIO &&
-        !command.departureDecision
-      ) {
-        throw conflict(
-          "PROGRAM_DEPARTURE_DECISION_REQUIRED",
-          "当前影片观看不足 90%，请选择确认看完或继续保留未完成状态",
-          { coveredRatio },
-        );
-      }
-      const completionKind =
-        coveredRatio >= COMPLETION_RATIO
-          ? "automatic"
-          : command.departureDecision === "confirm-complete"
-            ? "manual"
-            : "incomplete";
-      this.database
-        .prepare(
-          `UPDATE program_queue_items
-           SET playback_state = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
-        )
-        .run(
-          completionKind === "incomplete" ? "incomplete" : "completed",
-          timestamp,
-          timestamp,
-          current.id,
-        );
-      if (current.history_id) {
-        this.database
-          .prepare(
-            `UPDATE program_play_history
-             SET completion_kind = ?, departed_at = ?, completed_at = ?
-             WHERE id = ?`,
-          )
-          .run(
-            completionKind,
-            timestamp,
-            completionKind === "incomplete" ? null : timestamp,
-            current.history_id,
-          );
-      }
-    }
+    if (current)
+      this.finishViewing(
+        current,
+        timestamp,
+        command.departureDecision,
+        !!replayAtEnd,
+      );
     this.database
       .prepare(
         `UPDATE program_queue_items
@@ -796,7 +909,8 @@ export class ProgramService {
          JOIN edge_catalog_versions v ON v.id = i.catalog_version_id
          JOIN edge_catalog_items c ON c.id = v.catalog_item_id
          WHERE i.preparation_state IN ('pending', 'evicted')
-           AND c.source_state = 'present'
+           AND c.source_state = 'present' AND v.source_state = 'present'
+           AND c.current_version_id = v.id
            AND NOT EXISTS (
              SELECT 1 FROM edge_transfer_jobs t
              WHERE t.id = i.transfer_job_id AND t.state = 'cancelled'
@@ -823,13 +937,7 @@ export class ProgramService {
         `SELECT t.id, t.state, t.media_id,
               t.agent_id = @agent AND t.declared_bytes = @bytes
                 AND t.expected_sha256 IS @sha AS same_source,
-              m.id IS NOT NULL AND m.trashed_at IS NULL
-                AND m.state IN ('compatible', 'published')
-                AND r.state IN ('ready','protected','eligible')
-                AND r.source_sha256 = @sha AND NOT EXISTS (
-                  SELECT 1 FROM edge_eviction_jobs e WHERE e.cache_replica_id = r.id
-                    AND e.state IN ('queued','verifying_source','evicting')
-                ) AS usable
+              ${USABLE_REPLICA} AS usable
        FROM edge_transfer_jobs t
        LEFT JOIN media m ON m.id = t.media_id
        LEFT JOIN edge_cache_replicas r ON r.media_id = m.id AND r.transfer_job_id = t.id

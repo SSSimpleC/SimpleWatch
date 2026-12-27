@@ -90,6 +90,38 @@ describe("Host room relay status", () => {
     expect(
       programRelayStatus(programItem({ preparationState: "ready" }), []),
     ).toMatchObject({ eta: "可立即切换", tone: "ready" });
+    const cancelled = { ...transfer, state: "cancelled" as const };
+    const failed = programItem({ preparationState: "failed", mediaId: null });
+    expect(programRelayStatus(failed, [cancelled])).toMatchObject({
+      label: "传输已取消",
+      eta: null,
+    });
+    expect(
+      programRelayStatus({ ...failed, preparationState: "evicted" }, [
+        cancelled,
+      ]).label,
+    ).toBe("传输已取消");
+    expect(
+      programRelayStatus(item, [{ ...transfer, state: "cancel_requested" }]),
+    ).toMatchObject({
+      label: "取消中",
+      eta: null,
+    });
+    expect(
+      programRelayStatus(item, [{ ...transfer, state: "blocked_storage" }])
+        .tone,
+    ).toBe("blocked");
+    expect(
+      programRelayStatus(failed, [
+        { ...cancelled, id: "other" },
+        { ...cancelled, catalogVersionId: "other" },
+      ]).tone,
+    ).toBe("failed");
+    expect(
+      programRelayStatus(programItem({ preparationState: "ready" }), [
+        cancelled,
+      ]).tone,
+    ).toBe("ready");
   });
 });
 

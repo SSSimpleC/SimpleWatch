@@ -1327,6 +1327,74 @@ test.describe("room media recovery", () => {
     });
   });
 
+  test("OBS rotation with a lost receipt only refetches the secret; a stalled audience signal read expires", async ({
+    browser,
+  }) => {
+    await withRoom(browser, async (host, viewer) => {
+      let reads = 0;
+      let rotations = 0;
+      let stalled = true;
+      let aborted = false;
+      await viewer.route("**/api/v1/rooms/*/live/status", async (route) => {
+        if (stalled) {
+          stalled = false;
+          const request = route.request();
+          await viewer.waitForEvent("requestfailed", {
+            predicate: (failure) => failure === request,
+            timeout: 9000,
+          });
+          aborted = true;
+          return;
+        }
+        return route.fulfill({
+          json: {
+            state: "online",
+            sourceType: "obs",
+            hasVideo: true,
+            hasAudio: true,
+            videoTrackCount: 1,
+            audioTrackCount: 1,
+            sourceHealth: "good",
+            checkedAt: new Date().toISOString(),
+          },
+        });
+      });
+      await host.route("**/api/v1/rooms/*/live/publish-config", (route) => {
+        if (++reads === 2) return route.abort("connectionreset");
+        return route.fulfill({
+          json: {
+            url: origin + "/sample/" + (rotations ? "after" : "before"),
+            token: "test-only",
+          },
+        });
+      });
+      await host.route("**/api/v1/admin/obs-credentials/rotate", (route) => {
+        rotations++;
+        return route.abort("connectionreset");
+      });
+      await host.getByRole("button", { name: "切换直播" }).click();
+      const address = host.locator(".publish-field code").first();
+      await expect(address).toContainText("/sample/before");
+      await host.getByRole("button", { name: "重置推流凭据" }).click();
+      const confirm = host.getByRole("dialog");
+      await confirm.getByRole("textbox").fill("重新生成OBS配置");
+      await confirm
+        .getByRole("button", { name: "重置凭据", exact: true })
+        .click();
+      const retry = host.getByRole("button", { name: "重新获取配置" });
+      await expect(retry).toBeVisible();
+      await expect(
+        host.getByRole("button", { name: /复制推流地址|复制地址和密钥/ }),
+      ).toHaveCount(0);
+      await retry.click();
+      await expect(address).toContainText("/sample/after");
+      expect(reads).toBe(3);
+      expect(rotations).toBe(1);
+      await expect(viewer.getByText("直播已开始，启用声音加入")).toBeVisible();
+      expect(aborted).toBe(true);
+    });
+  });
+
   for (const code of ["LIVE_SOURCE_PENDING", "LIVE_DRAINING"]) {
     test(`WHEP ${code} waits for fresh online status before retrying`, async ({
       browser,
@@ -1390,9 +1458,12 @@ test.describe("room media recovery", () => {
           .click();
         try {
           await expect.poll(() => checks).toBe(1);
+          await viewer.getByRole("button", { name: "重新连接节目" }).click();
+          await viewer.getByRole("button", { name: "点击恢复节目" }).click();
           // Longer than the 900ms retry delay, shorter than a fresh status poll.
           await viewer.waitForTimeout(1150);
           expect(attempts).toBe(1);
+          expect(checks).toBe(1);
         } finally {
           release();
         }

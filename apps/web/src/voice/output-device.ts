@@ -7,6 +7,13 @@ export type VoiceSinkState =
   | "denied"
   | "failed";
 
+export const sinkWarning: Partial<Record<VoiceSinkState, string>> = {
+  denied: "没有收听设备的访问权限。",
+  unsupported: "本浏览器无法单独指定收听设备。",
+  unavailable: "收听设备已断开。",
+  failed: "无法切换收听设备。",
+};
+
 // Web Audio sink selection may be absent even when HTMLMediaElement supports it.
 interface SinkContext extends AudioContext {
   readonly sinkId: string | { type: "none" };

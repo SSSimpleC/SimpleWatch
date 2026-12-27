@@ -38,16 +38,30 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await response.json()) as T;
 }
 
+/** Limit both the headers and response body. An observer leaving the room
+ * cancels the original fetch too, even on WebKit without AbortSignal.any. */
+export function readWithDeadline<T>(
+  path: string,
+  ms: number,
+  parent?: AbortSignal,
+): Promise<T> {
+  const abort = new AbortController();
+  const cancel = () => abort.abort();
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener("abort", cancel, { once: true });
+  const timeout = globalThis.setTimeout(cancel, ms);
+  return api<T>(path, { signal: abort.signal }).finally(() => {
+    globalThis.clearTimeout(timeout);
+    parent?.removeEventListener("abort", cancel);
+  });
+}
+
 /** Bounded, cancellable initial reads, never an automatic retry of a user action. */
 export function openScreenRequest<T>(path: string) {
   const abort = new AbortController();
-  const timeout = window.setTimeout(() => abort.abort(), 12_000);
   return {
-    response: api<T>(path, { signal: abort.signal }).finally(() =>
-      window.clearTimeout(timeout),
-    ),
+    response: readWithDeadline<T>(path, 12_000, abort.signal),
     cancel() {
-      window.clearTimeout(timeout);
       abort.abort();
     },
   };

@@ -1,6 +1,9 @@
 import { z } from "./schema.js";
 
-import { activateProgramQueueItemCommandSchema } from "./program.js";
+import {
+  activateProgramQueueItemCommandSchema,
+  departureDecisionSchema,
+} from "./program.js";
 
 export * from "./edge.js";
 export * from "./program.js";
@@ -378,6 +381,11 @@ export const roomCommandSchema = z.discriminatedUnion("kind", [
     kind: z.literal("select-vod"),
     mediaId: z.string().uuid(),
     playNow: z.boolean().optional(),
+    // Old controllers omit this; leave their non-destructive incomplete
+    // checkpoint behavior intact. A new host asks before leaving an episode.
+    departureDecision: z
+      .union([z.literal("prompt"), departureDecisionSchema])
+      .optional(),
   }),
   z.object({ kind: z.literal("select-live") }),
   z.object({ kind: z.literal("leave-live") }),

@@ -1,0 +1,24 @@
+.room-subtitle-notice {
+  position: absolute;
+  z-index: 2;
+  right: 6px;
+  bottom: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 12px);
+  padding-left: 12px;
+  border: 1px solid var(--room-rim);
+  border-radius: 18px;
+  background: var(--room-frost);
+  box-shadow: var(--room-light);
+  color: var(--room-warn);
+  font-size: 14px;
+}
+.room-shell .room-subtitle-notice .room-light-action {
+  color: var(--accent);
+}
+.room-transport:has(.room-volume[data-expanded="true"], .room-pip-notice)
+  .room-subtitle-notice {
+  display: none;
+}

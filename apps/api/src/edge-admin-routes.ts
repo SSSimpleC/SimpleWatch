@@ -234,10 +234,11 @@ export function registerEdgeAdminRoutes(
     },
     (request) => {
       authenticateHostMutation(request, authService);
+      const { expectedRevision, ...order } = request.body;
       const queue = programService.reorder(
         request.params.queueId,
-        request.body.expectedRevision,
-        request.body.itemIds,
+        expectedRevision,
+        "itemIds" in order ? order.itemIds : order,
       );
       events.publish("program.queue.changed", queue.id);
       return queue;

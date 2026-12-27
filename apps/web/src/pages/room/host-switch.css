@@ -386,6 +386,27 @@
     gap: 0;
   }
 }
+@media (orientation: landscape) and (min-width: 530px) and (max-width: 650px) and (max-height: 610px) {
+  .room-shell[data-host="true"][data-immersive="false"] .room-header {
+    display: flex;
+    justify-content: space-between;
+    gap: 5px;
+  }
+  .room-shell[data-host="true"][data-immersive="false"] .room-signal {
+    font-size: 0;
+    gap: 0;
+  }
+  .room-shell[data-host="true"][data-immersive="false"] .source-switch {
+    width: 166px;
+    margin-inline: auto;
+    flex-shrink: 0;
+  }
+  .room-shell[data-host="true"][data-immersive="false"] .source-switch button {
+    padding-inline: 5px;
+    gap: 5px;
+    min-height: 38px;
+  }
+}
 .room-shell[data-host="true"][data-immersive="true"] .room-header {
   position: absolute;
   display: flex;

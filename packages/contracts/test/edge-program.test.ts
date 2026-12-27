@@ -7,6 +7,7 @@ import {
   edgeClaimedJobSchema,
   edgeRelativePathSchema,
   playbackProgressSchema,
+  programQueueReorderRequestSchema,
   roomCommandSchema,
   roomSnapshotSchema,
   workerResultSchema,
@@ -139,6 +140,30 @@ describe("Edge contracts", () => {
 });
 
 describe("program queue contracts", () => {
+  it("accepts either a versioned move or a full order of up to 500 IDs", () => {
+    const schema = programQueueReorderRequestSchema;
+    const move = {
+      expectedRevision: 8,
+      itemId: ids.programItem,
+      direction: "up",
+    };
+    const full = {
+      expectedRevision: 8,
+      itemIds: Array.from({ length: 500 }, () => crypto.randomUUID()),
+    };
+    expect(schema.parse(move)).toEqual(move);
+    expect(schema.parse(full)).toEqual(full);
+    for (const invalid of [
+      { ...full, itemIds: [...full.itemIds, ids.programItem] },
+      { ...move, ...full },
+      { ...move, direction: "first" },
+      { ...move, expectedRevision: undefined },
+      { ...move, itemId: "invalid" },
+    ]) {
+      expect(schema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
   it("extends Host commands with explicit queue activation decisions", () => {
     expect(
       roomCommandSchema.parse({

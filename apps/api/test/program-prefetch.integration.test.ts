@@ -166,6 +166,75 @@ describe("Program two-slot prefetch and cache protection", () => {
     ).toEqual([]);
   });
 
+  it("fills the freed slot only once when a second episode is marked watched before switching to the library", async () => {
+    const login = await built.authService.login(
+      "Host",
+      "host-test-password-24-characters",
+      "127.0.0.1",
+    );
+    const account = built.authService.authenticate(login.sessionToken);
+    const room = built.roomService.createAccountRoom(account);
+    const identity = built.roomService.authenticate(
+      login.sessionToken,
+      room.roomId,
+    );
+    const { queueId, itemIds } = seedProgram(4, account.account_id);
+    for (const [i, id] of itemIds.slice(0, 2).entries()) {
+      promoteReady(id);
+      built.roomService.applyCommand(identity, {
+        commandId: uuidv7(),
+        expectedRevision: i,
+        effectiveAtServerMs: fixedNow + 750,
+        command: {
+          kind: "activate-queue-item",
+          programQueueId: queueId,
+          programItemId: id,
+          departureDecision: "continue-incomplete",
+        },
+      });
+    }
+    const mediaId = uuidv7();
+    built.database
+      .prepare(
+        `INSERT INTO media(id,storage_key,display_name,state,bytes,sha256,mime,probe_json,duration_ms,created_at,playback_support)
+    VALUES (?,?,'Test','published',4,?,'video/mp4','{}',60000,?,'direct')`,
+      )
+      .run(mediaId, "storage-" + mediaId, "b".repeat(64), fixedNow);
+    const request = {
+      commandId: uuidv7(),
+      expectedRevision: 2,
+      effectiveAtServerMs: fixedNow + 750,
+      command: {
+        kind: "select-vod",
+        mediaId,
+        departureDecision: "confirm-complete",
+      },
+    } as const;
+    expect(count("edge_transfer_jobs")).toBe(2);
+    expect(() =>
+      built.roomService.applyCommand(identity, {
+        ...request,
+        command: { ...request.command, departureDecision: "prompt" },
+      }),
+    ).toThrow("当前影片观看不足");
+    expect(count("edge_transfer_jobs")).toBe(2);
+    built.roomService.applyCommand(identity, request);
+    built.roomService.applyCommand(identity, request);
+    expect(count("edge_transfer_jobs")).toBe(3);
+    expect(itemPreparation(queueId)).toEqual([
+      "ready",
+      "ready",
+      "queued",
+      "pending",
+    ]);
+    expect(itemPlayback(queueId)).toEqual([
+      "incomplete",
+      "completed",
+      "upcoming",
+      "upcoming",
+    ]);
+  });
+
   it("uses one idle slot after a completion and protects that same upcoming item", () => {
     const { itemIds, queueId, ownerId } = seedProgram(4);
     promoteReady(itemIds[0]!);
@@ -272,6 +341,128 @@ describe("Program two-slot prefetch and cache protection", () => {
     promoteReady(itemIds[0]!);
     built.programService.reconcilePrefetch(queueId, ownerId);
     expect(automaticProtectedItemIds()).toEqual(new Set(itemIds.slice(0, 2)));
+    expect(count("edge_transfer_jobs")).toBe(2);
+  });
+
+  it("binds a re-added cached episode beyond the window without uploading or pinning it", async () => {
+    const { programService: service, roomService } = built;
+    const login = await built.authService.login(
+      "Host",
+      "host-test-password-24-characters",
+      "127.0.0.1",
+    );
+    const account = built.authService.authenticate(login.sessionToken);
+    const room = roomService.createAccountRoom(account);
+    const identity = roomService.authenticate(login.sessionToken, room.roomId);
+    const { itemIds, queueId, ownerId, agentId } = seedProgram(3);
+    const cached = promoteReady(itemIds[0]!);
+    const before = service.getActiveQueue()!;
+    const after = service.removeItem(queueId, itemIds[0]!, before.revision);
+    const jobs = count("edge_transfer_jobs");
+    const tasks = count("edge_agent_tasks");
+    const added = service.addItems(ownerId, after.revision, [
+      before.items[0]!.catalogVersionId!,
+      seedCatalogVersion(agentId, 4).versionId,
+    ]);
+    expect(added.items.slice(0, 2)).toEqual(after.items);
+    expect(added.items[2]).toMatchObject({
+      preparationState: "ready",
+      transferId: cached.transferId,
+      mediaId: cached.mediaId,
+      pinned: false,
+      watchCoverage: null,
+    });
+    expect(added.items[3]!.preparationState).toBe("pending");
+    expect(replicaState(cached.replicaId)).toMatchObject({
+      state: "eligible",
+      protected_reason: null,
+    });
+    expect(count("edge_transfer_jobs")).toBe(jobs);
+    expect(count("edge_agent_tasks")).toBe(tasks);
+    const snapshot = roomService.applyCommand(identity, {
+      commandId: uuidv7(),
+      expectedRevision: 0,
+      effectiveAtServerMs: fixedNow + 750,
+      command: {
+        kind: "activate-queue-item",
+        programQueueId: queueId,
+        programItemId: added.items[2]!.id,
+      },
+    });
+    expect(snapshot.media?.id).toBe(cached.mediaId);
+    const active = service.getActiveQueue()!;
+    expect(active.currentItemId).toBe(added.items[2]!.id);
+    expect(active.items[3]!.preparationState).toBe("queued");
+  });
+
+  it("repairs only verified unbound pending episodes on add, never on read", () => {
+    const { database: db, programService: service } = built;
+    const { itemIds, agentId, ownerId } = seedProgram(9);
+    const cached = itemIds.slice(2).map(promoteReady);
+    service.recomputeActiveProtection();
+    built.edgeEvictionService.requestEviction(cached[1]!.replicaId, 1, 1);
+    // Model old queue rows created without a transfer binding.
+    db.prepare(
+      `UPDATE program_queue_items
+       SET transfer_job_id = NULL, media_id = NULL, preparation_state = 'pending'
+       WHERE position >= 2`,
+    ).run();
+    db.prepare("UPDATE media SET trashed_at = ? WHERE id = ?").run(
+      fixedNow,
+      cached[2]!.mediaId,
+    );
+    db.prepare(
+      "UPDATE edge_cache_replicas SET source_sha256 = ? WHERE id = ?",
+    ).run("f".repeat(64), cached[3]!.replicaId);
+    db.prepare(
+      "UPDATE edge_transfer_jobs SET declared_bytes = 8 WHERE id = ?",
+    ).run(cached[4]!.transferId);
+    db.prepare(
+      "UPDATE edge_catalog_items SET source_state = 'missing' WHERE local_id = 'episode-8'",
+    ).run();
+    db.prepare(
+      "UPDATE program_queue_items SET preparation_state = 'evicted' WHERE position = 8",
+    ).run();
+    const before = service.getActiveQueue()!;
+    expect(before.items[2]!.preparationState).toBe("pending");
+    const jobs = count("edge_transfer_jobs");
+    const added = service.addItems(ownerId, before.revision, [
+      seedCatalogVersion(agentId, 10).versionId,
+    ]);
+    expect(added.items[2]).toMatchObject({
+      preparationState: "ready",
+      mediaId: cached[0]!.mediaId,
+      transferId: cached[0]!.transferId,
+    });
+    expect(added.items.slice(3, 9)).toEqual(before.items.slice(3));
+    expect(count("edge_transfer_jobs")).toBe(jobs);
+  });
+
+  it("rejects stale hidden picks atomically and never prefetches a changed version", () => {
+    const { database, programService: service } = built;
+    const { agentId, ownerId, queueId } = seedProgram(3);
+    const before = service.getActiveQueue()!;
+    const first = seedCatalogVersion(agentId, 4);
+    const stale = seedCatalogVersion(agentId, 5);
+    database
+      .prepare(
+        "UPDATE edge_catalog_versions SET source_state='changed' WHERE id IN (?,?)",
+      )
+      .run(stale.versionId, before.items[2]!.catalogVersionId);
+    expect(() =>
+      service.addItems(ownerId, before.revision, [
+        first.versionId,
+        stale.versionId,
+      ]),
+    ).toThrow("第 2 项");
+    expect(service.getActiveQueue()?.revision).toBe(before.revision);
+    expect(service.getActiveQueue()?.items).toHaveLength(3);
+    database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state='completed' WHERE position=0",
+      )
+      .run();
+    service.reconcilePrefetch(queueId, ownerId);
     expect(count("edge_transfer_jobs")).toBe(2);
   });
 

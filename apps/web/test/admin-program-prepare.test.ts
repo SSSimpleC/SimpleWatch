@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   EdgeCacheReplica,
+  EdgeCatalogItem,
   EdgeTransfer,
   ProgramQueue,
   ProgramQueueItem,
@@ -12,6 +13,9 @@ import { expect, it } from "vitest";
 import { adminQueryKeys } from "../src/admin-data.js";
 import {
   AdminEdgeView,
+  catalogSelectionOrder,
+  reconcileCatalogPicks,
+  toggleCatalogGroup,
   ProgramQueuePanel,
 } from "../src/pages/admin/AdminEdgeViews.js";
 
@@ -67,7 +71,10 @@ it("offers preparation beside eligible evicted episodes in active programs only"
   expect(render("active", [])).toContain("从片库选片");
 });
 
-function renderAdmin(client: QueryClient, view: "cloud-library" | "transfers") {
+function renderAdmin(
+  client: QueryClient,
+  view: "cloud-library" | "transfers" | "home-library",
+) {
   return renderToStaticMarkup(
     createElement(
       QueryClientProvider,
@@ -80,6 +87,100 @@ function renderAdmin(client: QueryClient, view: "cloud-library" | "transfers") {
     ),
   );
 }
+
+it("keeps pick order until explicitly sorting only the chosen episodes", () => {
+  const picks = ["e1", "e12", "e2"];
+  const list = ["e1", "e2", "e3", "e12"].map((versionId) => ({ versionId }));
+  const order = catalogSelectionOrder(picks, list);
+  expect(order.ranks.get("e2")).toBe(3);
+  expect(order.canSort).toBe(true);
+  expect(order.sorted).toEqual(["e1", "e2", "e12"]);
+  expect(picks).toEqual(["e1", "e12", "e2"]);
+  expect(catalogSelectionOrder(order.sorted, list).canSort).toBe(false);
+  expect(catalogSelectionOrder(picks, list.slice(0, 2)).canSort).toBe(false);
+});
+
+it("retains filtered picks but drops changed, missing or already queued versions", () => {
+  const clip = (id: string): EdgeCatalogItem => ({
+    id,
+    versionId: "v-" + id,
+    sourceState: "present",
+    relativePath: id,
+    displayName: id,
+    bytes: 1,
+    mtimeMs: 1,
+    sha256: null,
+    cloudState: "not-requested",
+  });
+  const first = clip("first"),
+    later = clip("later"),
+    other = clip("other");
+  const combined = toggleCatalogGroup([other, later], [first, later], false);
+  expect(combined).toEqual([other, first, later]);
+  expect(toggleCatalogGroup(combined, [first, later], true)).toEqual([other]);
+  expect(reconcileCatalogPicks(combined, [], [])).toEqual(combined);
+  expect(
+    reconcileCatalogPicks(
+      combined,
+      [
+        { ...first, versionId: "replacement" },
+        { ...later, sourceState: "missing" },
+      ],
+      [],
+    ),
+  ).toEqual([other]);
+  expect(
+    reconcileCatalogPicks(
+      combined,
+      [later],
+      [{ catalogVersionId: other.versionId }],
+    ),
+  ).toEqual([first, later]);
+});
+
+it("locks loaded catalog picks until the program is known", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retryOnMount: false } },
+  });
+  client.setQueryData([...adminQueryKeys.edgeCatalog, { search: "" }], {
+    pages: [
+      {
+        items: [
+          {
+            versionId: "one",
+            sourceState: "present",
+            relativePath: "one.mp4",
+            displayName: "长夜",
+            bytes: 42,
+            cloudState: "ready",
+          },
+        ],
+      },
+    ],
+    pageParams: [null],
+  });
+  const html = renderAdmin(client, "home-library");
+  expect(html).toContain("正在核对已加入节目单的影片");
+  expect(html).toMatch(
+    /<input[^>]*aria-label="选择当前已加载结果"[^>]*disabled/,
+  );
+  expect(html).toMatch(/<input[^>]*aria-label="选择 长夜"[^>]*disabled/);
+  await client.prefetchQuery({
+    queryKey: adminQueryKeys.program,
+    queryFn: () => Promise.reject(new Error("offline")),
+    retry: false,
+  });
+  const failure = renderAdmin(client, "home-library");
+  expect(failure).toContain("未能读取节目单");
+  expect(failure).toMatch(
+    /<input[^>]*aria-label="选择当前已加载结果"[^>]*disabled/,
+  );
+  expect(failure).toMatch(/<input[^>]*aria-label="选择 长夜"[^>]*disabled/);
+  client.setQueryData(adminQueryKeys.program, null);
+  const loaded = renderAdmin(client, "home-library");
+  expect(loaded).not.toContain("正在核对");
+  expect(loaded).not.toMatch(/<input[^>]*aria-label="选择 长夜"[^>]*disabled/);
+});
 
 it.each([
   ["manual-pin", true, "缓存已置顶，可在此取消", false],

@@ -232,7 +232,7 @@ export function HostProgramQueue({
                               : playbackStateLabel(item.playbackState)}
                       {item.watchCoverage
                         ? " · 已看 " +
-                          Math.round(item.watchCoverage.coveredRatio * 100) +
+                          Math.floor(item.watchCoverage.coveredRatio * 100) +
                           "%"
                         : ""}
                     </span>

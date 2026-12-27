@@ -570,6 +570,56 @@ test("standalone mic check stops capture before replay and never publishes or ch
     throw new AggregateError(failures, "Mic check cleanup failed");
 });
 
+test("a voice-only retry does not consume next-room consent or switch on an idle microphone", async ({
+  browser,
+}) => {
+  const host: Client = await client(browser, "Host");
+  const { page } = host;
+  let roomId: string | undefined;
+  let failures: unknown[] = [];
+  try {
+    await login(host);
+    await page.getByRole("button", { name: /开启放映室/ }).click();
+    await page
+      .getByRole("button", { name: "进入主持房间", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/room\//);
+    roomId = new URL(page.url()).pathname.split("/").at(-1);
+    if (!roomId) throw new Error("Missing fixture room id");
+    const room = roomId;
+    await voiceJoined(host, room, 0);
+    const entry = (await openVoiceSettings(page)).getByRole("checkbox", {
+      name: "下次进房自动开麦",
+    });
+    await entry.check();
+    await closeVoiceSettings(page);
+    await expect.poll(async () => (await participants(room)).length).toBe(1);
+    const [participant] = await participants(room);
+    if (!participant) throw new Error("Missing test voice participant");
+    await rtc.removeParticipant("voice:" + room, participant.identity);
+    await page.getByRole("button", { name: "重新连接语音" }).click();
+    await voiceJoined(host, room, 0);
+    await openVoiceSettings(page);
+    await expect(entry).toBeChecked();
+    await closeVoiceSettings(page);
+    expect((await resources(page)).calls).toBe(0);
+    await page.reload();
+    await expectVoiceJoined(page);
+    await microphoneLive(host, inputA, "dialogue", 1);
+    await openVoiceSettings(page);
+    await entry.uncheck();
+    await closeVoiceSettings(page);
+    await microphoneLive(host, inputA, "dialogue", 1);
+    await page.reload();
+    host.documentId = (await resources(page)).documentId;
+    await voiceJoined(host, room, 0);
+  } finally {
+    failures = await cleanup([host], roomId);
+  }
+  if (failures.length)
+    throw new AggregateError(failures, "Voice retry cleanup failed");
+});
+
 test("room continuity keeps both original microphones across tools, isolates PTT and stops before admin close", async ({
   browser,
 }, testInfo) => {
@@ -631,6 +681,24 @@ test("room continuity keeps both original microphones across tools, isolates PTT
       };
       await page.getByRole("link", { name: "设置", exact: true }).click();
       await verify("/settings");
+      // The SDK used to leave on the cancellable event, before the upload
+      // confirmation could keep the user on this page.
+      if (speaker === host) {
+        await page.evaluate(() => {
+          window.addEventListener(
+            "beforeunload",
+            (event) => event.preventDefault(),
+            { once: true },
+          );
+        });
+        const cancelled = page.waitForEvent("dialog").then(async (dialog) => {
+          expect(dialog.type()).toBe("beforeunload");
+          await dialog.dismiss();
+        });
+        await page.evaluate(() => window.location.reload());
+        await cancelled;
+        await verify("/settings");
+      }
       await page.getByRole("link", { name: "连接诊断", exact: true }).click();
       await verify("/diagnostics");
       await bar(page).getByRole("button", { name: "回房间" }).click();
@@ -663,6 +731,44 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         /麦克风开启 · 正在发送$/,
       );
       await receivedAudio(host, viewer);
+      const held = (await resources(page)).sendingTrackId;
+      expect(held).toBeTruthy();
+      // A release from another control isn't the end of the Space gesture.
+      for (const name of ["静音所有语音", "恢复语音总音量"]) {
+        await page.getByRole("button", { name, exact: true }).click();
+        await expect(voiceStatus(page)).toHaveAttribute(
+          "title",
+          /麦克风开启 · 正在发送$/,
+        );
+        expect((await resources(page)).sendingTrackId).toBe(held);
+      }
+      await page.keyboard.up("Space");
+      await expect(voiceStatus(page)).toHaveAttribute(
+        "title",
+        /按键待命 · 麦克风仍在使用$/,
+      );
+      const pttButton = page.locator(".voice-panel__ptt:visible");
+      await pttButton.hover();
+      await page.mouse.down();
+      try {
+        await expect(pttButton).toHaveAttribute("aria-pressed", "true");
+        for (const key of ["Space", "Enter"]) {
+          await page.keyboard.press(key);
+          await expect(pttButton).toHaveAttribute("aria-pressed", "true");
+          expect((await resources(page)).sendingTrackId).toBe(held);
+        }
+      } finally {
+        await page.mouse.up();
+      }
+      await expect(voiceStatus(page)).toHaveAttribute(
+        "title",
+        /按键待命 · 麦克风仍在使用$/,
+      );
+      await pressSpace();
+      await expect(voiceStatus(page)).toHaveAttribute(
+        "title",
+        /麦克风开启 · 正在发送$/,
+      );
       await page.getByRole("link", { name: "设置", exact: true }).click();
       await expect(
         bar(page).getByRole("button", { name: "待命 · 关麦" }),

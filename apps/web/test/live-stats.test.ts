@@ -56,6 +56,42 @@ function context(
 }
 
 describe("live statistics windows", () => {
+  it("keeps network and decode evidence during PiP without reporting the throttled page as frozen", async () => {
+    const sampler = new LiveStatsSampler();
+    let at = 1000;
+    const peer = {
+      getStats: () => Promise.resolve(report(at, { freezeCount: at / 1000 })),
+    };
+    await sampler.sample(peer, context(at));
+    for (at = 2000; at <= 7000; at += 1000) {
+      const sample = await sampler.sample(peer, {
+        ...context(at, 1, 24),
+        nativeSurface: true,
+      });
+      expect(
+        livePlaybackFields(sample, 0, true, sample?.freezes ?? null, true),
+      ).toMatchObject({
+        fps: null,
+        liveStats: {
+          receivedFps: 24,
+          decodedFps: 24,
+          bitrateMbps: 4,
+          freezes: null,
+        },
+      });
+    }
+    expect(await sampler.sample(peer, context(at))).toMatchObject({
+      renderedFramesPerSecond: null,
+      freezes: null,
+      decodedFramesPerSecond: 24,
+    });
+    at += 1000;
+    expect(await sampler.sample(peer, context(at))).toMatchObject({
+      renderedFramesPerSecond: 24,
+      freezes: 1,
+    });
+  });
+
   it("measures audio separately and reports frame freezes only as window deltas", async () => {
     const sampler = new LiveStatsSampler();
     function withAudio(at: number, ssrc = 1) {

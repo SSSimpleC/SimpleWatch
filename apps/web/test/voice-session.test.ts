@@ -226,6 +226,45 @@ describe("voice session privacy and lifetime", () => {
     },
   );
 
+  it.each(["hidden", "cancelled"] as const)(
+    "keeps automatic restoration cancellable through a delayed unmute (%s)",
+    async (reason) => {
+      const session = createSession();
+      await session.connect();
+      let publish!: () => void;
+      FakeRoom.publishGate = new Promise((resolve) => {
+        publish = resolve;
+      });
+      const opening = session.openMicrophone(
+        false,
+        false,
+        () => document.visibilityState === "visible",
+      );
+      await flush();
+      const track = FakeLocalAudioTrack.instances[0]!;
+      let unmute!: () => void;
+      track.unmute.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            unmute = () => resolve(track);
+          }),
+      );
+      publish();
+      await flush();
+      expect(session.getState().microphone).toBe("requesting");
+      if (reason === "hidden") visibility("hidden");
+      else await session.closeMicrophone();
+      unmute();
+      await opening;
+      expect(session.getState().microphone).toBe("off");
+      expect(track.stop).toHaveBeenCalledOnce();
+      expect(
+        FakeRoom.instances[0]?.localParticipant.unpublishTrack,
+      ).toHaveBeenCalledOnce();
+      expectSendingGateNeverOpened();
+    },
+  );
+
   it("resolves a default capture alias to its unique hardware before restoring gain", async () => {
     const raw = new FakeMediaTrack({ deviceId: "default", groupId: "usb" });
     browser.mediaDevices.getUserMedia.mockResolvedValue(
@@ -273,34 +312,43 @@ describe("voice session privacy and lifetime", () => {
     expect(session.getState().temporaryMicGain).toBe(100);
   });
 
-  it("closes a switched default route even if the former physical microphone remains connected", async () => {
-    const actual = { deviceId: "default", groupId: "usb" };
-    const raw = new FakeMediaTrack(actual);
-    browser.mediaDevices.getUserMedia.mockResolvedValue(
-      new FakeMediaStream([raw]),
-    );
-    browser.mediaDevices.enumerateDevices.mockResolvedValue([
-      { kind: "audioinput", deviceId: "usb-mic", groupId: "usb" },
-      { kind: "audioinput", deviceId: "built-in", groupId: "internal" },
-    ]);
-    const session = createSession();
-    await session.connect();
-    await session.openMicrophone();
-    expect(session.getState().activeInputDeviceId).toBe("usb-mic");
-    actual.groupId = "internal";
-    browser.mediaDevices.dispatchEvent(new Event("devicechange"));
-    await flush();
-    expect(raw.stop).toHaveBeenCalled();
-    expect(raw.readyState).toBe("ended");
-    expect(
-      FakeRoom.instances[0]!.localParticipant.unpublishTrack,
-    ).toHaveBeenCalledOnce();
-    expect(session.getState()).toMatchObject({
-      microphone: "off",
-      activeInputDeviceId: "",
-    });
-    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
-  });
+  it.each(["visible", "hidden"] as const)(
+    "closes only a confirmed default input switch, including while %s",
+    async (tab) => {
+      const actual = { deviceId: "default", groupId: "usb" };
+      const raw = new FakeMediaTrack(actual);
+      browser.mediaDevices.getUserMedia.mockResolvedValue(
+        new FakeMediaStream([raw]),
+      );
+      browser.mediaDevices.enumerateDevices.mockResolvedValue([
+        { kind: "audioinput", deviceId: "usb-mic", groupId: "usb" },
+        { kind: "audioinput", deviceId: "built-in", groupId: "internal" },
+      ]);
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone();
+      expect(session.getState().activeInputDeviceId).toBe("usb-mic");
+      visibility(tab);
+      const count = browser.mediaDevices.enumerateDevices.mock.calls.length;
+      actual.groupId = "internal";
+      browser.mediaDevices.dispatchEvent(new Event("devicechange"));
+      expect(raw.readyState).toBe("ended");
+      expect(browser.mediaDevices.enumerateDevices).toHaveBeenCalledTimes(
+        count,
+      );
+      await flush();
+      expect(raw.stop).toHaveBeenCalled();
+      expect(raw.readyState).toBe("ended");
+      expect(
+        FakeRoom.instances[0]!.localParticipant.unpublishTrack,
+      ).toHaveBeenCalledOnce();
+      expect(session.getState()).toMatchObject({
+        microphone: "off",
+        activeInputDeviceId: "",
+      });
+      expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    },
+  );
 
   it("does not confuse permission-driven device enumeration during publish with microphone removal", async () => {
     let release!: () => void;
@@ -684,10 +732,17 @@ describe("voice session privacy and lifetime", () => {
     expect(session.getState().connection).toBe("closed");
   });
 
-  it("stops a published microphone on pagehide even before RTC teardown", async () => {
+  it("stays in voice on a cancelled exit but stops on pagehide even before RTC teardown", async () => {
     const session = createSession();
     await session.connect();
     await session.openMicrophone();
+    expect(FakeRoom.instances[0]!.options).toMatchObject({
+      disconnectOnPageLeave: false,
+    });
+    const leave = new Event("beforeunload", { cancelable: true });
+    leave.preventDefault();
+    browser.window.dispatchEvent(leave);
+    expect(FakeLocalAudioTrack.instances[0]!.raw.readyState).toBe("live");
     browser.window.dispatchEvent(new Event("pagehide"));
     expect(FakeLocalAudioTrack.instances[0]!.raw.readyState).toBe("ended");
     visibility("visible");
@@ -1152,6 +1207,97 @@ describe("voice session privacy and lifetime", () => {
 });
 
 describe("push-to-talk", () => {
+  function release(source: string | number) {
+    const event =
+      typeof source === "number"
+        ? Object.assign(new Event("pointerup"), { pointerId: source })
+        : Object.assign(new Event("keyup"), { code: source });
+    browser.window.dispatchEvent(event);
+  }
+
+  it.each([
+    ["Space", 3],
+    ["Space", "Enter"],
+    ["Enter", "Space"],
+    ["NumpadEnter", "Enter"],
+    [0, "Space"],
+    [2, "Enter"],
+    [3, 4],
+  ] as const)(
+    "only %s owns the turn when interleaved with %s",
+    async (owner, other) => {
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone(true);
+      const track = FakeLocalAudioTrack.instances[0]!;
+      const gate = FakeAudioContext.instances[0]!.gains[3]!.gain;
+      expect(session.setPushToTalkPressed(true, false, owner)).toBe(true);
+      // Even a second down before the first unmute settles must not take over.
+      expect(session.setPushToTalkPressed(true, false, other)).toBe(false);
+      release(other);
+      await flush();
+      expect(session.getState().microphone).toBe("transmitting");
+      release(other);
+      expect(session.setPushToTalkPressed(false, false, other)).toBe(false);
+      await flush();
+      expect(gate.value).toBe(1);
+      expect(track.isMuted).toBe(false);
+      expect(session.setPushToTalkPressed(true, false, other)).toBe(false);
+      release(owner);
+      expect(gate.value).toBe(0);
+      await flush();
+      expect(track.isMuted).toBe(true);
+      expect(session.getState().microphone).toBe("armed");
+
+      // A fresh press works; a late duplicate from the previous turn is inert.
+      expect(session.setPushToTalkPressed(true, false, other)).toBe(true);
+      release(owner);
+      await flush();
+      expect(gate.value).toBe(1);
+      release(other);
+      await flush();
+      expect(track.isMuted).toBe(true);
+    },
+  );
+
+  it.each(["pointerup", "lostpointercapture", "pointercancel"] as const)(
+    "only a real pointerup drains buffered speech, including implicit capture loss (%s)",
+    async (event) => {
+      const session = createSession();
+      await session.connect();
+      await session.openMicrophone(true);
+      const track = FakeLocalAudioTrack.instances[0]!;
+      const ctx = FakeAudioContext.instances[0]!;
+      ctx.state = "running";
+      const buffered = vi
+        .spyOn(SpeechLine.prototype, "hasBufferedSpeech", "get")
+        .mockReturnValue(true);
+      const dispatch = (type: string, pointerId: number) =>
+        browser.window.dispatchEvent(
+          Object.assign(new Event(type), { pointerId }),
+        );
+      try {
+        session.setPushToTalkPressed(true, false, 12);
+        await flush();
+        dispatch("lostpointercapture", 13);
+        expect(ctx.gains[3]!.gain.value).toBe(1);
+        dispatch(event, 12);
+        dispatch("lostpointercapture", 12);
+        expect(ctx.gains[4]!.gain.value).toBe(0);
+        expect(ctx.gains[3]!.gain.writes.at(-1)).toMatchObject({
+          value: 0,
+          at: ctx.currentTime + (event === "pointerup" ? 0.065 : 0),
+        });
+        await flush();
+        expect(track.isMuted).toBe(event !== "pointerup");
+        await vi.advanceTimersByTimeAsync(70);
+        expect(track.isMuted).toBe(true);
+      } finally {
+        buffered.mockRestore();
+      }
+    },
+  );
+
   it.each(["release", "blur", "hide", "suspend", "repress", "mute"] as const)(
     "gates new samples immediately and never revives a buffered turn after %s",
     async (action) => {

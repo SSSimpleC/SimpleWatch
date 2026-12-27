@@ -13,9 +13,9 @@ import { useSession } from "../src/store.js";
 import {
   adminViewFromSearch,
   buildCatalogScanRequest,
+  buildProgramMoveRequest,
   filterCatalogItems,
   mergeCatalogPages,
-  reorderProgramItemIds,
 } from "../src/pages/admin/AdminEdgeViews.js";
 
 describe("admin data isolation", () => {
@@ -120,20 +120,24 @@ describe("admin shell navigation", () => {
 });
 
 describe("edge admin interaction helpers", () => {
-  it("reorders exactly one adjacent program item and guards both boundaries", () => {
-    const items = [{ id: "one" }, { id: "two" }, { id: "three" }];
-    expect(reorderProgramItemIds(items, "two", -1)).toEqual([
-      "two",
-      "one",
-      "three",
-    ]);
-    expect(reorderProgramItemIds(items, "two", 1)).toEqual([
-      "one",
-      "three",
-      "two",
-    ]);
-    expect(reorderProgramItemIds(items, "one", -1)).toBeNull();
-    expect(reorderProgramItemIds(items, "three", 1)).toBeNull();
+  it("sends one versioned move even past 500 items and guards both boundaries", () => {
+    const queue = {
+      revision: 7,
+      items: Array.from({ length: 501 }, (_, i) => ({ id: String(i + 1) })),
+    };
+    expect(buildProgramMoveRequest(queue, 500, "up")).toEqual({
+      expectedRevision: 7,
+      itemId: "501",
+      direction: "up",
+    });
+    expect(buildProgramMoveRequest(queue, 499, "down")).toEqual({
+      expectedRevision: 7,
+      itemId: "500",
+      direction: "down",
+    });
+    expect(buildProgramMoveRequest(queue, 0, "up")).toBeNull();
+    expect(buildProgramMoveRequest(queue, 500, "down")).toBeNull();
+    expect(buildProgramMoveRequest(queue, 501, "up")).toBeNull();
   });
 
   it("filters the complete Library catalog by name, source and cloud state", () => {

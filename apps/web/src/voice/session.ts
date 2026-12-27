@@ -48,6 +48,11 @@ export interface VoiceSessionOptions {
   resolveMicrophoneGain?: (deviceId: string) => number;
 }
 
+// Numeric sources are pointerIds (including 0). The first accepted down owns
+// the turn, even while the SDK is still unmuting.
+export type PushToTalkSource = "Space" | "Enter" | "NumpadEnter" | number;
+const captureRelease = { capture: true };
+
 interface RemoteVoice {
   track: RemoteAudioTrack;
   identity: string;
@@ -57,6 +62,7 @@ interface RemoteVoice {
 interface MicrophoneCapture {
   raw: MediaStreamTrack;
   deviceId: string;
+  groupId: string;
   local: LocalAudioTrack;
   processor: MicrophoneGainProcessor;
   room: Room;
@@ -100,7 +106,7 @@ export class VoiceSession {
   private statsPending = false;
   private lastContextTime = 0;
   private lastContextAdvanceAt = 0;
-  private pttPressed = false;
+  private pttOwner: PushToTalkSource | "legacy" | null = null;
   private pttTurn = 0;
   private pttTail: ReturnType<typeof setTimeout> | null = null;
   private microphoneMutation: Promise<void> = Promise.resolve();
@@ -120,9 +126,18 @@ export class VoiceSession {
     window.addEventListener("blur", this.onBlur);
     window.addEventListener("focus", this.onFocus);
     window.addEventListener("pagehide", this.onPageHide);
-    window.addEventListener("keyup", this.onKeyUp);
-    window.addEventListener("pointerup", this.onPointerReleased);
-    window.addEventListener("pointercancel", this.cancelPress);
+    window.addEventListener("keyup", this.onKeyUp, captureRelease);
+    window.addEventListener(
+      "pointerup",
+      this.onPointerReleased,
+      captureRelease,
+    );
+    window.addEventListener("pointercancel", this.cancelPress, captureRelease);
+    window.addEventListener(
+      "lostpointercapture",
+      this.onLostCapture,
+      captureRelease,
+    );
     navigator.mediaDevices?.addEventListener(
       "devicechange",
       this.onDevicesChanged,
@@ -219,7 +234,12 @@ export class VoiceSession {
       context.addEventListener("statechange", this.onContextStateChange);
       this.lastContextTime = context.currentTime;
       this.lastContextAdvanceAt = performance.now();
-      const room = new Room({ webAudioMix: { audioContext: context } });
+      // beforeunload can be cancelled, for instance during an upload.
+      // This owner handles the real pagehide, including a synchronous mic stop.
+      const room = new Room({
+        disconnectOnPageLeave: false,
+        webAudioMix: { audioContext: context },
+      });
       createdRoom = room;
       // Retain before any await, so leave/close can cancel a slow connect.
       this.room = room;
@@ -382,13 +402,33 @@ export class VoiceSession {
     );
   }
 
-  private startSending(capture: MicrophoneCapture): void {
+  private sourceChanged(capture: MicrophoneCapture): boolean {
+    const actual = capture.raw.getSettings();
+    const concrete = concreteInputDeviceId(actual);
+    if (concrete && capture.deviceId) return concrete !== capture.deviceId;
+    return !!(
+      actual.groupId &&
+      capture.groupId &&
+      actual.groupId !== capture.groupId
+    );
+  }
+
+  private startSending(capture: MicrophoneCapture): boolean {
+    if (this.sourceChanged(capture)) {
+      this.onInputEnded();
+      return false;
+    }
     // Permissions, publishing and SDK unmute can all outlive a gain update.
     capture.processor.setVolume(this.inputGain(capture.deviceId));
     capture.processor.setSending(true);
+    return true;
   }
 
-  openMicrophone(pushToTalk = false, notify = false): Promise<void> {
+  openMicrophone(
+    pushToTalk = false,
+    notify = false,
+    allowRestore?: () => boolean,
+  ): Promise<void> {
     if (
       this.disposed ||
       this.state.connection !== "connected" ||
@@ -400,13 +440,14 @@ export class VoiceSession {
     if (this.capture) return Promise.resolve();
     void this.enableAudio();
     const generation = ++this.captureGeneration;
-    this.pttPressed = false;
+    this.pttOwner = null;
     this.patch({ microphone: "requesting", microphoneError: null });
     const work = this.captureAndPublish(
       this.room,
       this.graph,
       generation,
       pushToTalk,
+      allowRestore,
     );
     this.opening = work;
     void work.finally(() => {
@@ -428,6 +469,7 @@ export class VoiceSession {
     graph: VoiceAudioGraph,
     generation: number,
     pushToTalk: boolean,
+    allowRestore?: () => boolean,
   ): Promise<void> {
     let stream: MediaStream | null = null;
     let local: LocalAudioTrack | null = null;
@@ -465,6 +507,7 @@ export class VoiceSession {
       raw.addEventListener("ended", this.onInputEnded);
       if (raw.readyState === "ended") throw new Error("麦克风已被系统中断");
       const actual = raw.getSettings();
+      const groupId = actual.groupId ?? "";
       let actualDeviceId = concreteInputDeviceId(actual);
       if (!actualDeviceId && actual.groupId) {
         const devices = await navigator.mediaDevices
@@ -491,6 +534,7 @@ export class VoiceSession {
       const capture: MicrophoneCapture = {
         raw,
         deviceId: actualDeviceId,
+        groupId,
         local,
         processor,
         room,
@@ -508,21 +552,36 @@ export class VoiceSession {
       );
       if (!this.captureIsCurrent(room, generation) || this.capture !== capture)
         return;
+      // Publication succeeded. From here closeMicrophone owns teardown, even
+      // if cancellation or an SDK failure happens during unmute.
+      stream = null;
+      local = null;
+      processor = null;
+      // SDK unmute may still be pending when the tab is hidden or the seat
+      // changes. Stay cancellable, with both gates closed, until it resolves.
+      if (!pushToTalk) {
+        await capture.local.unmute();
+        if (
+          !this.captureIsCurrent(room, generation) ||
+          this.capture !== capture
+        )
+          return;
+      }
+      if (allowRestore && !allowRestore()) {
+        await this.closeMicrophone();
+        return;
+      }
+      if (!pushToTalk && !this.startSending(capture)) return;
+      if (pushToTalk && this.sourceChanged(capture)) {
+        this.onInputEnded();
+        return;
+      }
       this.patch({
         microphone: pushToTalk ? "armed" : "transmitting",
         captureChannels: channels.channels,
         captureChannelsConfirmed: channels.confirmed,
         activeInputDeviceId: actualDeviceId,
       });
-      if (!pushToTalk) {
-        await local.unmute();
-        if (this.captureIsCurrent(room, generation) && this.capture === capture)
-          this.startSending(capture);
-      }
-      // The capture now owns these resources until closeMicrophone().
-      stream = null;
-      local = null;
-      processor = null;
     } catch (error) {
       if (!this.captureIsCurrent(room, generation)) return;
       const closing = this.closeMicrophone();
@@ -612,26 +671,34 @@ export class VoiceSession {
     }
   }
 
-  setPushToTalkPressed(pressed: boolean, regularRelease = false): void {
+  setPushToTalkPressed(
+    pressed: boolean,
+    regularRelease = false,
+    source?: PushToTalkSource,
+  ): boolean {
     const capture = this.capture;
-    if (!capture?.pushToTalk || this.disposed) return;
-    if (pressed === this.pttPressed && (!this.pttTail || regularRelease))
-      return;
-    if (
-      pressed &&
-      (capture.republishing ||
+    if (!capture?.pushToTalk || this.disposed) return false;
+    if (pressed) {
+      if (
+        this.pttOwner !== null ||
+        capture.republishing ||
         this.state.connection !== "connected" ||
         this.state.microphone !== "armed" ||
-        document.visibilityState !== "visible")
-    )
-      return;
+        document.visibilityState !== "visible"
+      )
+        return false;
+    } else if (regularRelease || source !== undefined) {
+      // A button losing focus/capture may only cancel its own gesture. An
+      // unscoped hard stop (window blur, reconnect, etc.) also cuts the tail.
+      if (this.pttOwner !== "legacy" && this.pttOwner !== source) return false;
+    } else if (this.pttOwner === null && this.pttTail === null) return false;
     if (this.pttTail !== null) {
       clearTimeout(this.pttTail);
       this.pttTail = null;
       capture.processor.setSending(false);
     }
     const turn = ++this.pttTurn;
-    this.pttPressed = pressed;
+    this.pttOwner = pressed ? (source ?? "legacy") : null;
     if (!pressed) {
       // Only an actual keyup/pointerup may finish buffered samples. Loss of
       // focus, cancellation, reconnection and explicit mute always cut both gates.
@@ -656,10 +723,11 @@ export class VoiceSession {
           capture.processor.setSending(false);
           this.syncPushToTalk(capture, turn);
         }, tail);
-        return;
+        return true;
       }
     }
     this.syncPushToTalk(capture, turn);
+    return true;
   }
 
   private syncPushToTalk(capture: MicrophoneCapture, turn: number) {
@@ -673,7 +741,7 @@ export class VoiceSession {
           turn !== this.pttTurn
         )
           return;
-        if (!this.pttPressed) {
+        if (this.pttOwner === null) {
           capture.processor.setSending(false);
           await capture.local.mute();
         } else {
@@ -682,10 +750,10 @@ export class VoiceSession {
             this.capture === capture &&
             generation === this.captureGeneration &&
             this.pttTurn === turn &&
-            this.pttPressed
+            this.pttOwner !== null
           ) {
-            this.startSending(capture);
-            this.patch({ microphone: "transmitting" });
+            if (this.startSending(capture))
+              this.patch({ microphone: "transmitting" });
           } else {
             capture.processor.setSending(false);
             await capture.local.mute();
@@ -710,7 +778,7 @@ export class VoiceSession {
     // A dismissed permission prompt may never settle. Detach only its intent:
     // late tracks still fail the generation check and get stopped in finally.
     this.opening = null;
-    this.pttPressed = false;
+    this.pttOwner = null;
     ++this.pttTurn;
     if (this.pttTail !== null) clearTimeout(this.pttTail);
     this.pttTail = null;
@@ -773,9 +841,22 @@ export class VoiceSession {
     window.removeEventListener("blur", this.onBlur);
     window.removeEventListener("focus", this.onFocus);
     window.removeEventListener("pagehide", this.onPageHide);
-    window.removeEventListener("keyup", this.onKeyUp);
-    window.removeEventListener("pointerup", this.onPointerReleased);
-    window.removeEventListener("pointercancel", this.cancelPress);
+    window.removeEventListener("keyup", this.onKeyUp, captureRelease);
+    window.removeEventListener(
+      "pointerup",
+      this.onPointerReleased,
+      captureRelease,
+    );
+    window.removeEventListener(
+      "pointercancel",
+      this.cancelPress,
+      captureRelease,
+    );
+    window.removeEventListener(
+      "lostpointercapture",
+      this.onLostCapture,
+      captureRelease,
+    );
     navigator.mediaDevices?.removeEventListener(
       "devicechange",
       this.onDevicesChanged,
@@ -915,7 +996,7 @@ export class VoiceSession {
           if (
             !this.capture ||
             this.state.microphone !== "transmitting" ||
-            (this.capture.pushToTalk && !this.pttPressed) ||
+            (this.capture.pushToTalk && this.pttOwner === null) ||
             this.capture.local.isMuted
           )
             continue;
@@ -1210,10 +1291,16 @@ export class VoiceSession {
     void this.disconnect();
   };
   private readonly onKeyUp = (event: KeyboardEvent): void => {
-    if (event.code === "Space") this.setPushToTalkPressed(false, true);
+    const code = event.code || (event.key === " " ? "Space" : event.key);
+    if (code === "Space" || code === "Enter" || code === "NumpadEnter")
+      this.setPushToTalkPressed(false, true, code);
   };
-  private readonly onPointerReleased = (): void => {
-    this.setPushToTalkPressed(false, true);
+  private readonly onPointerReleased = (event: PointerEvent): void => {
+    this.setPushToTalkPressed(false, true, event.pointerId);
+  };
+  private readonly onLostCapture = (event: PointerEvent): void => {
+    // Normal pointerup implicitly releases capture. Don't truncate its tail.
+    if (this.pttOwner === event.pointerId) this.cancelPress();
   };
   private readonly cancelPress = (): void => {
     this.setPushToTalkPressed(false);
@@ -1229,6 +1316,13 @@ export class VoiceSession {
     // Device lists can be unavailable in a hidden document. A real track
     // termination is still handled immediately by the independent ended event.
     this.deviceCheckPending = document.visibilityState !== "visible";
+    // Don't re-enumerate or infer removal from incomplete background lists.
+    // A concrete change on the *live track* is different: the new hardware
+    // must not inherit the old microphone's gain or permission to transmit.
+    if (this.capture && this.sourceChanged(this.capture)) {
+      this.onInputEnded();
+      return;
+    }
     if (this.deviceCheckPending) return;
     const capture = this.capture;
     const generation = this.captureGeneration;

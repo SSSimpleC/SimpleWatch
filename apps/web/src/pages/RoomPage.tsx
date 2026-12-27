@@ -33,6 +33,7 @@ import {
   api,
   ApiError,
   openScreenRequest,
+  readWithDeadline,
   type LiveStatus,
   type MediaItem,
   type RoomSnapshot,
@@ -78,6 +79,7 @@ import {
   type VoiceBootstrap,
 } from "../voice-credentials.js";
 import { VoicePanel } from "../components/VoicePanel.js";
+import { sinkWarning } from "../voice/output-device.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { Projector } from "../components/Projector.js";
 import { confirmAction } from "../components/ConfirmAction.js";
@@ -87,6 +89,7 @@ import {
   PublishControls,
   sourceIssue,
 } from "./room/LiveDirector.js";
+import { useObsCredentials } from "./room/use-obs-credentials.js";
 import { LiveSources } from "./room/LiveSources.js";
 import { ViewerReadiness } from "./room/ViewerReadiness.js";
 import { AudienceSeats } from "./room/AudienceSeats.js";
@@ -161,6 +164,7 @@ export function RoomPage() {
     useState<PlaybackComparison>("normal");
   const playbackComparisonRef = useRef<PlaybackComparison>("normal");
   const [connected, setConnected] = useState(false);
+  const [reclaimingSync, setReclaimingSync] = useState(false);
   const [compactAudience, setCompactAudience] = useState(false);
   const [managingSeats, setManagingSeats] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
@@ -169,6 +173,13 @@ export function RoomPage() {
   // Never rely on a render-time visibility snapshot inside timers or WS callbacks.
   function watching() {
     return !document.hidden || isProgramInPictureInPicture(videoRef.current);
+  }
+  function seesPageFrames() {
+    return (
+      !document.hidden &&
+      !awayRef.current &&
+      !isProgramInPictureInPicture(videoRef.current)
+    );
   }
   const presentationChanged = useRef<(() => void) | null>(null);
   const screenRef = useRef<HTMLElement | null>(null);
@@ -207,6 +218,11 @@ export function RoomPage() {
   const roomGenerationRef = useRef(0);
   const socketGenerationRef = useRef(0);
   const refreshRequestRef = useRef<string | null>(null);
+  const unsentEnd = useRef<{
+    roomId: string;
+    mediaId: string;
+    revision: number;
+  } | null>(null);
   const refreshTimerRef = useRef(0);
   const mountedRef = useRef(true);
   const serverClockRef = useRef(
@@ -329,6 +345,11 @@ export function RoomPage() {
     },
   });
   const voiceState = voice.state.connection;
+  const routeWarning = sinkWarning[voice.state.sink ?? "default"];
+  const interruptedAudio =
+    voiceState === "connected" &&
+    (voice.state.output === "interrupted" || voice.state.output === "failed");
+  const hearingSuspended = Boolean(routeWarning) || interruptedAudio;
   const anyoneSpeaking = voice.anyoneSpeaking;
   useLayoutEffect(() => {
     const mixer = call?.mixer;
@@ -368,16 +389,6 @@ export function RoomPage() {
       release.current = null;
     };
   }, [call?.releaseRoom, away, present, roomId, voice.disconnect]);
-  const [publishForSeat, setPublishForSeat] = useState<{
-    config: { url: string; token: string };
-    roomId: string;
-    memberId: string | null;
-  } | null>(null);
-  const publishConfig =
-    publishForSeat?.roomId === roomId && publishForSeat.memberId === memberId
-      ? publishForSeat.config
-      : null;
-  const [publishConfigError, setPublishConfigError] = useState("");
   const pendingProgramCommandsRef = useRef(new PendingProgramCommands());
   const activationTriggerRef = useRef<HTMLElement | null>(null);
   const activationStillValid = useRef<(() => boolean) | null>(null);
@@ -395,6 +406,24 @@ export function RoomPage() {
     memberId,
     snapshot?.hostMemberId,
   );
+  const {
+    config: publishConfig,
+    error: publishConfigError,
+    retry: requestPublishConfig,
+    rotate: rotatePublishConfig,
+  } = useObsCredentials({
+    enabled: present && isHost && snapshot?.mode === "live" && !closingRoom,
+    roomId,
+    memberId,
+    adminCsrf,
+    guardCurrentSeat: () => {
+      const current = guardCurrentSeat();
+      return () =>
+        current() &&
+        !closingRoomRef.current &&
+        latestSnapshotRef.current?.mode === "live";
+    },
+  });
   const media = useQuery({
     queryKey: ["room-media", snapshot?.media?.id],
     queryFn: ({ signal }) =>
@@ -433,7 +462,11 @@ export function RoomPage() {
   const liveStatus = useQuery({
     queryKey: ["live-status", roomId, liveRevision],
     queryFn: ({ signal }) =>
-      api<LiveStatus>(`/api/v1/rooms/${roomId}/live/status`, { signal }),
+      readWithDeadline<LiveStatus>(
+        `/api/v1/rooms/${roomId}/live/status`,
+        5000,
+        signal,
+      ),
     enabled: joined && snapshot?.mode === "live",
     refetchIntervalInBackground: sharing || (!isHost && programEnabled),
     refetchInterval: (query) => (query.state.data?.draining ? 900 : 2000),
@@ -466,6 +499,8 @@ export function RoomPage() {
     isHost &&
     playbackComparison !== "native" &&
     connected &&
+    !reclaimingSync &&
+    !closingRoom &&
     snapshot?.capabilities?.commandAck === true &&
     !commandQueueRef.current?.getState().frozen;
   const bitrateMbps = averageBitrateMbps(media.data);
@@ -491,17 +526,36 @@ export function RoomPage() {
     if (!isLive || !isHost || picking || away) setObsGuide(false);
   }, [isLive, isHost, picking, away]);
   const canWatch = isVod || (isLive && !isHost);
+  const chromeCanHide =
+    programEnabled &&
+    !hearingSuspended &&
+    !syncFailed &&
+    !programBlocked &&
+    !viewerPaused &&
+    !error &&
+    !closingRoom &&
+    !reclaimingSync &&
+    playbackComparison !== "native" &&
+    vodStatus?.phase !== "autoplay-blocked";
   const screen = useScreenChrome({
     roomId,
     screenRef,
     active: joined && canWatch && !away && !picking,
     autoHide:
-      programEnabled &&
-      !syncFailed &&
-      vodStatus?.phase !== "autoplay-blocked" &&
+      chromeCanHide &&
       (isVod
         ? snapshot?.transport?.state === "playing"
         : liveProgramState === "playing"),
+    manualHide:
+      chromeCanHide &&
+      isVod &&
+      snapshot?.transport?.state === "paused" &&
+      !departurePrompt &&
+      durationSec > 0 &&
+      playheadSec < durationSec - 0.01 &&
+      !pendingCommandCount &&
+      pendingSeekSec === null &&
+      seekDraftSec === null,
     canControl: hostControlsReady && isVod,
     keyToTalk: preferences.pushToTalk,
     onTogglePlayback: () => void toggleVodPlayback(),
@@ -517,6 +571,7 @@ export function RoomPage() {
     mountedRef.current = true;
     roomGenerationRef.current += 1;
     latestSnapshotRef.current = null;
+    unsentEnd.current = null;
     viewerPausedRef.current = false;
     setViewerPaused(false);
     vodControllerRef.current?.reset();
@@ -531,6 +586,7 @@ export function RoomPage() {
     playbackComparisonRef.current = "normal";
     setPlaybackComparison("normal");
     setJoined(false);
+    setReclaimingSync(false);
     setMayRetryEntry(false);
     setTransientVoiceVolumes({});
     setSnapshot(null);
@@ -540,8 +596,6 @@ export function RoomPage() {
     setSignals(new Map());
     setReportCopyState("");
     setReportText("");
-    setPublishForSeat(null);
-    setPublishConfigError("");
     setCompactAudience(false);
     setManagingSeats(false);
     closingRoomRef.current = false;
@@ -721,33 +775,6 @@ export function RoomPage() {
   }, [snapshot?.media?.id, snapshot?.mode]);
 
   useEffect(() => {
-    if (!joined || !isHost || snapshot?.mode !== "live") {
-      setPublishForSeat(null);
-      setPublishConfigError("");
-      return;
-    }
-    if (publishConfig) return;
-    let cancelled = false;
-    setPublishConfigError("");
-    void api<{ url: string; token: string }>(
-      `/api/v1/rooms/${roomId}/live/publish-config`,
-      { method: "GET" },
-    )
-      .then((result) => {
-        if (!cancelled) setPublishForSeat({ config: result, roomId, memberId });
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled)
-          setPublishConfigError(
-            reason instanceof Error ? reason.message : "OBS 配置获取失败",
-          );
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isHost, joined, publishConfig, roomId, memberId, snapshot?.mode]);
-
-  useEffect(() => {
     if (!joined) return;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     let disposed = false;
@@ -782,6 +809,7 @@ export function RoomPage() {
         )
           return;
         setConnected(false);
+        setReclaimingSync(true);
         setSignals(new Map());
         window.clearTimeout(refreshTimerRef.current);
         refreshRequestRef.current = null;
@@ -961,6 +989,8 @@ export function RoomPage() {
       if (socket?.readyState === WebSocket.OPEN) scheduleClockBurst(socket, 3);
     }, 30_000);
     const recalibrate = () => {
+      if (latestSnapshotRef.current?.mode === "live")
+        liveClockRef.current.clear();
       if (
         latestSnapshotRef.current?.mode === "vod" &&
         allowsVodControl(playbackComparisonRef.current)
@@ -1048,6 +1078,53 @@ export function RoomPage() {
     playbackComparison,
     snapshot?.mode,
     snapshot?.media?.id,
+  ]);
+
+  // ended fires once. If it happened while reclaiming the socket, wait for
+  // the matching room revision before settling it. Never replay a seek.
+  useEffect(() => {
+    const end = unsentEnd.current;
+    if (!end) return;
+    const video = videoRef.current;
+    if (
+      !isHost ||
+      !present ||
+      !isVod ||
+      playbackComparison === "native" ||
+      closingRoom ||
+      !programEnabled ||
+      snapshot?.roomId !== end.roomId ||
+      snapshot?.media?.id !== end.mediaId ||
+      snapshot.revision !== end.revision ||
+      snapshot.transport?.state !== "playing" ||
+      !video?.ended ||
+      video.dataset.mediaId !== end.mediaId
+    ) {
+      unsentEnd.current = null;
+      return;
+    }
+    if (
+      !hostControlsReady ||
+      pendingSeekRef.current ||
+      pendingCommandCount ||
+      socketRef.current?.readyState !== WebSocket.OPEN ||
+      latestSnapshotRef.current?.revision !== end.revision
+    )
+      return;
+    unsentEnd.current = null;
+    sendPlaybackProgress(false);
+    command({ kind: "pause" });
+  }, [
+    snapshot,
+    isHost,
+    present,
+    isVod,
+    playbackComparison,
+    closingRoom,
+    programEnabled,
+    hostControlsReady,
+    pendingCommandCount,
+    pendingSeekSec,
   ]);
 
   useEffect(() => {
@@ -1400,6 +1477,7 @@ export function RoomPage() {
       if (authoritative) refreshRoomSnapshot();
       return;
     }
+    if (authoritative) setReclaimingSync(false);
     if (
       previous?.mode !== next.mode ||
       previous?.media?.id !== next.media?.id
@@ -1629,7 +1707,10 @@ export function RoomPage() {
           : null,
       revision: current.revision,
       readyState: video.readyState,
-      videoFrames: frameRef.current?.presentedFrames ?? null,
+      videoFrames:
+        current.mode === "live" && !seesPageFrames()
+          ? null
+          : (frameRef.current?.presentedFrames ?? null),
       ...(current.mode === "live"
         ? livePlaybackFields(
             liveStatsRef.current,
@@ -1640,7 +1721,10 @@ export function RoomPage() {
           )
         : { fps: null }),
     };
-    if (payload.liveStats && state === "playing") {
+    if (payload.liveStats && !seesPageFrames()) {
+      payload.fps = null;
+      payload.liveStats.freezes = null;
+    } else if (payload.liveStats && state === "playing") {
       Object.assign(
         payload.liveStats,
         liveClockRef.current.report(
@@ -1834,12 +1918,27 @@ export function RoomPage() {
     programEnabledRef.current = true;
     setProgramEnabled(true);
   }
-  function chooseFilm(mediaId: string, playNow = false) {
+  function chooseFilm(mediaId: string, trigger: HTMLElement, playNow = false) {
     if (!mediaId) return;
     void changeProgram(() => {
-      if (isVod) sendPlaybackProgress(false);
-      if (playNow) preparePlay();
-      command({ kind: "select-vod", mediaId, ...(playNow && { playNow }) });
+      const current = latestSnapshotRef.current;
+      if (!current) return;
+      activationTriggerRef.current = trigger;
+      activationStillValid.current = guardProgramSource();
+      if (isVod) sendPlaybackProgress();
+      sendProgramActivation(
+        {
+          programQueueId: null,
+          programItemId: null,
+          mediaId,
+          playNow,
+          expectedRoomRevision: current.revision,
+          displayName:
+            library.data?.find((item) => item.id === mediaId)?.displayName ??
+            "云端影片",
+        },
+        undefined,
+      );
     });
   }
 
@@ -1872,7 +1971,7 @@ export function RoomPage() {
     }
     activationTriggerRef.current = trigger;
     activationStillValid.current = guardProgramSource();
-    sendPlaybackProgress(false);
+    sendPlaybackProgress();
     sendProgramActivation(
       {
         programQueueId: currentProgram.id,
@@ -1901,20 +2000,29 @@ export function RoomPage() {
       return;
     }
     if (activation.playNow) preparePlay();
-    const commandId = command({
-      ...buildProgramActivationCommand(
-        { id: activation.programQueueId },
-        { id: activation.programItemId },
-        decision,
-      ),
-      ...(activation.playNow && { playNow: true }),
-      ...(activation.resumeHistoryId
-        ? { resumeHistoryId: activation.resumeHistoryId }
-        : {}),
-      ...(activation.restartHistoryId
-        ? { restartHistoryId: activation.restartHistoryId }
-        : {}),
-    });
+    const commandId = command(
+      activation.programItemId === null
+        ? {
+            kind: "select-vod",
+            mediaId: activation.mediaId,
+            ...(activation.playNow && { playNow: true }),
+            departureDecision: decision ?? "prompt",
+          }
+        : {
+            ...buildProgramActivationCommand(
+              { id: activation.programQueueId },
+              { id: activation.programItemId },
+              decision,
+            ),
+            ...(activation.playNow && { playNow: true }),
+            ...(activation.resumeHistoryId
+              ? { resumeHistoryId: activation.resumeHistoryId }
+              : {}),
+            ...(activation.restartHistoryId
+              ? { restartHistoryId: activation.restartHistoryId }
+              : {}),
+          },
+    );
     if (!commandId || !currentSnapshot) {
       setError("同步连接尚未恢复，暂时不能切换节目");
       restoreActivationFocus();
@@ -1926,17 +2034,21 @@ export function RoomPage() {
   }
 
   function decideDeparture(decision: DepartureDecision): void {
-    if (!departurePrompt) return;
+    if (
+      !departurePrompt ||
+      !hostControlsReady ||
+      pendingCommandCount ||
+      commandQueueRef.current?.getState().frozen ||
+      socketRef.current?.readyState !== WebSocket.OPEN
+    )
+      return;
     const activation = departurePrompt.activation;
     setDeparturePrompt(null);
     if (
       !activationStillValid.current?.() ||
       activation.expectedRoomRevision !== latestSnapshotRef.current?.revision ||
       awayRef.current ||
-      closingRoomRef.current ||
-      !hostControlsReady ||
-      pendingCommandCount ||
-      socketRef.current?.readyState !== WebSocket.OPEN
+      closingRoomRef.current
     ) {
       setError("房间或节目已变化，请重新选片。");
       restoreActivationFocus();
@@ -2308,6 +2420,7 @@ export function RoomPage() {
     const sample = await liveSamplerRef.current.sample(peer, {
       generation,
       atMs: sampleAt,
+      nativeSurface: !seesPageFrames(),
       renderedFrames: frameRef.current?.presentedFrames ?? null,
     });
     if (
@@ -2337,10 +2450,7 @@ export function RoomPage() {
     // A browser may keep delivering real audio/video to its native PiP
     // surface while throttling requestVideoFrameCallback in the hidden tab.
     // Do not tear down a working peer using a page-only rendering signal.
-    const canAssessPlayback =
-      !document.hidden &&
-      !awayRef.current &&
-      !isProgramInPictureInPicture(videoRef.current);
+    const canAssessPlayback = seesPageFrames();
     if (
       liveRecoveryRef.current.shouldRecover({
         generation,
@@ -2900,66 +3010,8 @@ export function RoomPage() {
       snapshot.revision,
     );
   }
-  async function requestPublishConfig() {
-    const current = guardCurrentSeat();
-    if (!isHost || !current() || latestSnapshotRef.current?.mode !== "live")
-      return;
-    setPublishConfigError("");
-    try {
-      const result = await api<{ url: string; token: string }>(
-        `/api/v1/rooms/${roomId}/live/publish-config`,
-        { method: "GET" },
-      );
-      if (current() && latestSnapshotRef.current?.mode === "live")
-        setPublishForSeat({ config: result, roomId, memberId });
-    } catch (reason) {
-      if (current() && latestSnapshotRef.current?.mode === "live")
-        setPublishConfigError(
-          reason instanceof Error ? reason.message : "OBS 配置获取失败",
-        );
-    }
-  }
-
-  async function rotatePublishConfig() {
-    if (!adminCsrf || !isHost || !publishConfig) return;
-    const current = guardCurrentSeat();
-    const confirmation = "重新生成OBS配置";
-    if (
-      !(await confirmAction({
-        title: "重置推流凭据？",
-        message:
-          "旧地址和密钥将立即失效，使用它们的推流会中断。仅更改编码器或码率无需重置。",
-        confirm: "重置凭据",
-        requiredText: confirmation,
-        danger: true,
-      }))
-    )
-      return;
-    const csrf = useSession.getState().adminCsrf;
-    if (!current() || !csrf || latestSnapshotRef.current?.mode !== "live")
-      return;
-    setPublishConfigError("");
-    try {
-      const result = await api<{ url: string; token: string }>(
-        "/api/v1/admin/obs-credentials/rotate",
-        {
-          method: "POST",
-          headers: { "x-csrf-token": csrf },
-          body: JSON.stringify({ confirmation }),
-        },
-      );
-      if (current() && latestSnapshotRef.current?.mode === "live")
-        setPublishForSeat({ config: result, roomId, memberId });
-    } catch (reason) {
-      if (current())
-        setPublishConfigError(
-          reason instanceof Error ? reason.message : "重新生成失败",
-        );
-    }
-  }
-
   async function leaveRoom() {
-    if (!roomCsrf || isHost) return;
+    if (!roomCsrf || isHost || closingRoomRef.current) return;
     const current = guardCurrentSeat();
     if (
       !(await confirmAction({
@@ -2980,6 +3032,7 @@ export function RoomPage() {
       await api<void>(`/api/v1/rooms/${roomId}/leave`, {
         method: "POST",
         headers: { "x-csrf-token": csrf },
+        signal: AbortSignal.timeout(12000),
       });
       if (!current()) return;
       await release;
@@ -2991,8 +3044,9 @@ export function RoomPage() {
         closingRoomRef.current = false;
         setClosingRoom(false);
         setError(
-          (reason instanceof Error ? reason.message : "离开房间失败") +
-            "。本机已停止播放和通话，可重新连接或重试离场。",
+          reason instanceof ApiError
+            ? reason.message + "。本机已停止播放和通话。"
+            : "本机已停止播放和通话，尚未确认离场。请检查连接后重试。",
         );
       }
     }
@@ -3029,6 +3083,7 @@ export function RoomPage() {
       await api<void>(`/api/v1/rooms/${roomId}`, {
         method: "DELETE",
         headers: { "x-csrf-token": csrf },
+        signal: AbortSignal.timeout(12000),
         ...(finalProgress ? { body: JSON.stringify({ finalProgress }) } : {}),
       });
       if (!currentRoom()) return;
@@ -3039,13 +3094,15 @@ export function RoomPage() {
         closingRoomRef.current = false;
         setClosingRoom(false);
         setError(
-          (closeError instanceof Error ? closeError.message : "关闭房间失败") +
-            "。本机已停播和离开通话，请检查房间状态后重试。",
+          closeError instanceof ApiError
+            ? closeError.message + "。本机已停播和离开通话。"
+            : "本机已停播，关房尚未确认。请在放映控制检查房间状态。",
         );
       }
     }
   }
   function stopRoomMedia() {
+    unsentEnd.current = null;
     viewerPausedRef.current = false;
     setViewerPaused(false);
     tabPublisher.current?.stop();
@@ -3063,9 +3120,36 @@ export function RoomPage() {
   }
 
   function reconnectLiveProgram() {
-    if (closingRoomRef.current) return;
+    if (
+      closingRoomRef.current ||
+      isHost ||
+      latestSnapshotRef.current?.mode !== "live"
+    )
+      return;
     programOutput.unlock();
     setError("");
+    // The button can be used while waiting for a signal. Never destroy a
+    // healthy peer, a pending offer or the freshness gate on a second click.
+    const needsSignal =
+      liveState !== "online" ||
+      !sourceConfirmed ||
+      (liveRefreshAfter.current !== null &&
+        liveStatus.dataUpdatedAt <= liveRefreshAfter.current);
+    if (needsSignal) {
+      void liveStatus.refetch({ cancelRefetch: false });
+      if (
+        liveReaderRef.current ||
+        liveConnectingRef.current ||
+        liveRefreshAfter.current !== null
+      )
+        return;
+    }
+    if (
+      liveConnectingRef.current ||
+      liveStateRef.current === "connecting" ||
+      liveRetryTimerRef.current
+    )
+      return;
     closeLiveProgram();
     liveRetryBlockedRef.current = null;
     viewerPausedRef.current = false;
@@ -3190,6 +3274,13 @@ export function RoomPage() {
     }
   };
   const immersive = screen.theater || screen.fullscreen;
+  const exitAction = closingRoom
+    ? isHost
+      ? "正在关房"
+      : "正在离场"
+    : isHost
+      ? "关闭房间"
+      : "退出房间";
   const mediaTitle = isLive
     ? isHost
       ? "直播控制"
@@ -3302,7 +3393,7 @@ export function RoomPage() {
           onChange={(event) => {
             const trigger = event.currentTarget;
             if (!trigger.value.startsWith("queue:")) {
-              chooseFilm(trigger.value);
+              chooseFilm(trigger.value, trigger);
               return;
             }
             const item = queueChoices.find(
@@ -3406,6 +3497,22 @@ export function RoomPage() {
               停止共享
             </button>
           )}
+          {hearingSuspended && (
+            <div className="call-warning">
+              <span role="alert">
+                {routeWarning ?? "通话输出已中断。"}{" "}
+                {micLive ? "收听暂停，麦克风仍在使用" : "收听已暂停"}
+              </span>
+              <button
+                type="button"
+                onClick={
+                  routeWarning ? voice.retryOutputDevice : voice.enableAudio
+                }
+              >
+                重试收听
+              </button>
+            </div>
+          )}
         </aside>
       )}
       <main
@@ -3422,9 +3529,16 @@ export function RoomPage() {
           <span className="room-brand">
             <Brand />
           </span>
-          <span className="room-signal" data-online={connected}>
+          <span
+            className="room-signal"
+            data-online={connected && !reclaimingSync}
+          >
             <i aria-hidden="true" />
-            {connected ? "同步在线" : "正在重连"}
+            {connected
+              ? reclaimingSync
+                ? "正在校准"
+                : "同步在线"
+              : "正在重连"}
           </span>
           {switcher}
           <nav className="room-links" aria-label="放映室操作">
@@ -3478,12 +3592,14 @@ export function RoomPage() {
             <button
               type="button"
               className="room-exit"
-              aria-label={isHost ? "关闭房间" : "退出房间"}
-              title={isHost ? "关闭房间" : "退出房间"}
+              aria-label={exitAction}
+              title={exitAction}
+              aria-busy={closingRoom}
+              disabled={closingRoom}
               onClick={() => void (isHost ? closeRoom() : leaveRoom())}
             >
-              <Icon name="logout" size={19} />
-              <span>{isHost ? "关闭房间" : "退出房间"}</span>
+              <Icon name={closingRoom ? "refresh" : "logout"} size={19} />
+              <span>{exitAction}</span>
             </button>
           </nav>
         </header>
@@ -3511,10 +3627,20 @@ export function RoomPage() {
             </>
           )}
         </div>
-        {screen.notice && (
+        {closingRoom ? (
           <div className="room-toast" role="status">
-            {screen.notice}
+            {exitAction}…
           </div>
+        ) : reclaimingSync && immersive ? (
+          <div className="room-toast room-recovering" role="status">
+            <Icon name="wifi" size={16} /> 同步重连中
+          </div>
+        ) : (
+          screen.notice && (
+            <div className="room-toast" role="status">
+              {screen.notice}
+            </div>
+          )
         )}
         <div className="screen-layout">
           <section className="screen-frame" aria-label="放映银幕">
@@ -3532,7 +3658,7 @@ export function RoomPage() {
                     ? "当前为原生播放。请先在「播放诊断」切回正常同步。"
                     : error
                 }
-                onSelect={(id) => chooseFilm(id, true)}
+                onSelect={(id, trigger) => chooseFilm(id, trigger, true)}
                 onRetry={() => void library.refetch()}
                 status={
                   isLive
@@ -3684,9 +3810,23 @@ export function RoomPage() {
                         snapshot?.revision ===
                           latestSnapshotRef.current?.revision &&
                         !getCommandQueue().getPendingIds().length &&
-                        hostControlsReady
-                      )
-                        command({ kind: "pause" });
+                        snapshot?.media?.id ===
+                          event.currentTarget.dataset.mediaId &&
+                        snapshot?.media
+                      ) {
+                        if (
+                          hostControlsReady &&
+                          socketRef.current?.readyState === WebSocket.OPEN
+                        ) {
+                          command({ kind: "pause" });
+                        } else {
+                          unsentEnd.current = {
+                            roomId,
+                            mediaId: snapshot.media.id,
+                            revision: snapshot.revision,
+                          };
+                        }
+                      }
                     }}
                     onWaiting={(event) => {
                       stallCountRef.current += 1;
@@ -3694,6 +3834,7 @@ export function RoomPage() {
                       reconcileVod("waiting");
                     }}
                     onError={(event) => {
+                      if (event.target !== event.currentTarget) return;
                       updateProgramMetrics(event.currentTarget, "error");
                       reconcileVod("error");
                       setError(
@@ -3756,6 +3897,7 @@ export function RoomPage() {
                   live={isLive}
                   native={native}
                   playing={playing && !viewerPaused}
+                  reconnecting={reclaimingSync}
                   localPause={viewerPaused && isVod}
                   host={isHost}
                   canControl={hostControlsReady}
@@ -3881,6 +4023,8 @@ export function RoomPage() {
                           [
                             "ArrowLeft",
                             "ArrowRight",
+                            "ArrowUp",
+                            "ArrowDown",
                             "Home",
                             "End",
                             "PageUp",
@@ -3917,15 +4061,26 @@ export function RoomPage() {
               {isVod && (
                 <div className="room-sync">
                   <span role="status">
-                    {native
-                      ? "原生对照 / 不参与同步"
-                      : vodPhaseLabel(vodStatus?.phase)}
+                    {reclaimingSync && !native
+                      ? "同步重连中"
+                      : native
+                        ? "原生对照 / 不参与同步"
+                        : viewerPaused && !isHost
+                          ? "本机暂停 · 恢复后跟随主持人"
+                          : !programEnabled &&
+                              preferences.programVolume === 0 &&
+                              vodStatus?.phase === "disabled"
+                            ? "节目已静音"
+                            : vodPhaseLabel(vodStatus?.phase)}
                   </span>
                   <span>
-                    {native
+                    {native || reclaimingSync || (viewerPaused && !isHost)
                       ? ""
                       : `SYNC ${syncDeltaMs === null ? "—" : `${syncDeltaMs} ms`} · `}
-                    RTT {clockRttMs === null ? "—" : `${clockRttMs} ms`}
+                    RTT{" "}
+                    {reclaimingSync || clockRttMs === null
+                      ? "—"
+                      : `${clockRttMs} ms`}
                   </span>
                 </div>
               )}
@@ -4400,6 +4555,7 @@ export function RoomPage() {
         </div>
         <DepartureDecisionDialog
           open={Boolean(departurePrompt)}
+          waiting={!hostControlsReady || pendingCommandCount > 0}
           currentTitle={snapshot?.media?.title ?? ""}
           targetTitle={departurePrompt?.activation.displayName ?? ""}
           coveredRatio={departurePrompt?.coveredRatio ?? null}

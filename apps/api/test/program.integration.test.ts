@@ -45,6 +45,70 @@ afterEach(async () => {
 });
 
 describe("program queue watch coverage", () => {
+  it.each([
+    ["confirm-complete", "manual"],
+    ["continue-incomplete", "incomplete"],
+    [undefined, "incomplete"],
+    ["prompt", "automatic"],
+  ] as const)(
+    "settles a library transition once (%s)",
+    async (decision, kind) => {
+      const { first, open, coverage } = await setupEpisodes();
+      const room = open();
+      const mediaId = seedMedia("Intermission", 75000);
+      const state = room.activate(first);
+      for (const [seq, sec] of (kind === "automatic"
+        ? [0, 30, 60, 90]
+        : [0, 18]
+      ).entries())
+        room.record(first, seq, sec);
+      const transition = (departureDecision: typeof decision) =>
+        roomCommandRequestSchema.parse({
+          commandId: uuidv7(),
+          expectedRevision: state.revision,
+          effectiveAtServerMs: currentNow,
+          command: {
+            kind: "select-vod",
+            mediaId,
+            playNow: true,
+            ...(departureDecision && { departureDecision }),
+          },
+        });
+      const original = coverage();
+      if (kind !== "automatic") {
+        expect(() =>
+          built.roomService.applyCommand(room.identity, transition("prompt")),
+        ).toThrow("当前影片观看不足");
+        expect(built.roomService.getSnapshot(room.roomId).revision).toBe(
+          state.revision,
+        );
+        expect(coverage()).toEqual(original);
+        expect(built.programService.getActiveQueue()?.currentItemId).toBe(
+          first.programItemId,
+        );
+      }
+      const request = transition(decision);
+      const next = built.roomService.applyCommand(room.identity, request);
+      expect(next.media?.id).toBe(mediaId);
+      expect(next.transport?.state).toBe("playing");
+      expect(coverage()).toMatchObject({
+        historyId: original.historyId,
+        completionKind: kind,
+        resumePositionSec: kind === "incomplete" ? 18 : null,
+      });
+      expect(
+        built.roomService.applyCommand(room.identity, request),
+      ).toMatchObject({ revision: next.revision });
+      expect(() =>
+        built.roomService.applyCommand(
+          room.identity,
+          transition("confirm-complete"),
+        ),
+      ).toThrow("房间状态版本已变化");
+      expect(built.programService.getActiveQueue()?.currentItemId).toBeNull();
+    },
+  );
+
   it("resumes in a new activation without bridging samples or losing a checkpoint on immediate close", async () => {
     const { first, second, open, coverage } = await setupEpisodes();
     const room = open();

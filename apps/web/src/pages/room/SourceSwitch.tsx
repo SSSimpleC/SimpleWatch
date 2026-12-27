@@ -59,7 +59,7 @@ interface PickerProps {
   status: string;
   restore: ReactNode;
   onRetry: () => void;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, trigger: HTMLElement) => void;
   onClose: () => void;
   onStandby?: (() => void) | undefined;
 }
@@ -195,7 +195,7 @@ export function FilmPicker({
                   <button
                     type="button"
                     title={f.displayName}
-                    onClick={() => onSelect(f.id)}
+                    onClick={(event) => onSelect(f.id, event.currentTarget)}
                     aria-current={currentId === f.id}
                     disabled={!ready || currentId === f.id}
                   >

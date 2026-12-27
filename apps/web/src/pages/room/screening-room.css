@@ -1907,8 +1907,24 @@
   .room-shell .room-reconnect {
     padding-inline: 7px;
   }
-  .room-shell .room-audio-zone:has(.room-unlock) > .room-volume {
+  .room-shell
+    .room-transport:not([data-muted])
+    .room-audio-zone:has(.room-unlock)
+    > .room-volume {
     display: none;
+  }
+  .room-shell
+    .room-transport[data-muted]
+    .room-audio-zone:has(.room-unlock)
+    .room-volume-toggle {
+    display: none;
+  }
+  .room-shell
+    .room-transport[data-muted]
+    .room-audio-zone:has(.room-unlock)
+    .room-volume-trigger {
+    display: flex;
+    color: var(--room-warn);
   }
   .room-shell .room-controls-row {
     gap: 2px;
@@ -2386,7 +2402,7 @@ body:has(.departure-dialog[open]) {
     transform 0.32s var(--room-shift);
 }
 .room-shell[data-immersive="true"][data-controls="hidden"]:not(
-    :has(dialog[open])
+    :has(dialog[open], .room-subtitle-notice)
   )
   :is(.room-transport, .audience-panel, .screen-meta) {
   opacity: 0;
@@ -2394,7 +2410,7 @@ body:has(.departure-dialog[open]) {
   pointer-events: none;
 }
 .room-shell[data-immersive="true"][data-controls="hidden"]:not(
-    :has(dialog[open])
+    :has(dialog[open], .room-subtitle-notice)
   )
   .room-transport {
   transform: translateY(12px);
@@ -2468,6 +2484,70 @@ body:has(.departure-dialog[open]) {
   .room-shell[data-immersive="true"]
     .room-transport[data-captions="true"]:not([data-native="true"]) {
     bottom: max(19dvh, env(safe-area-inset-bottom));
+  }
+}
+@media (orientation: landscape) and (min-width: 530px) and (max-width: 960px) and (max-height: 610px) {
+  .room-shell[data-immersive="false"] {
+    padding-top: max(7px, env(safe-area-inset-top));
+  }
+  .room-shell[data-immersive="false"] .room-header {
+    margin-bottom: 7px;
+  }
+  .room-shell[data-immersive="false"]
+    .room-player[data-watching="true"]
+    .room-picture {
+    max-height: max(
+      146px,
+      calc(
+        100svh - 158px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+      )
+    );
+  }
+  .room-shell[data-immersive="false"]
+    .room-transport:not([data-native="true"]):not([data-live="true"]) {
+    padding-block: 0 6px;
+  }
+  .room-shell[data-immersive="false"] .room-transport .playback-scrubber {
+    margin-block: -3px -6px;
+  }
+  .room-shell[data-immersive="false"] .room-transport .room-toggle {
+    height: 44px;
+    width: 44px;
+  }
+  @container room-player (415px <= width < 495px) {
+    .room-shell[data-host="true"][data-immersive="false"] .room-transport {
+      padding-inline: 6px;
+    }
+    .room-shell[data-host="true"][data-immersive="false"]
+      .room-control-group.room-play-group {
+      flex: 0 0 auto;
+      gap: 0;
+      padding: 0;
+    }
+    .room-shell[data-host="true"][data-immersive="false"] .room-controls-row {
+      gap: 2px;
+    }
+    .room-shell[data-host="true"][data-immersive="false"]
+      .room-control-group.room-audio-zone {
+      flex: 0 1 auto;
+    }
+    .room-shell[data-host="true"][data-immersive="false"] .room-volume-popover {
+      left: auto;
+      right: auto;
+      translate: -35% 0;
+    }
+  }
+  @container room-player (415px <= width < 445px) {
+    .room-shell[data-host="true"][data-immersive="false"] .room-unlock {
+      padding-inline: 2px;
+      min-width: 44px;
+      border: 0;
+      background: none;
+      color: var(--accent);
+    }
+    .room-shell[data-host="true"][data-immersive="false"] .room-speed select {
+      width: 44px;
+    }
   }
 }
 @keyframes room-pulse {

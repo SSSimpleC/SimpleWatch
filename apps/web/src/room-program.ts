@@ -10,16 +10,23 @@ import type { RoomSnapshot } from "./api.js";
 
 export type DepartureDecision = "confirm-complete" | "continue-incomplete";
 
-export interface PendingProgramActivation {
-  readonly programQueueId: string;
-  readonly programItemId: string;
+interface PendingSelection {
   readonly mediaId: string;
   readonly displayName: string;
   readonly expectedRoomRevision: number;
   readonly playNow?: boolean;
-  readonly resumeHistoryId?: string;
-  readonly restartHistoryId?: string;
 }
+
+export type PendingProgramActivation = PendingSelection &
+  (
+    | {
+        readonly programQueueId: string;
+        readonly programItemId: string;
+        readonly resumeHistoryId?: string;
+        readonly restartHistoryId?: string;
+      }
+    | { readonly programQueueId: null; readonly programItemId: null }
+  );
 
 export interface ProgramRelayStatus {
   readonly label: string;
@@ -102,6 +109,35 @@ export function nextProgramItem(
   );
 }
 
+export function programTransferNotice(
+  item: ProgramQueueItem,
+  transfer: EdgeTransfer | undefined,
+): ProgramRelayStatus | null {
+  if (item.preparationState === "ready") return null;
+  if (transfer?.state === "cancel_requested")
+    return { label: "取消中", tone: "waiting", eta: null };
+  if (transfer?.state === "cancelled")
+    return { label: "传输已取消", tone: "waiting", eta: null };
+  if (
+    transfer?.state === "blocked_storage" ||
+    item.preparationState === "blocked"
+  )
+    return { label: "云端空间不足", tone: "blocked", eta: null };
+  return null;
+}
+
+export function programTransfer(
+  item: ProgramQueueItem,
+  transfers: readonly EdgeTransfer[],
+) {
+  return transfers.find(
+    (candidate) =>
+      candidate.id === item.transferId &&
+      item.catalogVersionId !== null &&
+      candidate.catalogVersionId === item.catalogVersionId,
+  );
+}
+
 export function programRelayStatus(
   item: ProgramQueueItem,
   transfers: readonly EdgeTransfer[],
@@ -111,12 +147,9 @@ export function programRelayStatus(
       return { label: "等待媒体同步", tone: "waiting", eta: null };
     return { label: "云端已就绪", eta: "可立即切换", tone: "ready" };
   }
-  const transfer = transfers.find(
-    (candidate) =>
-      candidate.id === item.transferId &&
-      item.catalogVersionId !== null &&
-      candidate.catalogVersionId === item.catalogVersionId,
-  );
+  const transfer = programTransfer(item, transfers);
+  const notice = programTransferNotice(item, transfer);
+  if (notice) return notice;
   const eta =
     item.preparationState !== "uploading" ||
     transfer?.state !== "uploading" ||

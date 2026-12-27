@@ -5,6 +5,7 @@ interface ChromeOptions {
   readonly screenRef: RefObject<HTMLElement | null>;
   readonly active: boolean;
   readonly autoHide: boolean;
+  readonly manualHide: boolean;
   readonly canControl: boolean;
   readonly keyToTalk: boolean;
   readonly onTogglePlayback: () => void;
@@ -13,7 +14,7 @@ interface ChromeOptions {
 
 // View state only. Never recreate a media element to enter or leave full screen.
 export function useScreenChrome(options: ChromeOptions) {
-  const { screenRef, active, autoHide, roomId } = options;
+  const { screenRef, active, autoHide, manualHide, roomId } = options;
   const latest = useRef(options);
   latest.current = options;
   const [theater, setTheater] = useState(false);
@@ -124,7 +125,13 @@ export function useScreenChrome(options: ChromeOptions) {
 
   useEffect(() => {
     const root = screenRef.current;
-    if (!root || !active || !(theater || fullscreen) || !autoHide) return;
+    if (
+      !root ||
+      !active ||
+      !(theater || fullscreen) ||
+      !(autoHide || manualHide)
+    )
+      return;
     let timer = 0;
     let held = false;
     let tap: {
@@ -140,10 +147,10 @@ export function useScreenChrome(options: ChromeOptions) {
       if (
         held ||
         root.querySelector(
-          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true], .dock-control[data-expanded=true], .seat-dock-content, .seat-mixer",
+          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true], .dock-control[data-expanded=true], .seat-dock-content, .seat-mixer, .room-subtitle-notice",
         )
       ) {
-        timer = window.setTimeout(hide, 1000);
+        if (autoHide) timer = window.setTimeout(hide, 1000);
         return;
       }
       root.dataset.controls = "hidden";
@@ -151,7 +158,7 @@ export function useScreenChrome(options: ChromeOptions) {
     const show = () => {
       if (root.dataset.controls) delete root.dataset.controls;
       window.clearTimeout(timer);
-      timer = window.setTimeout(hide, 3100);
+      if (autoHide) timer = window.setTimeout(hide, 3100);
     };
     const down = (event: PointerEvent) => {
       tap =
@@ -209,7 +216,7 @@ export function useScreenChrome(options: ChromeOptions) {
       window.removeEventListener("pointercancel", up);
       window.removeEventListener("blur", up);
     };
-  }, [active, autoHide, fullscreen, theater, screenRef]);
+  }, [active, autoHide, manualHide, fullscreen, theater, screenRef]);
 
   return { theater, fullscreen, notice, toggleTheater, toggleFullscreen };
 }

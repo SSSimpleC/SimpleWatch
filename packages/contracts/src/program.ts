@@ -87,10 +87,22 @@ export const programQueueAddItemsRequestSchema = z.object({
   catalogVersionIds: z.array(idSchema).min(1).max(500),
 });
 
-export const programQueueReorderRequestSchema = z.object({
+const programQueueMoveRequestSchema = z.strictObject({
   expectedRevision: z.number().int().nonnegative(),
-  itemIds: z.array(idSchema).min(1).max(500),
+  itemId: idSchema,
+  direction: z.enum(["up", "down"]),
 });
+export type ProgramQueueMoveRequest = z.infer<
+  typeof programQueueMoveRequestSchema
+>;
+
+export const programQueueReorderRequestSchema = z.union([
+  programQueueMoveRequestSchema,
+  z.strictObject({
+    expectedRevision: z.number().int().nonnegative(),
+    itemIds: z.array(idSchema).min(1).max(500),
+  }),
+]);
 
 export const programQueueItemMutationRequestSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),

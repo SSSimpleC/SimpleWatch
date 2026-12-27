@@ -627,6 +627,7 @@ export class RoomService {
     const effectiveAt = now + 750;
 
     let result: RoomSnapshot | undefined;
+    let advanceQueue: string | undefined;
     this.database.transaction(() => {
       const previous = this.database
         .prepare(
@@ -656,6 +657,26 @@ export class RoomService {
               effectiveAt,
             )
           : applyRoomCommand(this.database, state, request, effectiveAt);
+      if (
+        request.command.kind === "select-vod" &&
+        request.command.departureDecision &&
+        state.mode === "vod" &&
+        state.program_queue_id &&
+        state.current_program_item_id &&
+        state.media_id &&
+        state.media_id !== next.mediaId
+      ) {
+        const released = this.programService.departForLibraryWithinTransaction(
+          identity.roomId,
+          state.program_queue_id,
+          state.current_program_item_id,
+          state.media_id,
+          request.command.departureDecision,
+        );
+        if (released) advanceQueue = state.program_queue_id;
+      }
+      if (request.command.kind === "activate-queue-item")
+        advanceQueue = request.command.programQueueId;
       // Replaying from the end is a fresh viewing, not an ordinary seek.
       // Keep the first viewing's coverage intact and start a clean checkpoint.
       if (
@@ -743,11 +764,8 @@ export class RoomService {
         );
     })();
 
-    if (request.command.kind === "activate-queue-item") {
-      this.programService.reconcilePrefetch(
-        request.command.programQueueId,
-        identity.accountId,
-      );
+    if (advanceQueue) {
+      this.programService.reconcilePrefetch(advanceQueue, identity.accountId);
     }
 
     if (!result) throw new Error("房间命令未产生结果");

@@ -575,6 +575,12 @@
 .room-shell .voice-panel__desktop:has(.dock-control[data-expanded="true"]) {
   z-index: 5;
 }
+.dock-messages {
+  display: contents;
+}
+.voice-panel .voice-panel__ptt {
+  gap: 0;
+}
 @media (min-width: 961px) {
   .room-shell:not(.room-compact)[data-immersive="false"] .voice-panel {
     position: fixed;
@@ -1099,6 +1105,89 @@ body:has(.voice-panel__drawer[open]) {
   }
   .voice-select > select {
     font-size: 16px;
+  }
+}
+/* Short touch screens: a side rail, not a tray over the transport.
+   The rail never moves when the microphone opens or its device changes. */
+@media (orientation: landscape) and (min-width: 530px) and (max-width: 960px) and (max-height: 610px) {
+  .room-shell[data-immersive="false"] {
+    --rail-edge: max(10px, env(safe-area-inset-right));
+    padding-bottom: max(32px, env(safe-area-inset-bottom));
+  }
+  .room-shell[data-immersive="false"] .screen-layout {
+    margin-right: max(
+      0px,
+      calc(
+        80px + var(--rail-edge) -
+          max(env(safe-area-inset-right), var(--room-edge))
+      )
+    );
+  }
+  .room-shell[data-immersive="false"] .voice-panel {
+    inset: auto var(--rail-edge) max(10px, env(safe-area-inset-bottom)) auto;
+    width: 60px !important;
+    margin: 0;
+  }
+  .room-shell[data-immersive="false"] .voice-panel__desktop {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    padding: 7px;
+    gap: 4px;
+  }
+  .room-shell[data-immersive="false"] .dock-main {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .room-shell[data-immersive="false"] .dock-person {
+    display: none;
+  }
+  .room-shell[data-immersive="false"] .fader-bubble {
+    left: auto;
+    right: calc(100% + 12px);
+    bottom: -16px;
+    transform: none;
+    transform-origin: right bottom;
+  }
+  .room-shell[data-immersive="false"] .fader-bubble::after {
+    left: 100%;
+    top: 0;
+    bottom: 0;
+    width: 18px;
+    height: 100%;
+    transform: none;
+  }
+  .room-shell[data-immersive="false"] .voice-panel__ptt {
+    display: block;
+    padding: 2px;
+    white-space: normal;
+    font-size: 14px;
+    line-height: 1.18;
+    margin: 0;
+    border-radius: 15px;
+  }
+  .room-shell[data-immersive="false"] .voice-panel__ptt span {
+    display: none;
+  }
+  .room-shell[data-immersive="false"] .dock-messages:not(:empty) {
+    position: absolute;
+    display: grid;
+    bottom: calc(100% + 6px);
+    right: 0;
+    gap: 5px;
+    width: max-content;
+    max-width: min(300px, 64vw);
+    max-height: calc(100dvh - 229px - env(safe-area-inset-bottom));
+    overflow-y: auto;
+    padding: 6px;
+    font-size: 14px;
+    border-radius: 19px;
+    border: 1px solid var(--room-rim);
+    background: #1c2c3b;
+    box-shadow: var(--room-light);
+  }
+  .room-shell[data-immersive="false"] .dock-connect {
+    padding-inline: 14px;
   }
 }
 @media (prefers-reduced-transparency: reduce) {

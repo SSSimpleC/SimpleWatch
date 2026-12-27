@@ -9,9 +9,11 @@ import {
   type AudioPreferences,
 } from "../preferences.js";
 import {
+  sinkWarning,
   supportsVoiceOutputSelection,
   type VoiceSinkState,
 } from "../voice/output-device.js";
+import type { PushToTalkSource } from "../voice/session.js";
 import type { NoiseState, NoiseLevel } from "../voice/types.js";
 import "./voice-panel.css";
 
@@ -50,7 +52,12 @@ export interface VoicePanelProps {
   onToggleMicrophone(this: void): void;
   onRetry(this: void): void;
   onTakeover?(this: void): void;
-  onPushToTalk(this: void, pressed: boolean, regularRelease?: boolean): void;
+  onPushToTalk(
+    this: void,
+    pressed: boolean,
+    regularRelease: boolean,
+    source: PushToTalkSource,
+  ): boolean | undefined;
 }
 
 const connectionText: Record<VoicePanelProps["connection"], string> = {
@@ -401,75 +408,77 @@ export function VoicePanel(props: VoicePanelProps) {
   return (
     <div className="voice-panel" ref={root}>
       <div className="voice-panel__desktop" aria-label="同场声音" role="group">
-        {warning ? (
-          <div className="dock-notice">
-            <span role="alert">
-              {warning} 已暂停收听，
-              {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
-            </span>
-            <button type="button" onClick={props.onRetryOutput}>
-              重试收听
-            </button>
+        <div className="dock-messages">
+          {warning ? (
+            <div className="dock-notice">
+              <span role="alert">
+                {warning} 已暂停收听，
+                {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
+              </span>
+              <button type="button" onClick={props.onRetryOutput}>
+                重试收听
+              </button>
+              <button
+                type="button"
+                onClick={() => update({ outputDeviceId: "" })}
+              >
+                改用系统默认
+              </button>
+            </div>
+          ) : connection === "other-tab" && props.onTakeover ? (
             <button
               type="button"
-              onClick={() => update({ outputDeviceId: "" })}
+              className="dock-connect"
+              onClick={props.onTakeover}
             >
-              改用系统默认
+              在此标签页使用语音
             </button>
-          </div>
-        ) : connection === "other-tab" && props.onTakeover ? (
-          <button
-            type="button"
-            className="dock-connect"
-            onClick={props.onTakeover}
-          >
-            在此标签页使用语音
-          </button>
-        ) : connection === "error" || connection === "idle" ? (
-          <button
-            type="button"
-            className="dock-connect"
-            onClick={props.onRetry}
-          >
-            重新连接语音
-          </button>
-        ) : needsOutput ? (
-          <button
-            type="button"
-            className="dock-connect"
-            onClick={props.onEnableAudio}
-          >
-            <Icon name="headphones" size={18} />
-            {props.output === "awaiting-gesture"
-              ? "启用语音收听"
-              : "恢复语音收听"}
-          </button>
-        ) : null}
-        {props.restoreBlocked &&
-          !capturing &&
-          connection === "connected" &&
-          p.microphoneOnEntry && (
-            <p className="dock-tip" role="status">
-              暂未恢复麦克风，请手动开启。
+          ) : connection === "error" || connection === "idle" ? (
+            <button
+              type="button"
+              className="dock-connect"
+              onClick={props.onRetry}
+            >
+              重新连接语音
+            </button>
+          ) : needsOutput ? (
+            <button
+              type="button"
+              className="dock-connect"
+              onClick={props.onEnableAudio}
+            >
+              <Icon name="headphones" size={18} />
+              {props.output === "awaiting-gesture"
+                ? "启用语音收听"
+                : "恢复语音收听"}
+            </button>
+          ) : null}
+          {props.restoreBlocked &&
+            !capturing &&
+            connection === "connected" &&
+            p.microphoneOnEntry && (
+              <p className="dock-tip" role="status">
+                暂未恢复麦克风，请手动开启。
+              </p>
+            )}
+          {props.microphoneError && (
+            <p className="dock-tip" role="alert">
+              {props.microphoneError}
+              {!props.microphoneError.includes("收听") &&
+                "；收听与影片播放不受影响。"}
             </p>
           )}
-        {props.microphoneError && (
-          <p className="dock-tip" role="alert">
-            {props.microphoneError}
-            {!props.microphoneError.includes("收听") &&
-              "；收听与影片播放不受影响。"}
-          </p>
-        )}
-        {props.error && connection !== "error" && (
-          <p className="dock-tip" role="alert">
-            {props.error}
-          </p>
-        )}
-        {capturing && gain === 0 && (
-          <p className="dock-tip" role="status">
-            当前增益为 0%，麦克风仍在采集。
-          </p>
-        )}
+          {props.error && connection !== "error" && (
+            <p className="dock-tip" role="alert">
+              {props.error}
+            </p>
+          )}
+          {capturing && gain === 0 && (
+            <p className="dock-tip" role="status">
+              当前增益为 0%，麦克风仍在采集。
+            </p>
+          )}
+        </div>
         <div className="dock-main">
           <button
             type="button"
@@ -711,30 +720,38 @@ export function VoicePanel(props: VoicePanelProps) {
   );
 }
 
+function buttonKey({ key, code }: Pick<KeyboardEvent, "key" | "code">) {
+  if (key === " ") return "Space";
+  if (key === "Enter") return code === "NumpadEnter" ? "NumpadEnter" : "Enter";
+  return null;
+}
+
 function PushToTalkButton({
   transmitting,
   onPress,
   compact = false,
 }: {
   transmitting: boolean;
-  onPress(this: void, pressed: boolean, regularRelease?: boolean): void;
+  onPress: VoicePanelProps["onPushToTalk"];
   compact?: boolean;
 }) {
-  const held = useRef(false);
+  const held = useRef<PushToTalkSource | null>(null);
   const currentPress = useRef(onPress);
   currentPress.current = onPress;
 
-  function update(pressed: boolean, regularRelease = false) {
-    if (held.current === pressed) return;
-    held.current = pressed;
-    currentPress.current(pressed, regularRelease);
+  function press(source: PushToTalkSource) {
+    if (currentPress.current(true, false, source)) held.current = source;
+  }
+  function release(source: PushToTalkSource | null, regularRelease = false) {
+    if (source === null || held.current !== source) return;
+    held.current = null;
+    currentPress.current(false, regularRelease, source);
   }
   // Enter can remain held when Escape closes the drawer, or the layout
   // switches to desktop. Don't rely solely on keyup reaching the old button.
   useEffect(
     () => () => {
-      if (held.current) currentPress.current(false);
-      held.current = false;
+      release(held.current);
     },
     [],
   );
@@ -742,41 +759,37 @@ function PushToTalkButton({
     <button
       type="button"
       className="voice-panel__ptt"
+      aria-label={compact ? "按住说话" : "按住说话，松开停止发送"}
       aria-pressed={transmitting}
       onPointerDown={(event) => {
         if (!event.isPrimary || event.button !== 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
-        update(true);
+        press(event.pointerId);
       }}
-      onPointerUp={() => update(false, true)}
-      onPointerCancel={() => update(false)}
-      onLostPointerCapture={() => update(false)}
+      onPointerUp={(event) => release(event.pointerId, true)}
+      onPointerCancel={(event) => release(event.pointerId)}
+      onLostPointerCapture={(event) => release(event.pointerId)}
       onKeyDown={(event) => {
-        if (event.key === " " || event.key === "Enter") {
+        const source = buttonKey(event);
+        if (source) {
           event.preventDefault();
-          if (!event.repeat) update(true);
+          if (!event.repeat) press(source);
         }
       }}
       onKeyUp={(event) => {
-        if (event.key === " " || event.key === "Enter") {
+        const source = buttonKey(event);
+        if (source) {
           event.preventDefault();
-          update(false, true);
+          release(source, true);
         }
       }}
-      onBlur={() => update(false)}
+      onBlur={() => release(held.current)}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {compact ? "按住说话" : "按住说话，松开停止发送"}
+      按住说话{!compact && <span>，松开停止发送</span>}
     </button>
   );
 }
-
-const sinkWarning: Partial<Record<VoiceSinkState, string>> = {
-  denied: "没有收听设备的访问权限。",
-  unsupported: "本浏览器无法单独指定收听设备。",
-  unavailable: "收听设备已断开。",
-  failed: "无法切换收听设备。",
-};
 
 export function VoiceOutputSelect({
   id,

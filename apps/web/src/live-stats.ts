@@ -26,6 +26,8 @@ export interface LiveSampleContext {
   readonly generation: string | number;
   readonly atMs: number;
   readonly renderedFrames: number | null;
+  /** System PiP may draw without advancing the document's frame callbacks. */
+  readonly nativeSurface?: boolean;
 }
 
 interface Sample {
@@ -137,11 +139,11 @@ export class LiveStatsSampler {
       received: finite(video.framesReceived),
       decoded: finite(video.framesDecoded),
       dropped: finite(video.framesDropped),
-      rendered: finite(context.renderedFrames),
+      rendered: context.nativeSurface ? null : finite(context.renderedFrames),
       bufferDelay: finite(video.jitterBufferDelay),
       minimumDelay: finite(video.jitterBufferMinimumDelay),
       emitted: finite(video.jitterBufferEmittedCount),
-      freezes: finite(video.freezeCount),
+      freezes: context.nativeSurface ? null : finite(video.freezeCount),
     };
     const audio = audios.length === 1 ? audios[0] : undefined;
     const lastAudio = this.previousAudio;

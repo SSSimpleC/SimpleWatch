@@ -5,6 +5,7 @@ import type { DepartureDecision } from "../../room-program.js";
 
 export function DepartureDecisionDialog({
   open,
+  waiting,
   currentTitle,
   targetTitle,
   coveredRatio,
@@ -13,6 +14,7 @@ export function DepartureDecisionDialog({
   onCancel,
 }: {
   readonly open: boolean;
+  readonly waiting: boolean;
   readonly currentTitle: string;
   readonly targetTitle: string;
   readonly coveredRatio: number | null;
@@ -60,22 +62,27 @@ export function DepartureDecisionDialog({
         <strong>
           {coveredRatio === null
             ? "不足 90%"
-            : Math.round(coveredRatio * 100) + "%"}
+            : Math.floor(coveredRatio * 100) + "%"}
         </strong>
         。切换到《{targetTitle}》前，请选择如何保存观看进度。
       </p>
       <div className="departure-dialog-choices">
-        <button type="button" onClick={() => onDecision("confirm-complete")}>
+        <button
+          type="button"
+          disabled={waiting}
+          onClick={() => onDecision("confirm-complete")}
+        >
           <Icon name="check" size={20} />
           <span>确认已看完并切换</span>
         </button>
         <button
           type="button"
           className="button-primary"
+          disabled={waiting}
           onClick={() => onDecision("continue-incomplete")}
         >
           <Icon name="clock" size={20} />
-          <span>保留未完并切换</span>
+          <span>{waiting ? "正在确认当前进度…" : "保留未完并切换"}</span>
         </button>
       </div>
       <button

@@ -13,7 +13,9 @@ import {
   bindPictureInPicture,
   type PictureInPictureState,
 } from "./picture-in-picture.js";
+import { bindSubtitles } from "./subtitle-selection.js";
 import "./picture-in-picture.css";
+import "./subtitle-notice.css";
 
 interface ControlsProps {
   readonly videoRef: RefObject<HTMLVideoElement | null>;
@@ -21,6 +23,7 @@ interface ControlsProps {
   readonly native: boolean;
   readonly playing: boolean;
   readonly localPause?: boolean;
+  readonly reconnecting?: boolean;
   readonly host: boolean;
   readonly canControl: boolean;
   readonly pending: boolean;
@@ -60,11 +63,15 @@ export function ProgramControls(props: ControlsProps) {
     soundButtonLabel,
     canRestore,
   } = props;
-  const [subtitleId, setSubtitleId] = useState("");
+  const [caption, setCaption] = useState({ selected: "", failed: "" });
+  const subtitleControl = useRef<ReturnType<typeof bindSubtitles> | null>(null);
+  const subtitleSelect = useRef<HTMLSelectElement>(null);
   const [audioOpen, setAudioOpen] = useState(false);
   const audioRef = useRef<HTMLDivElement>(null);
   const audioToggleRef = useRef<HTMLButtonElement>(null);
   const soundButton = !soundUnlocked || canRestore;
+  const startMuted = !volume && !soundUnlocked && !canRestore;
+  const unlockLabel = startMuted ? "静音看节目" : soundButtonLabel;
 
   useEffect(() => {
     if (!audioOpen) return;
@@ -91,36 +98,25 @@ export function ProgramControls(props: ControlsProps) {
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || live || !subtitles?.length) return;
-    const tracks = video.textTracks;
-    const update = () => {
-      const visible = Array.from(video.querySelectorAll("track")).find(
-        (entry) => entry.track.mode === "showing",
-      );
-      setSubtitleId(visible?.dataset.captionId ?? "");
-    };
-    update();
-    tracks.addEventListener("change", update);
-    return () => tracks.removeEventListener("change", update);
-  }, [subtitles, videoRef, live]);
-
-  function changeSubtitle(id: string) {
-    const video = videoRef.current;
-    if (!video) return;
-    for (const element of video.querySelectorAll("track")) {
-      const show = element.dataset.captionId === id;
-      element.default = show;
-      element.track.mode = show ? "showing" : "disabled";
+    if (!video || live || !subtitles?.length) {
+      setCaption({ selected: "", failed: "" });
+      return;
     }
-    setSubtitleId(id);
-  }
+    const binding = bindSubtitles(video, setCaption);
+    subtitleControl.current = binding;
+    return () => {
+      binding.dispose();
+      subtitleControl.current = null;
+    };
+  }, [subtitles, videoRef, live]);
 
   return (
     <div
       className="room-transport"
       data-live={live}
       data-native={native}
-      data-captions={!!subtitleId}
+      data-captions={!!caption.selected}
+      data-muted={volume === 0 || undefined}
     >
       {!live && !native && props.children}
       <div className="room-controls-row">
@@ -182,12 +178,14 @@ export function ProgramControls(props: ControlsProps) {
             <button
               type="button"
               className="room-unlock"
-              aria-label={soundButtonLabel}
-              title={soundButtonLabel}
+              aria-label={unlockLabel}
+              title={unlockLabel}
               onClick={props.onSound}
             >
-              <Icon name="volume" size={18} />
-              <span>{canRestore ? "恢复节目" : "启用声音"}</span>
+              <Icon name={volume ? "volume" : "volume-off"} size={18} />
+              <span>
+                {canRestore ? "恢复节目" : startMuted ? "静音看" : "启用声音"}
+              </span>
             </button>
           )}
         </div>
@@ -232,7 +230,11 @@ export function ProgramControls(props: ControlsProps) {
                 <span className="sr-only">
                   {playing ? "播放中，" : "已暂停，"}
                 </span>
-                {props.localPause ? "本机暂停" : "跟随主持人"}
+                {props.localPause
+                  ? "本机暂停"
+                  : props.reconnecting
+                    ? "同步重连中"
+                    : "跟随主持人"}
               </span>
             )}
           </div>
@@ -274,13 +276,16 @@ export function ProgramControls(props: ControlsProps) {
             <label
               className="room-tool room-subtitle"
               title="字幕"
-              data-active={Boolean(subtitleId)}
+              data-active={Boolean(caption.selected)}
             >
               <Icon name="subtitles" size={21} />
               <select
                 aria-label="字幕"
-                value={subtitleId}
-                onChange={(event) => changeSubtitle(event.target.value)}
+                ref={subtitleSelect}
+                value={caption.selected}
+                onChange={(event) =>
+                  subtitleControl.current?.select(event.target.value)
+                }
               >
                 <option value="">关闭字幕</option>
                 {subtitles?.map((item) => (
@@ -290,6 +295,32 @@ export function ProgramControls(props: ControlsProps) {
                 ))}
               </select>
             </label>
+          )}
+          {caption.failed && (
+            <div className="room-subtitle-notice">
+              <span role="status">字幕加载失败</span>
+              <button
+                type="button"
+                className="room-light-action"
+                onClick={() => {
+                  subtitleControl.current?.select(caption.failed);
+                  subtitleSelect.current?.focus({ preventScroll: true });
+                }}
+              >
+                重试字幕
+              </button>
+              <button
+                type="button"
+                className="room-tool"
+                aria-label="关闭字幕提示"
+                onClick={() => {
+                  subtitleControl.current?.select("");
+                  subtitleSelect.current?.focus({ preventScroll: true });
+                }}
+              >
+                <Icon name="x" size={18} />
+              </button>
+            </div>
           )}
           <PictureInPictureButton
             videoRef={videoRef}

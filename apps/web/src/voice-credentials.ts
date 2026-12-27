@@ -20,11 +20,12 @@ export interface VoiceCredentialContext {
 }
 
 /** One owner, one timed request and at most one explicit CSRF recovery. */
-export async function requestVoiceCredentials(
+export async function requestSeatCredential(
   expected: Omit<VoiceCredentialContext, "csrf">,
   signal: AbortSignal,
   current: () => VoiceCredentialContext | null,
   acceptBootstrap: (value: VoiceBootstrap) => void,
+  tabRevision?: number,
 ): Promise<{ url: string; token: string }> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -40,7 +41,7 @@ export async function requestVoiceCredentials(
       value.roomId !== expected.roomId ||
       value.memberId !== expected.memberId
     )
-      throw new DOMException("语音会话已结束", "AbortError");
+      throw new DOMException("房间会话已结束", "AbortError");
     return value;
   };
   try {
@@ -50,11 +51,17 @@ export async function requestVoiceCredentials(
         throw new ApiError(401, "SESSION_UNAVAILABLE", "房间身份尚未就绪");
       try {
         const credential = await api<{ url: string; token: string }>(
-          `/api/v1/rooms/${expected.roomId}/credentials`,
+          tabRevision === undefined
+            ? `/api/v1/rooms/${expected.roomId}/credentials`
+            : `/api/v1/rooms/${expected.roomId}/live/tab-credential`,
           {
             method: "POST",
             headers: { "x-csrf-token": context.csrf },
-            body: JSON.stringify({ purpose: "voice" }),
+            body: JSON.stringify(
+              tabRevision === undefined
+                ? { purpose: "voice" }
+                : { revision: tabRevision },
+            ),
             signal: controller.signal,
           },
         );
@@ -76,7 +83,12 @@ export async function requestVoiceCredentials(
           bootstrap.account.id !== expected.accountId ||
           bootstrap.memberId !== expected.memberId ||
           bootstrap.snapshot.roomId !== expected.roomId ||
-          bootstrap.snapshot.status !== "active"
+          bootstrap.snapshot.status !== "active" ||
+          (tabRevision !== undefined &&
+            (bootstrap.account.role !== "host" ||
+              bootstrap.snapshot.mode !== "live" ||
+              bootstrap.snapshot.revision !== tabRevision ||
+              bootstrap.snapshot.hostMemberId !== expected.memberId))
         )
           throw new ApiError(
             401,
@@ -86,7 +98,7 @@ export async function requestVoiceCredentials(
         acceptBootstrap(bootstrap);
       }
     }
-    throw new Error("语音凭据刷新失败，请重试");
+    throw new Error("房间凭据刷新失败，请重试");
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", abort);

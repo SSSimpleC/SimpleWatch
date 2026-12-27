@@ -4,6 +4,12 @@ import type {
   TrackProcessor,
 } from "livekit-client";
 import { volumeGain } from "./policy.js";
+import { VoiceOutputDevice, type VoiceSinkState } from "./output-device.js";
+
+export {
+  supportsVoiceOutputSelection,
+  type VoiceSinkState,
+} from "./output-device.js";
 
 export const voiceCompressorSettings = {
   threshold: -6,
@@ -87,12 +93,14 @@ export class VoiceAudioGraph {
   private readonly outputAnalyser: AnalyserNode;
   private readonly paths = new Map<string, RemotePath>();
   private disposed = false;
-  private outputSilenced = false;
+  private readonly outputDevice: VoiceOutputDevice;
+  private masterMuted = false;
 
   constructor(
     context: AudioContext,
     masterVolume: number,
     private readonly onPlaybackBlocked?: () => void,
+    onOutputDeviceState?: (state: VoiceSinkState) => void,
   ) {
     this.context = context;
     this.master = context.createGain();
@@ -100,6 +108,10 @@ export class VoiceAudioGraph {
     configureVoiceCompressor(this.compressor);
     this.outputGate = context.createGain();
     this.outputAnalyser = makeAnalyser(context);
+    this.outputDevice = new VoiceOutputDevice(context, (state) => {
+      this.syncOutputGate();
+      onOutputDeviceState?.(state);
+    });
     this.setMasterVolume(masterVolume, true);
     this.master.connect(this.compressor);
     this.compressor.connect(this.outputGate);
@@ -212,10 +224,19 @@ export class VoiceAudioGraph {
 
   setMasterVolume(volume: number, immediate = false): void {
     const value = volumeGain(volume, 100, 50);
+    this.masterMuted = value === 0;
     setVoiceGain(this.master.gain, value, this.context.currentTime, immediate);
+    this.syncOutputGate(immediate);
+  }
+
+  setOutputDevice(deviceId: string): Promise<void> {
+    return this.outputDevice.select(deviceId);
+  }
+
+  private syncOutputGate(immediate = false): void {
     setVoiceGain(
       this.outputGate.gain,
-      value === 0 || this.outputSilenced ? 0 : 1,
+      this.masterMuted || !this.outputDevice.audible ? 0 : 1,
       this.context.currentTime,
       immediate,
     );
@@ -223,8 +244,8 @@ export class VoiceAudioGraph {
 
   /** End audible output synchronously, even if RTC cleanup is still pending. */
   silenceOutput(): void {
-    this.outputSilenced = true;
-    setVoiceGain(this.outputGate.gain, 0, this.context.currentTime, true);
+    this.outputDevice.stop();
+    this.syncOutputGate(true);
   }
 
   readLevels(): { tracks: Map<string, number>; overloaded: boolean } {

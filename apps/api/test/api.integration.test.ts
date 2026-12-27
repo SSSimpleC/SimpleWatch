@@ -450,6 +450,73 @@ describe("SimpleWatch API", () => {
     expect(publish.json()).toMatchObject({ purpose: "whip" });
   });
 
+  it("requires host CSRF and a fresh revision for a separate browser WHIP grant", async () => {
+    const { roomId, roomCookie: cookie } = await createRoom();
+    const identity = built.roomService.authenticate(
+      cookieValue(cookie),
+      roomId,
+    );
+    const { revision } = built.roomService.applyCommand(identity, {
+      commandId: uuidv7(),
+      expectedRevision: 0,
+      effectiveAtServerMs: 0,
+      command: { kind: "select-live" },
+    });
+    const bootstrap = await built.app.inject({
+      method: "GET",
+      url: `/api/v1/rooms/${roomId}/bootstrap`,
+      headers: { cookie },
+    });
+    const csrf = bootstrap.json<{ csrfToken: string }>().csrfToken;
+    const grant = (version: number, token: string) =>
+      built.app.inject({
+        method: "POST",
+        url: `/api/v1/rooms/${roomId}/live/tab-credential`,
+        headers: { origin, cookie, "x-csrf-token": token },
+        payload: { revision: version },
+      });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(Response.json({ items: [] }))),
+    );
+    const denied = await grant(revision, "invalid");
+    expect(denied.statusCode).toBe(401);
+    expect(denied.json()).toMatchObject({ error: { code: "CSRF_INVALID" } });
+    expect((await grant(revision - 1, csrf)).statusCode).toBe(409);
+    const result = await grant(revision, csrf);
+    expect(result.statusCode).toBe(200);
+    expect(result.headers["cache-control"]).toBe("private, no-store");
+    const credentials = result.json<{ url: string; token: string }>();
+    expect(Object.keys(credentials).sort()).toEqual(["token", "url"]);
+    expect(new URL(credentials.url).pathname).toMatch(
+      /^\/program\/swtab-[a-f0-9]{64}\/whip$/,
+    );
+    expect(credentials.url).not.toContain(
+      built.transportService.getStablePublishPath(),
+    );
+    const obs = built.transportService.getStablePublishCredential(identity);
+    const tab = {
+      token: credentials.token,
+      path: new URL(credentials.url).pathname.split("/")[2]!,
+      action: "publish",
+      id: "test-tab",
+    };
+    await built.transportService.authorizeMedia(tab);
+    const mediaId = insertPublishedMedia("switch-from-tab", 90_000);
+    const selected = built.roomService.applyCommand(identity, {
+      commandId: uuidv7(),
+      expectedRevision: revision,
+      effectiveAtServerMs: 0,
+      command: { kind: "select-vod", mediaId },
+    });
+    expect(selected.mode).toBe("vod");
+    await expect(built.transportService.authorizeMedia(tab)).rejects.toThrow();
+    expect((await grant(selected.revision, csrf)).statusCode).toBe(403);
+    expect(built.transportService.getStablePublishCredential(identity)).toEqual(
+      obs,
+    );
+  });
+
   it("reports OBS live state from the MediaMTX control API and fails closed", async () => {
     const room = await createRoom();
     const livePath = (

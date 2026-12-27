@@ -2,6 +2,16 @@ import eslint from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
+const checkedSources = [
+  "**/*.ts",
+  "apps/web/src/main.tsx",
+  "apps/web/src/components/VoicePanel.tsx",
+  "apps/web/src/pages/RoomPage.tsx",
+  "apps/web/src/pages/AdminPage.tsx",
+  "apps/web/src/pages/SettingsPage.tsx",
+  "apps/web/src/pages/room/Live{Director,Sources}.tsx",
+];
+
 export default tseslint.config(
   {
     ignores: [
@@ -24,10 +34,10 @@ export default tseslint.config(
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked.map((config) => ({
     ...config,
-    files: ["**/*.ts", "apps/web/src/pages/RoomPage.tsx"],
+    files: checkedSources,
   })),
   {
-    files: ["**/*.ts", "apps/web/src/pages/RoomPage.tsx"],
+    files: checkedSources,
     languageOptions: {
       parserOptions: {
         projectService: true,

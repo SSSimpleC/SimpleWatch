@@ -86,7 +86,7 @@ test("public server supports upload, room admission and two-party voice", async 
     await expect
       .poll(() => roomRevision(page), { timeout: 15_000 })
       .toBeGreaterThan(revisionBeforeLive);
-    await expect(page.getByText("LIVE / 等待 OBS")).toBeVisible();
+    await expect(page.getByText("LIVE / 等待推流")).toBeVisible();
     const publishConfig = page.locator(".publish-config code");
     await expect(publishConfig).toHaveCount(2);
     await expect(publishConfig.first()).toHaveText(

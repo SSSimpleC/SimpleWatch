@@ -22,6 +22,9 @@ export function normalizeVoiceSettings(settings: VoiceSettings): VoiceSettings {
     participantVolumes,
     microphoneGain: volumeGain(settings.microphoneGain, 200) * 100,
     inputDeviceId: settings.inputDeviceId,
+    ...(settings.outputDeviceId
+      ? { outputDeviceId: settings.outputDeviceId }
+      : {}),
     mode: settings.mode === "original" ? "original" : "dialogue",
   };
 }

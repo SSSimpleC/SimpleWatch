@@ -10,15 +10,18 @@ import {
   SystemAudioHelp,
   VoiceAvatar,
   VoiceDeviceSelect,
+  VoiceOutputSelect,
   VoiceModeSelect,
   VoiceSwitch,
 } from "../components/VoicePanel.js";
 import {
   getMicrophoneGain,
   isRememberableMicrophoneDevice,
+  setMicrophoneOnEntry,
   withMicrophoneGain,
 } from "../preferences.js";
 import { currentSessionGeneration } from "../session-generation.js";
+import { useRoomContinuity } from "../room-continuity.js";
 import { useSession } from "../store.js";
 import { useAudioPreferences } from "../use-audio-preferences.js";
 import "./sound-space.css";
@@ -27,6 +30,7 @@ const roomRoute = /^\/room\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export function SoundNavigation() {
   const location = useLocation();
+  const inCall = useRoomContinuity()?.away;
   const { pathname } = location;
   const entry: unknown = location.state;
   const state = typeof entry === "object" && entry !== null ? entry : {};
@@ -78,10 +82,14 @@ export function SoundNavigation() {
           连接诊断
         </Link>
       </nav>
-      <Link className="sound-navigation__back" to={returnTo ?? "/"} replace>
-        <Icon name="arrow-left" size={18} />
-        {system ? "返回系统" : room ? "返回放映室" : "返回门厅"}
-      </Link>
+      {inCall ? (
+        <span aria-hidden="true" />
+      ) : (
+        <Link className="sound-navigation__back" to={returnTo ?? "/"} replace>
+          <Icon name="arrow-left" size={18} />
+          {system ? "返回系统" : room ? "返回放映室" : "返回门厅"}
+        </Link>
+      )}
     </header>
   );
 }
@@ -113,6 +121,7 @@ export function SettingsPage() {
   const { account, setAccount, setAdminCsrf } = useSession();
   const { preferences, setPreferences, clearAudioPreferences } =
     useAudioPreferences(account?.id);
+  const call = useRoomContinuity();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [checking, setChecking] = useState(!account);
   const [connectionFailed, setConnectionFailed] = useState(false);
@@ -160,8 +169,7 @@ export function SettingsPage() {
       void navigator.mediaDevices
         .enumerateDevices()
         .then((items) => {
-          if (active)
-            setDevices(items.filter((item) => item.kind === "audioinput"));
+          if (active) setDevices(items);
         })
         .catch(() => {
           if (active) setDevices([]);
@@ -294,6 +302,14 @@ export function SettingsPage() {
                 }
               />
             </div>
+            <VoiceOutputSelect
+              id="settings-voice-output"
+              value={preferences.outputDeviceId}
+              devices={devices.filter((item) => item.kind === "audiooutput")}
+              onChange={(outputDeviceId) =>
+                setPreferences((current) => ({ ...current, outputDeviceId }))
+              }
+            />
             <ProgramDucking
               id="settings-duck-percent"
               preferences={preferences}
@@ -316,9 +332,11 @@ export function SettingsPage() {
             <VoiceDeviceSelect
               id="settings-microphone-device"
               value={preferences.inputDeviceId}
-              devices={devices}
+              devices={devices.filter((item) => item.kind === "audioinput")}
               onChange={(inputDeviceId) =>
-                setPreferences((current) => ({ ...current, inputDeviceId }))
+                call?.mixer.current
+                  ? call.mixer.current({ ...preferences, inputDeviceId })
+                  : setPreferences((current) => ({ ...current, inputDeviceId }))
               }
             />
             <div className="sound-channel__gain">
@@ -346,7 +364,9 @@ export function SettingsPage() {
               id="settings-microphone-mode"
               value={preferences.mode}
               onChange={(mode) =>
-                setPreferences((current) => ({ ...current, mode }))
+                call?.mixer.current
+                  ? call.mixer.current({ ...preferences, mode })
+                  : setPreferences((current) => ({ ...current, mode }))
               }
             />
             <VoiceSwitch
@@ -356,9 +376,20 @@ export function SettingsPage() {
                 setPreferences((current) => ({ ...current, pushToTalk }))
               }
             />
+            <VoiceSwitch
+              label={
+                preferences.pushToTalk ? "下次进房自动待命" : "下次进房自动开麦"
+              }
+              checked={preferences.microphoneOnEntry}
+              onChange={(enabled) => {
+                if (call?.entry.current) return call.entry.current(enabled);
+                if (account && account.id === useSession.getState().account?.id)
+                  setMicrophoneOnEntry(account.id, enabled);
+              }}
+            />
             {preferences.pushToTalk && (
               <p className="sound-note sound-note--armed">
-                进房后手动启用。待命时仍在采集，失焦或切到后台即关闭。
+                待命时仍在采集。切换窗口会松开发言键，保持待命。
               </p>
             )}
           </section>

@@ -18,8 +18,9 @@ import time
 BASELINE = Path("/opt/simplewatch/releases/20260801-120900-crossmount-86930ec")
 PLAYER_PAIR = Path("/opt/simplewatch/releases/20261023-player-961e5f022858/ops/compose.player.json")
 VOICE_PAIR = Path("/opt/simplewatch/releases/20261029-voice-f6f70839b872/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261227-prism-0b7d2c847622/ops/compose.player.json")
-OLD_IMAGE = "sha256:cc0d0c76803de93286cc65c6058c1ca247ebedd88624c06d71cd8a3cd6a21214"
+PRISM_PAIR = Path("/opt/simplewatch/releases/20261227-prism-0b7d2c847622/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261227-prism-44f0bae6811d/ops/compose.player.json")
+OLD_IMAGE = "sha256:5b7fdc506aa58012f2ff752ce3fb28c4dd3247ff43e16f7dd6ef797b357d5103"
 release = Path(sys.argv[1]).resolve()
 if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261227-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
@@ -118,7 +119,15 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server"), "-f", str(BASELINE / "infra/compose/compose.server-ip.yaml"), "-f", str(PLAYER_PAIR), "-f", str(VOICE_PAIR), "-f", str(PREVIOUS_PAIR)]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, PREVIOUS_PAIR]
+compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
+for layer in layers:
+    compose.extend(["-f", str(layer)])
+for service in ("app", "worker"):
+    configured = run("docker", "inspect", f"simplewatch-server-{service}-1", "--format",
+                     '{{index .Config.Labels "com.docker.compose.project.config_files"}}').strip()
+    if configured.split(",") != [str(layer) for layer in layers]:
+        raise RuntimeError(f"Unexpected running Compose layers: {service}")
 override = ops / "compose.player.json"
 save(override.name, {"services": {"app": {"image": image}, "worker": {"image": image}}})
 candidate = compose + ["-f", str(override)]

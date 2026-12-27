@@ -1,3 +1,4 @@
+import "./capture-guard.js";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./styles.css";
 import {
@@ -6,10 +7,17 @@ import {
   Suspense,
   type ComponentType,
   useLayoutEffect,
+  useState,
+  useRef,
 } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Route, Routes, useLocation } from "react-router";
 
+import {
+  RoomContinuityContext,
+  type RoomContinuity,
+} from "./room-continuity.js";
+import { useSession } from "./store.js";
 import { HomePage } from "./pages/HomePage.js";
 import { Brand, FilmLeader, Icon } from "./components/Prism.js";
 import { AdminDataBoundary } from "./admin-data.js";
@@ -87,6 +95,73 @@ function ScenePosition() {
   return null;
 }
 
+function Screens() {
+  const location = useLocation();
+  const accountId = useSession((state) => state.account?.id);
+  const memberId = useSession((state) => state.memberId);
+  const [pinned, pin] = useState<{
+    location: typeof location;
+    accountId: string;
+    memberId: string;
+  } | null>(null);
+  const beforeReturn = useRef<(() => void) | null>(null);
+  const releaseRoom = useRef<RoomContinuity["releaseRoom"]["current"]>(null);
+  const entry = useRef<RoomContinuity["entry"]["current"]>(null);
+  const mixer = useRef<RoomContinuity["mixer"]["current"]>(null);
+  const toolPage = ["/settings", "/diagnostics", "/admin"].includes(
+    location.pathname.replace(/\/$/, "").toLowerCase(),
+  );
+  const away =
+    !!pinned &&
+    pinned.accountId === accountId &&
+    pinned.memberId === memberId &&
+    toolPage;
+  useLayoutEffect(() => {
+    if (
+      pinned &&
+      !away &&
+      (pinned.location.key !== location.key ||
+        pinned.accountId !== accountId ||
+        pinned.memberId !== memberId)
+    )
+      pin(null);
+  }, [pinned, away, location.key, accountId, memberId]);
+  const retain = () => {
+    if (accountId && memberId && location.pathname.startsWith("/room/"))
+      pin({ location, accountId, memberId });
+  };
+  const tools = (
+    <>
+      <Route path="/admin" element={<AdminPage />} />
+      <Route path="/settings" element={<SettingsPage />} />
+      <Route path="/diagnostics" element={<DiagnosticsPage />} />
+    </>
+  );
+  return (
+    <RoomContinuityContext.Provider
+      value={{
+        away,
+        roomPath: away ? pinned.location.pathname : null,
+        retain,
+        drop: () => pin(null),
+        beforeReturn,
+        releaseRoom,
+        entry,
+        mixer,
+      }}
+    >
+      {(!toolPage || away) && (
+        <Routes location={away ? pinned.location : location}>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/join/:inviteToken" element={<HomePage />} />
+          <Route path="/room/:roomId" element={<RoomPage />} />
+        </Routes>
+      )}
+      {toolPage && <Routes>{tools}</Routes>}
+    </RoomContinuityContext.Provider>
+  );
+}
+
 createRoot(document.querySelector("#root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
@@ -95,14 +170,7 @@ createRoot(document.querySelector("#root")!).render(
         <ScenePosition />
         <SessionLifecycleBoundary />
         <ConfirmationLayer />
-        <Routes>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/join/:inviteToken" element={<HomePage />} />
-          <Route path="/admin" element={<AdminPage />} />
-          <Route path="/room/:roomId" element={<RoomPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/diagnostics" element={<DiagnosticsPage />} />
-        </Routes>
+        <Screens />
       </BrowserRouter>
     </QueryClientProvider>
   </StrictMode>,

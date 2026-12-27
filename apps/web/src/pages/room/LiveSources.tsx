@@ -1,0 +1,235 @@
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { LiveStatus } from "../../api.js";
+import { privateTabMarked } from "../../capture-guard.js";
+import { Icon } from "../../components/Prism.js";
+import {
+  LiveTabPublisher,
+  supportsLiveTabPublisher,
+  type LiveTabPublisherState,
+} from "../../live-tab-publisher.js";
+import { serializeMacScenes } from "../../obs-mac-scenes.js";
+import { SESSION_RELEASE_EVENT } from "../../session-lifecycle.js";
+import "./live-sources.css";
+
+type SourceProps = {
+  revision: number;
+  authorize: (signal: AbortSignal) => Promise<{ url: string; token: string }>;
+  publisher: RefObject<{ stop(): void } | null>;
+  eligible: boolean;
+  onSharing: (active: boolean) => void;
+  sourceType: LiveStatus["sourceType"];
+  sourceState: LiveStatus["state"] | undefined;
+};
+
+export function LiveSources({
+  revision,
+  authorize,
+  publisher,
+  eligible,
+  onSharing,
+  sourceState,
+  sourceType,
+}: SourceProps) {
+  const [phase, setPhase] = useState<LiveTabPublisherState>("stopped");
+  const [failure, setFailure] = useState("");
+  const released = useRef(false);
+  const supported = privateTabMarked && supportsLiveTabPublisher();
+  const active =
+    phase === "selecting" || phase === "connecting" || phase === "live";
+  const ready = eligible && sourceState === "offline" && !sourceType;
+
+  useLayoutEffect(() => {
+    if (sourceType === "obs" && publisher.current) {
+      publisher.current.stop();
+      setFailure("检测到 OBS 推流，标签页共享已停止。");
+    }
+  }, [publisher, sourceType]);
+
+  useLayoutEffect(() => {
+    released.current = false;
+    const release = () => {
+      released.current = true;
+      publisher.current?.stop();
+    };
+    window.addEventListener("pagehide", release);
+    window.addEventListener(SESSION_RELEASE_EVENT, release);
+    return () => {
+      window.removeEventListener("pagehide", release);
+      window.removeEventListener(SESSION_RELEASE_EVENT, release);
+      release();
+    };
+  }, [publisher, revision, eligible]);
+
+  function start() {
+    if (!ready || !supported || released.current || publisher.current) return;
+    setFailure("");
+    const owner = new LiveTabPublisher(authorize, (state, message) => {
+      if (publisher.current !== owner) return;
+      if (state === "failed" || state === "stopped") publisher.current = null;
+      onSharing(state !== "failed" && state !== "stopped");
+      setPhase(state);
+      setFailure(message ?? "");
+    });
+    publisher.current = owner;
+    void owner.start();
+  }
+
+  const note =
+    phase === "selecting"
+      ? "选择节目标签页，勾选「共享标签页音频」。"
+      : phase === "connecting"
+        ? "正在连接直播服务…"
+        : phase === "live"
+          ? "只在共享所选标签页。通话仍在房间内。"
+          : sourceState === "online" || sourceType === "obs"
+            ? "已有推流。切换来源前请先停止当前推流。"
+            : !supported
+              ? "共享标签页需使用桌面版 Edge 或 Chrome，也可以用 OBS。"
+              : !eligible
+                ? "正在确认房间连接…"
+                : sourceState !== "offline"
+                  ? "正在确认直播信号…"
+                  : "选择另一个节目标签页并共享音频，通话声不会混入。";
+
+  return (
+    <section className="publish-config relay-source" aria-label="直播来源">
+      <header className="room-section-heading">
+        <h2>
+          <Icon name="monitor" size={21} />
+          网页直播
+        </h2>
+        {active ? (
+          <button
+            className="room-light-action relay-share relay-stop"
+            type="button"
+            onClick={() => publisher.current?.stop()}
+          >
+            <Icon name="x" size={17} />
+            停止共享
+          </button>
+        ) : (
+          supported && (
+            <button
+              className="room-light-action relay-share"
+              type="button"
+              onClick={start}
+              disabled={!ready}
+            >
+              <Icon name="monitor" size={17} />
+              共享节目标签页
+            </button>
+          )
+        )}
+      </header>
+      <p className="relay-note" role="status">
+        {note}
+      </p>
+      {failure && (
+        <p className="room-error-line" role="alert">
+          {failure}
+        </p>
+      )}
+      <IsolationGuide />
+    </section>
+  );
+}
+
+function macTemplate() {
+  // The download is a fresh, muted collection. No local capture configuration,
+  // WHIP URL or microphone source ever enters the file.
+  const safari =
+    /Safari\//.test(navigator.userAgent) &&
+    !/Chrom(?:e|ium)\/|Edg\/|CriOS\//.test(navigator.userAgent);
+  const blob = new Blob(
+    [serializeMacScenes({ voiceApp: safari ? "safari" : "edge" })],
+    { type: "application/json" },
+  );
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.download = "SimpleWatch-OBS-macOS.json";
+  link.href = url;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+}
+
+function IsolationGuide() {
+  const [mac, chooseMac] = useState(
+    () =>
+      typeof navigator !== "undefined" && !/Windows/i.test(navigator.userAgent),
+  );
+  return (
+    <details className="relay-guide">
+      <summary>
+        OBS 防回声设置 <Icon name="chevron-down" size={17} />
+      </summary>
+      <div className="relay-route">
+        <span>
+          <Icon name="film" size={18} />
+          节目声
+        </span>
+        <Icon name="chevron-right" size={16} />
+        <strong>OBS 推流</strong>
+        <span>
+          <Icon name="headphones" size={18} />
+          通话声
+        </span>
+        <Icon name="chevron-right" size={16} />
+        <strong>仅本机收听</strong>
+      </div>
+      <div role="group" className="relay-options" aria-label="OBS 运行系统">
+        <button
+          type="button"
+          aria-pressed={mac}
+          onClick={() => chooseMac(true)}
+        >
+          macOS
+        </button>
+        <button
+          type="button"
+          aria-pressed={!mac}
+          onClick={() => chooseMac(false)}
+        >
+          Windows
+        </button>
+      </div>
+      {mac ? (
+        <>
+          <ol>
+            <li>
+              用独立播放器打开节目，如 IINA 或 VLC。不要用通话的浏览器播放。
+            </li>
+            <li>
+              在 OBS
+              的「场景集合」中导入下方文件，切到对应播放器的放映场景。为「整屏画面」选显示器，保持该声源静音。
+            </li>
+            <li>
+              检查「节目声」指向播放器，只取消这一路的静音。关闭全局桌面音频和麦克风，不开启监听。
+            </li>
+          </ol>
+          <button
+            className="room-light-action relay-download"
+            type="button"
+            onClick={macTemplate}
+          >
+            <Icon name="download" size={18} />
+            下载 Mac 场景集合
+          </button>
+        </>
+      ) : (
+        <ol>
+          <li>
+            用独立播放器打开节目，通话留在 Edge。不要采集同一浏览器的全部声音。
+          </li>
+          <li>
+            在 OBS 中关闭桌面音频和麦克风。保留画面，关闭画面源自带的音频采集。
+          </li>
+          <li>添加「应用程序音频采集」，只选播放器进程，不开启监听。</li>
+        </ol>
+      )}
+      <p className="relay-check">
+        <Icon name="waveform" size={20} />
+        暂停节目，让朋友说话。OBS 节目电平应保持不动；恢复播放后才应跳动。
+      </p>
+    </details>
+  );
+}

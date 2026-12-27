@@ -190,6 +190,7 @@ export const roomMemberSchema = z.object({
 
 export const liveStatusSchema = z.object({
   state: z.enum(["offline", "online", "unknown"]),
+  sourceType: z.enum(["obs", "tab"]).optional(),
   hasVideo: z.boolean(),
   hasAudio: z.boolean(),
   videoTrackCount: z.number().int().nonnegative(),

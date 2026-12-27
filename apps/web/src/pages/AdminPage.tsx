@@ -16,6 +16,7 @@ import {
   type ActiveRoomSummary,
   type MediaItem,
 } from "../api.js";
+import { useRoomContinuity } from "../room-continuity.js";
 import { useSession } from "../store.js";
 import { logoutAccount } from "../session-lifecycle.js";
 import { currentSessionGeneration } from "../session-generation.js";
@@ -52,12 +53,23 @@ export function AdminPage() {
   const [mediaPending, setMediaPending] = useState<string | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<string[]>([]);
   const upload = useStudioUpload();
+  const call = useRoomContinuity();
   const uploadProgress = upload.progress;
   const authorizing = uploadProgress?.state === "authorizing";
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
   const view = adminViewFromSearch(location.search);
+  useLayoutEffect(() => {
+    if (!call?.roomPath) return;
+    const destination = call.roomPath;
+    call.beforeReturn.current = () => {
+      void upload.beforeLeaving("返回放映室", () => navigate(destination));
+    };
+    return () => {
+      call.beforeReturn.current = null;
+    };
+  }, [call, upload, navigate]);
   const { confirming, confirmHostAction } = useHostConfirmation(view);
   const isAdmin = account?.role === "host" && Boolean(adminCsrf);
   const uploadBusy = upload.uploading || upload.departing;
@@ -235,6 +247,10 @@ export function AdminPage() {
       return;
     }
     const generation = currentSessionGeneration();
+    if (call?.roomPath === "/room/" + activeRoom.data.id) {
+      void navigate(call.roomPath);
+      return;
+    }
     setRoomAction("enter");
     try {
       const result = await api<{
@@ -285,6 +301,7 @@ export function AdminPage() {
           return;
         }
         try {
+          call?.releaseRoom.current?.(room.id);
           // A new room can replace the one shown while the dialog is open.
           // Scope closure to the confirmed ID, not to whichever room exists now.
           await api(`/api/v1/rooms/${room.id}`, {
@@ -477,7 +494,14 @@ export function AdminPage() {
 
   const room = activeRoom.data;
   // The API retains the previous VOD selection while a live source is on air.
-  const roomTitle = room?.mode === "live" ? "OBS 直播" : room?.content?.title;
+  const roomTitle =
+    room?.mode === "live"
+      ? room.live.sourceType === "tab"
+        ? "标签页直播"
+        : room.live.sourceType === "obs"
+          ? "OBS 直播"
+          : "实时直播"
+      : room?.content?.title;
   const mediaItems = media.data ?? [];
   const sourceKnown = Array.isArray(cache.data) && !cache.error && !media.error;
   const replicaByMedia = new Map(

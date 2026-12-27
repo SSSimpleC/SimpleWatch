@@ -24,9 +24,11 @@ const rtc = new RoomServiceClient(
   "local-voice-gate-secret-not-production-32-bytes",
 );
 
+type Mode = "dialogue" | "original";
+
 interface Observations {
   documentId: string;
-  requests: string[];
+  requests: Array<{ input: string; mode: Mode }>;
   tracks: MediaStreamTrack[];
   contexts: AudioContext[];
   fixtureContexts: AudioContext[];
@@ -50,6 +52,10 @@ async function client(browser: Browser, username: Client["username"]) {
     baseURL: origin,
     ignoreHTTPSErrors: true,
   });
+  // Chromium's fake UI accepts getUserMedia without granting a persistent
+  // permission ("prompt" both before and after capture). Simulate the user's
+  // previous grant on this ephemeral origin, never on their browser profile.
+  await context.grantPermissions(["microphone"], { origin });
   await context.addInitScript(
     ({ first, second }) => {
       const state: Observations = {
@@ -127,7 +133,17 @@ async function client(browser: Browser, username: Client["username"]) {
         if (!input) throw new Error("Unexpected non-fixture input device");
         const nativeAudio = { ...audio };
         delete nativeAudio.deviceId;
-        state.requests.push(id);
+        const dialogue = audio.echoCancellation;
+        if (
+          typeof dialogue !== "boolean" ||
+          audio.noiseSuppression !== dialogue ||
+          audio.autoGainControl !== dialogue
+        )
+          throw new Error("Unexpected microphone processing constraints");
+        state.requests.push({
+          input: id,
+          mode: dialogue ? "dialogue" : "original",
+        });
         const fake = await nativeCapture({
           audio: nativeAudio,
           video: false,
@@ -196,7 +212,11 @@ async function resources(page: Page) {
     return {
       documentId: state.documentId,
       calls: state.requests.length,
-      lastInput: state.requests.at(-1) ?? null,
+      lastRequest: state.requests.at(-1) ?? null,
+      sendingTrackId:
+        state.tracks.find(
+          (track) => track.readyState === "live" && track.enabled,
+        )?.id ?? null,
       liveTracks: state.tracks.filter((track) => track.readyState === "live")
         .length,
       endedTracks: state.tracks.filter((track) => track.readyState === "ended")
@@ -243,23 +263,27 @@ async function voiceJoined(
   current: Client,
   roomId: string,
   expectedCalls: number,
+  restoreMode?: Mode,
 ) {
   await expect(current.page).toHaveURL(`${origin}/room/${roomId}`);
   const panel = current.page.locator(".voice-panel__desktop");
   await expect(
     panel.getByText("已加入语音频道", { exact: true }),
   ).toBeVisible();
-  await expect(
-    panel.getByText("麦克风关闭 · 未采集", { exact: true }),
-  ).toBeVisible();
+  if (restoreMode)
+    await microphoneLive(current, inputB, restoreMode, expectedCalls);
+  else
+    await expect(
+      panel.getByText("麦克风关闭 · 未采集", { exact: true }),
+    ).toBeVisible();
   await expect
     .poll(async () => (await resources(current.page)).activeContexts)
     .toBe(1);
   const state = await resources(current.page);
   expect(state.documentId).toBe(current.documentId);
   expect(state.calls).toBe(expectedCalls);
-  expect(state.liveTracks).toBe(0);
-  expect(state.activeFixtureContexts).toBe(0);
+  expect(state.liveTracks).toBe(restoreMode ? 1 : 0);
+  expect(state.activeFixtureContexts).toBe(restoreMode ? 1 : 0);
   expect(state.allBridgesSilent).toBe(true);
 }
 
@@ -348,25 +372,97 @@ async function receivedAudio(listener: Client, speaker: Client) {
   return evidence;
 }
 
-async function openMicrophone(
+async function microphoneLive(
   current: Client,
   input: string,
+  mode: Mode,
   expectedCalls: number,
 ) {
-  await current.page
-    .getByRole("button", { name: "打开麦克风", exact: true })
-    .click();
+  // Reconfiguration can leave the previous button visible briefly. Require
+  // exactly one new request and the old raw track's release as well.
+  await expect
+    .poll(() => resources(current.page))
+    .toMatchObject({
+      calls: expectedCalls,
+      endedTracks: expectedCalls - 1,
+      liveTracks: 1,
+      activeContexts: 1,
+      activeFixtureContexts: 1,
+      lastRequest: { input, mode },
+      sendingTrackId: expect.any(String),
+    });
   await expect(
     current.page.getByRole("button", { name: "关闭麦克风", exact: true }),
   ).toBeVisible();
+}
+
+async function closeMicrophone(
+  current: Client,
+  listener: Client,
+  expectedCalls: number,
+) {
+  await current.page
+    .getByRole("button", { name: "关闭麦克风", exact: true })
+    .click();
   await expect
-    .poll(async () => (await resources(current.page)).activeContexts)
-    .toBe(1);
-  const state = await resources(current.page);
-  expect(state.calls).toBe(expectedCalls);
-  expect(state.liveTracks).toBe(1);
-  expect(state.activeFixtureContexts).toBe(1);
-  expect(state.lastInput).toBe(input);
+    .poll(() => resources(current.page))
+    .toMatchObject({
+      calls: expectedCalls,
+      liveTracks: 0,
+      endedTracks: expectedCalls,
+      activeFixtureContexts: 0,
+    });
+  await expect(
+    listener.page.locator('audio[data-simplewatch-voice="playout-bridge"]'),
+  ).toHaveCount(0);
+}
+
+async function backgroundAudio(
+  speaker: Client,
+  listener: Client,
+  beforeBytes: number,
+) {
+  const { sendingTrackId, calls } = await resources(speaker.page);
+  expect(sendingTrackId).not.toBeNull();
+  const sameTrack = async () => {
+    expect(await resources(speaker.page)).toMatchObject({
+      calls,
+      liveTracks: 1,
+      sendingTrackId,
+      activeFixtureContexts: 1,
+    });
+  };
+  // Simulate browser lifecycle notifications, not an OS-level app suspension.
+  // Keep the listener visible and verify real decoded samples while hidden.
+  await speaker.page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await sameTrack();
+  await speaker.page.evaluate(() => {
+    Object.defineProperties(document, {
+      visibilityState: { configurable: true, value: "hidden" },
+      hidden: { configurable: true, value: true },
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  let hidden: Awaited<ReturnType<typeof receivedAudio>>;
+  try {
+    hidden = await receivedAudio(listener, speaker);
+    expect(hidden.receivedBytes).toBeGreaterThan(beforeBytes);
+    await sameTrack();
+  } finally {
+    await speaker.page.evaluate(() => {
+      Reflect.deleteProperty(document, "visibilityState");
+      Reflect.deleteProperty(document, "hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+  }
+  expect(await speaker.page.evaluate(() => document.visibilityState)).toBe(
+    "visible",
+  );
+  const resumed = await receivedAudio(listener, speaker);
+  expect(resumed.receivedBytes).toBeGreaterThan(hidden.receivedBytes);
+  await sameTrack();
+  return { sendingTrackId, hidden, resumed };
 }
 
 async function released(current: Client, expectedCalls: number) {
@@ -429,7 +525,180 @@ async function cleanup(clients: Client[], roomId?: string) {
   return failures;
 }
 
-test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs explicitly and release every owned resource", async ({
+test("room continuity keeps both original microphones across tools, isolates PTT and stops before admin close", async ({
+  browser,
+}, testInfo) => {
+  const host = await client(browser, "Host");
+  const viewer = await client(browser, "Simple");
+  const clients = [host, viewer];
+  const bar = (page: Page) =>
+    page.getByRole("complementary", { name: "后台放映室" });
+  const evidence: unknown[] = [];
+  let roomId: string | undefined;
+  let failures: unknown[] = [];
+  try {
+    await login(host);
+    await host.page.getByRole("button", { name: /开启放映室/ }).click();
+    await host.page
+      .getByRole("button", { name: "进入主持房间", exact: true })
+      .click();
+    await expect(host.page).toHaveURL(/\/room\//);
+    roomId = new URL(host.page.url()).pathname.split("/").at(-1);
+    if (!roomId) throw new Error("Missing fixture room id");
+    await login(viewer);
+    for (const current of clients) {
+      await voiceJoined(current, roomId, 0);
+      await current.page
+        .getByRole("button", { name: "打开麦克风", exact: true })
+        .click();
+      await microphoneLive(current, inputA, "dialogue", 1);
+    }
+    for (const speaker of clients) {
+      const { page } = speaker;
+      const listener = speaker === host ? viewer : host;
+      const original = await resources(page);
+      const initial = await receivedAudio(listener, speaker);
+      let bytes = initial.receivedBytes;
+      const verify = async (path: string) => {
+        await expect(page).toHaveURL(origin + path);
+        if (path.startsWith("/room/")) {
+          await expect(bar(page)).toHaveCount(0);
+          await expect(
+            page.getByRole("button", { name: "关闭麦克风", exact: true }),
+          ).toBeVisible();
+        } else {
+          await expect(
+            bar(page).getByRole("button", { name: "麦开 · 关麦" }),
+          ).toBeVisible();
+          await expect(page.locator(".room-shell")).toBeHidden();
+        }
+        const audio = await receivedAudio(listener, speaker);
+        expect(audio.receivedBytes).toBeGreaterThan(bytes);
+        bytes = audio.receivedBytes;
+        expect(await resources(page)).toMatchObject({
+          documentId: original.documentId,
+          calls: 1,
+          liveTracks: 1,
+          sendingTrackId: original.sendingTrackId,
+          activeFixtureContexts: 1,
+        });
+        evidence.push({ speaker: speaker.username, path, audio });
+      };
+      await page.getByRole("link", { name: "设置", exact: true }).click();
+      await verify("/settings");
+      await page.getByRole("link", { name: "连接诊断", exact: true }).click();
+      await verify("/diagnostics");
+      await bar(page).getByRole("button", { name: "回房间" }).click();
+      await verify("/room/" + roomId);
+    }
+
+    // Positive control: the exact same body shortcut must transmit in-room.
+    const page = viewer.page;
+    const panel = page.locator(".voice-panel__desktop");
+    await panel.getByText("声音与设备选项", { exact: true }).click();
+    await panel.getByText("使用按键说话", { exact: true }).click();
+    await page
+      .getByRole("button", { name: "启用按键说话", exact: true })
+      .click();
+    await expect(panel.getByText("按键待命 · 麦克风仍在使用")).toBeVisible();
+    const pressSpace = async () => {
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement)
+          document.activeElement.blur();
+      });
+      await page.keyboard.down("Space");
+    };
+    await pressSpace();
+    try {
+      await expect(panel.getByText("麦克风开启 · 正在发送")).toBeVisible();
+      await receivedAudio(host, viewer);
+      await page.getByRole("link", { name: "设置", exact: true }).click();
+      await expect(
+        bar(page).getByRole("button", { name: "待命 · 关麦" }),
+      ).toBeVisible();
+    } finally {
+      await page.keyboard.up("Space");
+    }
+    for (const path of ["/settings", "/diagnostics"]) {
+      if (path === "/diagnostics")
+        await page.getByRole("link", { name: "连接诊断", exact: true }).click();
+      await expect(page).toHaveURL(origin + path);
+      await pressSpace();
+      try {
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
+        await expect(
+          bar(page).getByRole("button", { name: "待命 · 关麦" }),
+        ).toBeVisible();
+        expect(await resources(page)).toMatchObject({
+          calls: 2,
+          liveTracks: 1,
+          sendingTrackId: null,
+        });
+      } finally {
+        await page.keyboard.up("Space");
+      }
+    }
+
+    // Delay the actual PATCH: a successful SFU disconnect must not mask a
+    // missing synchronous stop in the admin confirmation path.
+    await host.page
+      .getByRole("link", { name: "返回放映控制", exact: true })
+      .click();
+    await expect(
+      bar(host.page).getByRole("button", { name: "麦开 · 关麦" }),
+    ).toBeVisible();
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let requested = false;
+    await host.page.route(origin + "/api/v1/rooms/" + roomId, async (route) => {
+      if (route.request().method() === "PATCH") {
+        requested = true;
+        await gate;
+      }
+      await route.continue();
+    });
+    try {
+      await host.page
+        .getByRole("button", { name: "强制关闭房间", exact: true })
+        .click();
+      await host.page
+        .getByRole("dialog")
+        .getByRole("button", { name: "关闭放映室", exact: true })
+        .click();
+      await expect.poll(() => requested).toBe(true);
+      await released(host, 1);
+      expect((await resources(page)).liveTracks).toBe(1);
+    } finally {
+      resume();
+    }
+    await expect(bar(host.page)).toHaveCount(0);
+    await expect(bar(page)).toHaveCount(0);
+    await expect(page).toHaveURL(origin + "/diagnostics");
+    await released(viewer, 2);
+    const closed = roomId;
+    await expect.poll(async () => (await participants(closed)).length).toBe(0);
+    roomId = undefined;
+  } finally {
+    failures = await cleanup(clients, roomId);
+    await testInfo.attach("room-continuity-audio", {
+      body: JSON.stringify(evidence),
+      contentType: "application/json",
+    });
+  }
+  if (failures.length)
+    throw new AggregateError(failures, "Room continuity cleanup failed");
+});
+
+test("twenty distinct room lifecycles remember explicit microphone choices and release every owned resource", async ({
   browser,
 }, testInfo) => {
   test.setTimeout(20 * 45_000 + 90_000);
@@ -437,6 +706,14 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
   const viewer: Client = await client(browser, "Simple");
   const clients = [host, viewer];
   const calls = new Map<Client, number>(clients.map((current) => [current, 0]));
+  const modes = new Map<Client, Mode>(
+    clients.map((current) => [current, "dialogue"]),
+  );
+  const nextCall = (current: Client) => {
+    const value = calls.get(current)! + 1;
+    calls.set(current, value);
+    return value;
+  };
   const rooms = new Set<string>();
   const observations: unknown[] = [];
   let roomId: string | undefined;
@@ -444,7 +721,7 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
   try {
     await login(host);
     for (let cycle = 0; cycle < 20; cycle += 1) {
-      await test.step(`room ${cycle + 1}: receive-only → input A → input B → mute → leave`, async () => {
+      await test.step(`room ${cycle + 1}: verify saved choice → input A → input B → mode → mute → reopen → leave live`, async () => {
         await expect(
           host.page.getByRole("button", { name: /开启放映室/ }),
         ).toBeVisible();
@@ -459,61 +736,68 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
         expect(rooms.has(roomId)).toBe(false);
         rooms.add(roomId);
         if (cycle === 0) await login(viewer);
-        for (const current of clients)
-          await voiceJoined(current, createdRoom, calls.get(current)!);
+        const speaker = cycle % 2 === 0 ? host : viewer;
+        const listener = speaker === host ? viewer : host;
+        // Both accounts start off. Thereafter the previous speaker alone left
+        // live. The other user either never opened, or explicitly closed.
+        await voiceJoined(speaker, createdRoom, calls.get(speaker)!);
+        await voiceJoined(
+          listener,
+          createdRoom,
+          cycle ? nextCall(listener) : calls.get(listener)!,
+          cycle ? modes.get(listener) : undefined,
+        );
         await expect
           .poll(async () => (await participants(createdRoom)).length)
           .toBe(2);
-        expect(
-          (await participants(createdRoom)).every(
-            (entry) => entry.tracks.length === 0,
-          ),
-        ).toBe(true);
+        await expect
+          .poll(async () =>
+            (await participants(createdRoom))
+              .map((entry) => entry.tracks.length)
+              .sort(),
+          )
+          .toEqual(cycle ? [0, 1] : [0, 0]);
+        const restored = cycle ? await receivedAudio(speaker, listener) : null;
+        if (cycle)
+          await closeMicrophone(listener, speaker, calls.get(listener)!);
 
-        const speaker = cycle % 2 === 0 ? host : viewer;
-        const listener = speaker === host ? viewer : host;
+        const mode = modes.get(speaker)!;
         const panel = speaker.page.locator(".voice-panel__desktop");
         await panel.getByText("声音与设备选项", { exact: true }).click();
         await panel
           .getByLabel("输入设备", { exact: true })
           .selectOption(inputA);
-        calls.set(speaker, calls.get(speaker)! + 1);
-        await openMicrophone(speaker, inputA, calls.get(speaker)!);
+        await speaker.page
+          .getByRole("button", { name: "打开麦克风", exact: true })
+          .click();
+        await microphoneLive(speaker, inputA, mode, nextCall(speaker));
         const first = await receivedAudio(listener, speaker);
+        const background =
+          cycle < 2
+            ? await backgroundAudio(speaker, listener, first.receivedBytes)
+            : null;
 
-        // A selected-device change must close the previous raw track and must
-        // not issue another permission/capture request until a fresh gesture.
+        // Explicit input and processing changes each replace the old track
+        // once without a second click on the microphone switch.
         await panel
           .getByLabel("输入设备", { exact: true })
           .selectOption(inputB);
-        await expect(
-          speaker.page.getByRole("button", { name: "打开麦克风", exact: true }),
-        ).toBeVisible();
-        await expect
-          .poll(async () => (await resources(speaker.page)).liveTracks)
-          .toBe(0);
-        expect((await resources(speaker.page)).calls).toBe(calls.get(speaker));
-        expect((await resources(speaker.page)).endedTracks).toBe(
-          calls.get(speaker),
-        );
-        calls.set(speaker, calls.get(speaker)! + 1);
-        await openMicrophone(speaker, inputB, calls.get(speaker)!);
+        await microphoneLive(speaker, inputB, mode, nextCall(speaker));
         const second = await receivedAudio(listener, speaker);
 
-        await speaker.page
-          .getByRole("button", { name: "关闭麦克风", exact: true })
-          .click();
-        await expect
-          .poll(async () => (await resources(speaker.page)).liveTracks)
-          .toBe(0);
-        await expect(
-          listener.page.locator(
-            'audio[data-simplewatch-voice="playout-bridge"]',
-          ),
-        ).toHaveCount(0);
-        calls.set(speaker, calls.get(speaker)! + 1);
-        await openMicrophone(speaker, inputB, calls.get(speaker)!);
+        const nextMode = mode === "dialogue" ? "original" : "dialogue";
+        await panel
+          .getByLabel("麦克风处理模式", { exact: true })
+          .selectOption(nextMode);
+        modes.set(speaker, nextMode);
+        await microphoneLive(speaker, inputB, nextMode, nextCall(speaker));
         const third = await receivedAudio(listener, speaker);
+        await closeMicrophone(speaker, listener, calls.get(speaker)!);
+        await speaker.page
+          .getByRole("button", { name: "打开麦克风", exact: true })
+          .click();
+        await microphoneLive(speaker, inputB, nextMode, nextCall(speaker));
+        const fourth = await receivedAudio(listener, speaker);
         expect((await resources(listener.page)).calls).toBe(
           calls.get(listener),
         );
@@ -537,7 +821,11 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
         observations.push({
           cycle: cycle + 1,
           speaker: speaker.username,
-          audio: [first, second, third],
+          mode,
+          nextMode,
+          restored: restored && { username: listener.username, ...restored },
+          background,
+          audio: [first, second, third, fourth],
           resources: await Promise.all(
             clients.map((current) => resources(current.page)),
           ),
@@ -546,7 +834,10 @@ test("twenty distinct room lifecycles keep auto-join silent, switch fake inputs 
       });
     }
     expect(rooms.size).toBe(20);
-    expect([...calls.values()].reduce((sum, value) => sum + value, 0)).toBe(60);
+    // Four captures per speaking turn, plus the 19 cross-room restorations.
+    expect(calls.get(host)).toBe(50);
+    expect(calls.get(viewer)).toBe(49);
+    expect([...calls.values()].reduce((sum, value) => sum + value, 0)).toBe(99);
   } finally {
     await testInfo.attach("twenty-room-lifecycle-evidence", {
       body: JSON.stringify({

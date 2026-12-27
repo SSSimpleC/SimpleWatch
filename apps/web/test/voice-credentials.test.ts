@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  requestVoiceCredentials,
+  requestSeatCredential,
   type VoiceCredentialContext,
 } from "../src/voice-credentials.js";
 
@@ -21,6 +21,56 @@ afterEach(() => {
 });
 
 describe("voice credential lifecycle", () => {
+  it.each([7, 8])(
+    "recovers a tab grant only for the selected live revision (%i)",
+    async (revision) => {
+      let context: VoiceCredentialContext = { ...expected, csrf: "previous" };
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({ error: { code: "CSRF_INVALID" } }, { status: 401 }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            account: { id: expected.accountId, role: "host", username: "Host" },
+            memberId: expected.memberId,
+            csrfToken: "new",
+            snapshot: {
+              roomId: expected.roomId,
+              status: "active",
+              mode: "live",
+              revision,
+              hostMemberId: expected.memberId,
+            },
+          }),
+        )
+        .mockResolvedValueOnce(Response.json(credential));
+      vi.stubGlobal("fetch", fetch);
+      const result = requestSeatCredential(
+        expected,
+        new AbortController().signal,
+        () => context,
+        (b) => {
+          context = { ...context, csrf: b.csrfToken };
+        },
+        7,
+      );
+      if (revision === 7) {
+        await expect(result).resolves.toEqual(credential);
+        expect(fetch).toHaveBeenNthCalledWith(
+          3,
+          "/api/v1/rooms/room-a/live/tab-credential",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({ revision: 7 }),
+          }),
+        );
+      } else {
+        await expect(result).rejects.toMatchObject({ code: "SESSION_CHANGED" });
+        expect(fetch).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
   it("uses the latest token and only retries an explicit CSRF mismatch once", async () => {
     let context: VoiceCredentialContext = { ...expected, csrf: "old" };
     const fetch = vi
@@ -43,7 +93,7 @@ describe("voice credential lifecycle", () => {
       .mockResolvedValueOnce(Response.json(credential));
     vi.stubGlobal("fetch", fetch);
     expect(
-      await requestVoiceCredentials(
+      await requestSeatCredential(
         expected,
         new AbortController().signal,
         () => context,
@@ -67,7 +117,7 @@ describe("voice credential lifecycle", () => {
     vi.stubGlobal("fetch", fetch);
     const bootstrap = vi.fn();
     await expect(
-      requestVoiceCredentials(
+      requestSeatCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "old" }),
@@ -101,7 +151,7 @@ describe("voice credential lifecycle", () => {
       );
     vi.stubGlobal("fetch", fetch);
     await expect(
-      requestVoiceCredentials(
+      requestSeatCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "csrf" }),
@@ -121,7 +171,7 @@ describe("voice credential lifecycle", () => {
       }),
     );
     await expect(
-      requestVoiceCredentials(
+      requestSeatCredential(
         expected,
         new AbortController().signal,
         () => context,
@@ -149,7 +199,7 @@ describe("voice credential lifecycle", () => {
     );
     const accept = vi.fn();
     await expect(
-      requestVoiceCredentials(
+      requestSeatCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "csrf" }),
@@ -174,7 +224,7 @@ describe("voice credential lifecycle", () => {
           }),
       ),
     );
-    const result = requestVoiceCredentials(
+    const result = requestSeatCredential(
       expected,
       new AbortController().signal,
       () => ({ ...expected, csrf: "csrf" }),

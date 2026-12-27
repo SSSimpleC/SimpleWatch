@@ -5,7 +5,12 @@ export type VoiceMode = "dialogue" | "original";
 export interface AudioPreferences {
   programVolume: number;
   callVolume: number;
+  previousCallVolume: number;
+  previousProgramVolume: number;
   inputDeviceId: string;
+  outputDeviceId: string;
+  // Deliberate local intent, never a claim about permission or live capture.
+  microphoneOnEntry: boolean;
   pushToTalk: boolean;
   autoDuck: boolean;
   duckPercent: number;
@@ -25,13 +30,20 @@ const listeners = new Set<() => void>();
 const resetListeners = new Set<() => void>();
 const memory = new Map<string, AudioPreferences>();
 const anonymousDefaults = createDefaultAudioPreferences();
-let listeningForStorage = false;
+// A failed storage operation may leave an old "open" on disk. Do not trust it
+// again in this page until we have replaced it with a new local choice.
+const untrustedRecords = new Set<string>();
+let incompleteReset = false;
 
 export function createDefaultAudioPreferences(): AudioPreferences {
   return {
     programVolume: 100,
     callVolume: 50,
+    previousCallVolume: 50,
+    previousProgramVolume: 100,
     inputDeviceId: "",
+    outputDeviceId: "",
+    microphoneOnEntry: false,
     pushToTalk: false,
     autoDuck: false,
     duckPercent: defaultDuckPercent,
@@ -84,22 +96,50 @@ export function audioPreferencesKey(accountId: string): string | null {
   return accountPattern.test(accountId) ? `${prefix}${accountId}` : null;
 }
 
+function readStored(key: string): AudioPreferences | null {
+  if (incompleteReset || untrustedRecords.has(key)) return null;
+  try {
+    return decodeStoredPreferences(localStorage.getItem(key));
+  } catch {
+    untrustedRecords.add(key);
+    return null;
+  }
+}
+
 /** This module never searches storage for an account; identity comes from auth. */
 export function loadPreferences(accountId?: string | null): AudioPreferences {
   const key = accountId ? audioPreferencesKey(accountId) : null;
   if (!key) return anonymousDefaults;
   const cached = memory.get(key);
   if (cached) return cached;
-  let next = createDefaultAudioPreferences();
+  // Keep invalidation active in the lobby, too. EventTarget deduplicates the
+  // same listener; the cache and its listener both live for this document.
+  if (typeof window !== "undefined")
+    window.addEventListener("storage", receiveStorageChange);
   try {
     // The old shared record cannot be attributed to the current person.
     localStorage.removeItem(legacyKey);
-    next = decodeStoredPreferences(localStorage.getItem(key)) ?? next;
   } catch {
     // Private mode / blocked storage still supports this page's settings.
   }
+  const next = readStored(key) ?? createDefaultAudioPreferences();
   memory.set(key, next);
   return next;
+}
+
+/** A cached flag alone is never authority to open a real device. */
+export function recheckMicrophoneOnEntry(accountId: string): boolean {
+  const key = audioPreferencesKey(accountId);
+  if (!key) return false;
+  const cached = loadPreferences(accountId);
+  const fresh = readStored(key);
+  return (
+    cached.microphoneOnEntry &&
+    fresh?.microphoneOnEntry === true &&
+    cached.pushToTalk === fresh.pushToTalk &&
+    cached.inputDeviceId === fresh.inputDeviceId &&
+    cached.mode === fresh.mode
+  );
 }
 
 export function savePreferences(
@@ -110,30 +150,68 @@ export function savePreferences(
   if (!key) return;
   const next = validatePreferences(preferences);
   if (!next) return;
-  memory.set(key, next);
+  const previous = loadPreferences(accountId);
+  const fresh = readStored(key);
+  // Mixer callbacks may hold a snapshot from before a mute, including a
+  // different tab's mute. Changing PTT never authorizes always-on capture.
+  next.microphoneOnEntry =
+    fresh?.microphoneOnEntry === true &&
+    fresh.pushToTalk === next.pushToTalk &&
+    previous.pushToTalk === next.pushToTalk;
+  next.previousCallVolume =
+    next.callVolume || previous.callVolume || next.previousCallVolume;
+  next.previousProgramVolume =
+    next.programVolume || previous.programVolume || next.previousProgramVolume;
+  persist(key, next);
+}
+
+/** Only explicit microphone actions may create an auto-open instruction. */
+export function setMicrophoneOnEntry(
+  accountId: string,
+  enabled: boolean,
+): void {
+  const key = audioPreferencesKey(accountId);
+  if (!key) return;
+  const current = loadPreferences(accountId);
+  const fresh = readStored(key);
+  const next = {
+    ...(fresh ??
+      validatePreferences(current) ??
+      createDefaultAudioPreferences()),
+    microphoneOnEntry:
+      enabled === true &&
+      !incompleteReset &&
+      (!fresh || fresh.pushToTalk === current.pushToTalk),
+  };
+  persist(key, next);
+}
+
+function persist(key: string, next: AudioPreferences): void {
   try {
-    localStorage.removeItem(legacyKey);
     const serialized = JSON.stringify({ version: 2, preferences: next });
-    if (serialized.length <= maximumStoredLength)
-      localStorage.setItem(key, serialized);
+    if (serialized.length > maximumStoredLength)
+      throw new Error("Audio preferences too large");
+    localStorage.setItem(key, serialized);
+    untrustedRecords.delete(key);
   } catch {
-    // Keep the validated in-memory copy when persistence is unavailable.
+    untrustedRecords.add(key);
+    next.microphoneOnEntry = false;
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      /* Storage is disabled. */
+    }
   }
+  memory.set(key, next);
   notifyListeners();
 }
 
 export function subscribeAudioPreferences(listener: () => void): () => void {
   listeners.add(listener);
-  if (!listeningForStorage && typeof window !== "undefined") {
+  if (typeof window !== "undefined")
     window.addEventListener("storage", receiveStorageChange);
-    listeningForStorage = true;
-  }
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0 && listeningForStorage) {
-      window.removeEventListener("storage", receiveStorageChange);
-      listeningForStorage = false;
-    }
   };
 }
 
@@ -171,8 +249,11 @@ export function clearAudioPreferences(): void {
       if (key === legacyKey || key.startsWith(prefix))
         localStorage.removeItem(key);
     }
+    incompleteReset = false;
+    untrustedRecords.clear();
   } catch {
-    // Clearing memory remains useful if browser storage is unavailable.
+    // An inaccessible account record cannot be considered a valid opt-in.
+    incompleteReset = true;
   }
   notifyResetListeners();
   notifyListeners();
@@ -184,10 +265,12 @@ export function purgeNonAudioStorage(): void {
     for (const key of storageKeys(localStorage)) {
       if (!key.startsWith("simplewatch.")) continue;
       const accountId = key.startsWith(prefix) ? key.slice(prefix.length) : "";
-      const safe = accountPattern.test(accountId)
-        ? decodeStoredPreferences(localStorage.getItem(key))
-        : null;
+      const safe =
+        !incompleteReset && accountPattern.test(accountId)
+          ? decodeStoredPreferences(localStorage.getItem(key))
+          : null;
       if (safe) {
+        if (untrustedRecords.has(key)) safe.microphoneOnEntry = false;
         localStorage.setItem(
           key,
           JSON.stringify({ version: 2, preferences: safe }),
@@ -243,6 +326,9 @@ export function voiceMixSettings(
     },
     microphoneGain: getMicrophoneGain(preferences, activeDeviceId),
     inputDeviceId: preferences.inputDeviceId,
+    ...(preferences.outputDeviceId
+      ? { outputDeviceId: preferences.outputDeviceId }
+      : {}),
     mode: preferences.mode,
   };
 }
@@ -326,6 +412,10 @@ function decodeStoredPreferences(
     // so missing required fields and unexpected keys are still rejected.
     return validatePreferences({
       duckPercent: defaultDuckPercent,
+      microphoneOnEntry: false,
+      outputDeviceId: "",
+      previousCallVolume: 50,
+      previousProgramVolume: 100,
       ...envelope.preferences,
     });
   } catch {
@@ -339,6 +429,10 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     !hasOnlyKeys(value, [
       "programVolume",
       "callVolume",
+      "previousCallVolume",
+      "previousProgramVolume",
+      "outputDeviceId",
+      "microphoneOnEntry",
       "inputDeviceId",
       "pushToTalk",
       "autoDuck",
@@ -353,6 +447,12 @@ function validatePreferences(value: unknown): AudioPreferences | null {
   if (
     !isFiniteNumber(value.programVolume) ||
     !isFiniteNumber(value.callVolume) ||
+    !isFiniteNumber(value.previousCallVolume) ||
+    !isFiniteNumber(value.previousProgramVolume) ||
+    typeof value.microphoneOnEntry !== "boolean" ||
+    typeof value.outputDeviceId !== "string" ||
+    (value.outputDeviceId !== "" &&
+      !isRememberableMicrophoneDevice(value.outputDeviceId)) ||
     typeof value.inputDeviceId !== "string" ||
     (value.inputDeviceId !== "" && !validDeviceKey(value.inputDeviceId)) ||
     typeof value.pushToTalk !== "boolean" ||
@@ -381,7 +481,11 @@ function validatePreferences(value: unknown): AudioPreferences | null {
   return {
     programVolume: clamp(value.programVolume, 100),
     callVolume: clamp(value.callVolume, 100),
+    previousCallVolume: clamp(value.previousCallVolume, 100) || 50,
+    previousProgramVolume: clamp(value.previousProgramVolume, 100) || 100,
     inputDeviceId: value.inputDeviceId,
+    outputDeviceId: value.outputDeviceId,
+    microphoneOnEntry: value.microphoneOnEntry,
     pushToTalk: value.pushToTalk,
     autoDuck: value.autoDuck,
     duckPercent: clamp(value.duckPercent, 100),

@@ -1,3 +1,5 @@
+import type { VoiceSinkState } from "./audio-graph.js";
+
 export type VoiceMode = "dialogue" | "original";
 
 export interface VoiceSettings {
@@ -5,6 +7,7 @@ export interface VoiceSettings {
   participantVolumes: Readonly<Record<string, number>>;
   microphoneGain: number;
   inputDeviceId: string;
+  outputDeviceId?: string;
   mode: VoiceMode;
 }
 
@@ -48,6 +51,7 @@ export interface VoiceParticipantState {
 
 export interface VoiceSessionState {
   connection: VoiceConnectionState;
+  sink?: VoiceSinkState;
   output: VoiceOutputState;
   microphone: VoiceMicrophoneState;
   participants: readonly VoiceParticipantState[];

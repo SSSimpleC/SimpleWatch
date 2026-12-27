@@ -7,6 +7,10 @@ import {
   withMicrophoneGain,
   type AudioPreferences,
 } from "../preferences.js";
+import {
+  supportsVoiceOutputSelection,
+  type VoiceSinkState,
+} from "../voice/output-device.js";
 import "./voice-panel.css";
 
 export interface VoicePanelParticipant {
@@ -36,6 +40,11 @@ export interface VoicePanelProps {
   output: "awaiting-gesture" | "running" | "interrupted" | "failed";
   microphone: "off" | "requesting" | "armed" | "transmitting" | "error";
   inputDevices: readonly { deviceId: string; label: string }[];
+  outputDevices: readonly { deviceId: string; label: string }[];
+  sink: VoiceSinkState;
+  onRetryOutput(this: void): void;
+  onEntryChange(this: void, enabled: boolean): void;
+  restoreBlocked: boolean;
   effectiveInputDeviceId?: string;
   microphoneLevel?: number;
   microphoneOverloaded?: boolean;
@@ -129,13 +138,20 @@ export function VoicePanel(props: VoicePanelProps) {
   const opener = useRef<HTMLButtonElement>(null);
   const drag = useRef<{ y: number; pointerId: number } | null>(null);
   const lastVolumes = useRef(new Map<string, number>());
-  const lastMasterVolume = useRef(50);
   const { preferences, microphone, connection } = props;
   const capturing = microphone === "armed" || microphone === "transmitting";
   const microphoneDisabled =
-    (!capturing && connection !== "connected") || microphone === "requesting";
+    !capturing && connection !== "connected" && microphone !== "requesting";
+  // If a concrete device is explicitly selected and still enumerated we can
+  // restore its fader before capture. Never apply it to a different live mic.
   const gainDeviceId =
-    props.effectiveInputDeviceId ?? preferences.inputDeviceId;
+    props.effectiveInputDeviceId ||
+    (!capturing &&
+    props.inputDevices.some(
+      (device) => device.deviceId === preferences.inputDeviceId,
+    )
+      ? preferences.inputDeviceId
+      : "");
   const gainDeviceKnown = isRememberableMicrophoneDevice(gainDeviceId);
   const microphoneAction = capturing
     ? "关闭麦克风"
@@ -144,8 +160,6 @@ export function VoicePanel(props: VoicePanelProps) {
       : "打开麦克风";
 
   useEffect(() => {
-    if (preferences.callVolume > 0)
-      lastMasterVolume.current = preferences.callVolume;
     for (const participant of props.participants) {
       if (participant.volume > 0)
         lastVolumes.current.set(participant.id, participant.volume);
@@ -156,7 +170,7 @@ export function VoicePanel(props: VoicePanelProps) {
     for (const memberId of lastVolumes.current.keys()) {
       if (!currentIds.has(memberId)) lastVolumes.current.delete(memberId);
     }
-  }, [preferences.callVolume, props.participants]);
+  }, [props.participants]);
 
   useEffect(() => {
     const element = drawer.current;
@@ -206,7 +220,8 @@ export function VoicePanel(props: VoicePanelProps) {
     props.output !== "running" && connection === "connected";
   const listenLabel =
     props.output === "awaiting-gesture" ? "启用语音收听" : "恢复语音收听";
-  const micLabel = microphone === "requesting" ? "等待授权" : microphoneAction;
+  const micLabel = microphone === "requesting" ? "取消开麦" : microphoneAction;
+  const outputWarning = sinkWarning[props.sink];
   const micIcon = capturing ? "mic" : "mic-off";
 
   function compactMic() {
@@ -218,6 +233,11 @@ export function VoicePanel(props: VoicePanelProps) {
         disabled={microphoneDisabled}
         aria-label={micLabel}
         title={micLabel}
+        aria-description={
+          capturing
+            ? "手动关麦也会取消下次进房自动开启"
+            : "此浏览器会记住开关状态，下次进房时恢复"
+        }
         aria-pressed={capturing}
       >
         <Icon name={micIcon} size={19} />
@@ -225,7 +245,7 @@ export function VoicePanel(props: VoicePanelProps) {
           {capturing
             ? "关麦"
             : microphone === "requesting"
-              ? "授权中"
+              ? "取消"
               : preferences.pushToTalk
                 ? "待命"
                 : "开麦"}
@@ -297,6 +317,11 @@ export function VoicePanel(props: VoicePanelProps) {
               className="voice-panel__mic-switch"
               disabled={microphoneDisabled}
               aria-pressed={capturing}
+              aria-description={
+                capturing
+                  ? "手动关麦也会取消下次进房自动开启"
+                  : "此浏览器会记住开关状态，下次进房时恢复"
+              }
               onClick={props.onToggleMicrophone}
             >
               <Icon name={micIcon} size={20} />
@@ -304,6 +329,52 @@ export function VoicePanel(props: VoicePanelProps) {
             </button>
           )}
         </section>
+        {(capturing || preferences.microphoneOnEntry) && (
+          <div className="voice-panel__entry-policy">
+            <VoiceSwitch
+              label={
+                preferences.pushToTalk ? "下次进房自动待命" : "下次进房自动开麦"
+              }
+              checked={preferences.microphoneOnEntry}
+              onChange={props.onEntryChange}
+            />
+          </div>
+        )}
+        {props.restoreBlocked &&
+          !capturing &&
+          connection === "connected" &&
+          preferences.microphoneOnEntry && (
+            <p className="voice-panel__hint" role="status">
+              暂未恢复麦克风，请手动开启。
+            </p>
+          )}
+        {outputWarning && (
+          <div className="voice-panel__output-warning">
+            <p role="alert">
+              {outputWarning} 已暂停收听，
+              {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
+            </p>
+            <button
+              type="button"
+              className="voice-panel__resolve"
+              onClick={props.onRetryOutput}
+            >
+              重试收听
+            </button>
+            <button
+              type="button"
+              className="voice-panel__resolve"
+              onClick={() =>
+                props.onPreferencesChange({
+                  ...preferences,
+                  outputDeviceId: "",
+                })
+              }
+            >
+              改用系统默认
+            </button>
+          </div>
+        )}
         {props.error && (
           <p className="voice-panel__error" role="alert">
             {props.error}
@@ -355,7 +426,9 @@ export function VoicePanel(props: VoicePanelProps) {
               props.onPreferencesChange({
                 ...preferences,
                 callVolume:
-                  preferences.callVolume > 0 ? 0 : lastMasterVolume.current,
+                  preferences.callVolume > 0
+                    ? 0
+                    : preferences.previousCallVolume,
               })
             }
           >
@@ -535,6 +608,14 @@ export function VoicePanel(props: VoicePanelProps) {
             <Icon name="chevron-down" size={17} />
           </summary>
           <div className="voice-panel__fold">
+            <VoiceOutputSelect
+              id={`${id}-${location}-output`}
+              value={preferences.outputDeviceId}
+              devices={props.outputDevices}
+              onChange={(outputDeviceId) =>
+                props.onPreferencesChange({ ...preferences, outputDeviceId })
+              }
+            />
             <VoiceModeSelect
               id={`${id}-${location}-mode`}
               value={preferences.mode}
@@ -640,13 +721,17 @@ export function VoicePanel(props: VoicePanelProps) {
             <span data-state={connection}>
               {props.microphoneError
                 ? "麦克风不可用"
-                : capturing
-                  ? microphone === "transmitting"
-                    ? "正在发送"
-                    : "按键待命"
-                  : connection === "connected"
-                    ? `语音 ${preferences.callVolume}%`
-                    : connectionText[connection]}
+                : outputWarning
+                  ? capturing
+                    ? "收听中断 · 麦开"
+                    : "收听中断"
+                  : capturing
+                    ? microphone === "transmitting"
+                      ? "正在发送"
+                      : "按键待命"
+                    : connection === "connected"
+                      ? `语音 ${preferences.callVolume}%`
+                      : connectionText[connection]}
             </span>
           </span>
           <Icon
@@ -794,6 +879,54 @@ function PushToTalkButton({
     >
       {compact ? "按住说话" : "按住说话，松开停止发送"}
     </button>
+  );
+}
+
+const sinkWarning: Partial<Record<VoiceSinkState, string>> = {
+  denied: "没有收听设备的访问权限。",
+  unsupported: "本浏览器无法单独指定收听设备。",
+  unavailable: "收听设备已断开。",
+  failed: "无法切换收听设备。",
+};
+
+export function VoiceOutputSelect({
+  id,
+  value,
+  devices,
+  onChange,
+}: {
+  id: string;
+  value: string;
+  devices: VoicePanelProps["outputDevices"];
+  onChange(this: void, value: string): void;
+}) {
+  const supported = supportsVoiceOutputSelection();
+  if (!supported && !value) return null;
+  const options = supported
+    ? devices.filter(({ deviceId }) => isRememberableMicrophoneDevice(deviceId))
+    : [];
+  return (
+    <div className="voice-field">
+      <label htmlFor={id}>通话收听设备</label>
+      <div className="voice-select">
+        <select
+          id={id}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          <option value="">系统默认输出</option>
+          {value && !options.some((device) => device.deviceId === value) && (
+            <option value={value}>之前的设备（暂不可见）</option>
+          )}
+          {options.map((device, index) => (
+            <option key={device.deviceId} value={device.deviceId}>
+              {device.label || `输出设备 ${index + 1}`}
+            </option>
+          ))}
+        </select>
+        <Icon name="chevron-down" size={17} />
+      </div>
+    </div>
   );
 }
 
@@ -1069,7 +1202,7 @@ export function SystemAudioHelp() {
       <div className="voice-panel__fold">
         <p>
           <strong>收听</strong> 在「同场声音」调节成员音量，最高
-          500%。此浏览器按账户记忆音量，重新进房默认关麦。
+          500%。此浏览器按账户记忆声音设置。首次进房关麦，之后跟随手动开关的状态。
         </p>
         <p>
           <strong>自动压低</strong>{" "}
@@ -1096,7 +1229,7 @@ export function SystemAudioHelp() {
         </p>
         <p>
           <strong>耳机与后台</strong>{" "}
-          蓝牙开麦可能切换到通话音质。锁屏或切后台可能中断声音，返回后不会自动开麦。
+          切换窗口会保持开麦，按键说话则回到待命。系统休眠或收回权限可能中断声音。
         </p>
       </div>
     </details>

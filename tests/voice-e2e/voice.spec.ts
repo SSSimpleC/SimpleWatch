@@ -615,6 +615,11 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
   try {
     const host = await client(browser);
     clients.push(host);
+    // The default Chromium fake source can be silent between intermittent
+    // pulses. Keep fake-device acquisition, then feed the real graph and SFU
+    // the same continuous 330 Hz reference used by the playback gate.
+    const nativeFake = process.env.VOICE_FIVE_NATIVE_FAKE === "1";
+    if (!nativeFake) await installStableMicrophones(host.context, true);
     const roomId = await createRoom(host.page);
     for (const name of ["Simple", "FJ233", "Conflict", "Fpliy"]) {
       const viewer = await client(browser);
@@ -662,20 +667,40 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       )
       .toBe(1);
     expect(await captureCount(host.page)).toBe(1);
+    expect(await liveCaptureCount(host.page)).toBe(1);
+    expect((await audioEvidence(host.page)).activeFixtureContexts).toBe(
+      nativeFake ? 0 : 1,
+    );
     for (const { page } of clients.slice(1)) {
       expect(await captureCount(page)).toBe(0);
       await enableVoiceOutput(page);
+      const baseline = (await audioEvidence(page)).receivedBytes;
       await expect
-        .poll(async () => (await audioEvidence(page)).receivedBytes)
-        .toBeGreaterThan(0);
+        .poll(
+          async () => {
+            // This receive-only graph has the output and one remote analyser.
+            // RTP bytes alone do not demonstrate non-silent decoded audio.
+            const sample = await audioEvidence(page);
+            return {
+              receivers: sample.audioReceivers,
+              advancing: sample.receivedBytes > baseline,
+              outputAndRemote: sample.analyserRms.filter((rms) => rms > 0.001)
+                .length,
+            };
+          },
+          { intervals: [37, 53, 71] },
+        )
+        .toEqual({ receivers: 1, advancing: true, outputAndRemote: 2 });
       await expect
-        .poll(async () =>
-          Number(
-            await page
-              .locator(".voice-panel__desktop")
-              .getByLabel("Host 收听电平", { exact: true })
-              .getAttribute("value"),
-          ),
+        .poll(
+          async () =>
+            Number(
+              await page
+                .locator(".voice-panel__desktop")
+                .getByLabel("Host 收听电平", { exact: true })
+                .getAttribute("value"),
+            ),
+          { intervals: [37, 53, 71] },
         )
         .toBeGreaterThan(0);
       await expectSilentDecoderBridges(page, 1);
@@ -698,6 +723,9 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       .click();
     await expect.poll(() => liveCaptureCount(host.page)).toBe(0);
     await expect
+      .poll(async () => (await audioEvidence(host.page)).activeFixtureContexts)
+      .toBe(0);
+    await expect
       .poll(async () =>
         (await rtc.listParticipants(`voice:${roomId}`)).reduce(
           (sum, p) => sum + p.tracks.length,
@@ -707,6 +735,18 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       .toBe(0);
     for (const { page } of clients) await expectSilentDecoderBridges(page, 0);
     await closeRoom(host.page);
+    for (const { page } of clients) {
+      expect(await captureCount(page)).toBe(page === host.page ? 1 : 0);
+      expect(await liveCaptureCount(page)).toBe(0);
+      await expect
+        .poll(() => audioEvidence(page))
+        .toMatchObject({
+          activeContexts: 0,
+          activeFixtureContexts: 0,
+          activePeers: 0,
+          bridges: [],
+        });
+    }
     await expect
       .poll(async () =>
         (await rtc.listRooms())
@@ -847,10 +887,11 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
       body: JSON.stringify(restoredDevices),
       contentType: "application/json",
     });
-    // A reload cannot know which hardware the default route will choose. Do not
-    // inherit its previous gain until a deliberate capture identifies it again.
-    await expect(microphoneGain).toBeDisabled();
-    await expect(microphoneGain).toHaveValue("100");
+    // This is the explicitly selected concrete fixture, not the default alias.
+    // Its saved gain is visible without secretly opening the device.
+    await expect(microphoneGain).toBeEnabled();
+    await expect(microphoneGain).toHaveValue("175");
+    expect(await captureCount(viewer.page)).toBe(0);
     await viewer.page
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();

@@ -57,6 +57,7 @@ interface MicrophoneCapture {
   processor: MicrophoneGainProcessor;
   room: Room;
   pushToTalk: boolean;
+  republishing: boolean;
 }
 
 // SDK 2.23's public LocalAudioTrack extends LocalTrack, but its processor declaration
@@ -73,6 +74,8 @@ export class VoiceSession {
   private readonly tabs: VoiceTabCoordinator;
   private room: Room | null = null;
   private graph: VoiceAudioGraph | null = null;
+  private preparingInput: MediaStreamTrack | null = null;
+  private deviceCheckPending = false;
   private capture: MicrophoneCapture | null = null;
   private readonly remotes = new Map<string, RemoteVoice>();
   // Member IDs survive device handoff; an active speaker belongs to one RTC identity.
@@ -109,6 +112,8 @@ export class VoiceSession {
     });
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     window.addEventListener("blur", this.onBlur);
+    window.addEventListener("focus", this.onFocus);
+    window.addEventListener("pagehide", this.onPageHide);
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("pointerup", this.onPointerReleased);
     window.addEventListener("pointercancel", this.onPointerReleased);
@@ -188,7 +193,7 @@ export class VoiceSession {
       if (!AudioContextClass)
         throw new Error("浏览器不支持增强语音音频引擎；影片播放不受影响");
       const context = new AudioContextClass({ latencyHint: "interactive" });
-      this.graph = new VoiceAudioGraph(
+      const graph = new VoiceAudioGraph(
         context,
         this.settings.masterVolume,
         () => {
@@ -196,7 +201,12 @@ export class VoiceSession {
             this.patch({ output: "awaiting-gesture" });
           }
         },
+        (sink) => {
+          if (this.graph === graph) this.patch({ sink });
+        },
       );
+      this.graph = graph;
+      void graph.setOutputDevice(this.settings.outputDeviceId ?? "");
       context.addEventListener("statechange", this.onContextStateChange);
       this.lastContextTime = context.currentTime;
       this.lastContextAdvanceAt = performance.now();
@@ -270,6 +280,13 @@ export class VoiceSession {
     }
   }
 
+  retryOutputDevice(): Promise<void> {
+    return (
+      this.graph?.setOutputDevice(this.settings.outputDeviceId ?? "") ??
+      Promise.resolve()
+    );
+  }
+
   updateMembers(members: readonly VoiceMember[]): void {
     this.members = members;
     this.applyRemoteVolumes();
@@ -279,21 +296,38 @@ export class VoiceSession {
   updateSettings(settings: VoiceSettings): void {
     const next = normalizeVoiceSettings(settings);
     const inputChanged = next.inputDeviceId !== this.settings.inputDeviceId;
+    const outputChanged = next.outputDeviceId !== this.settings.outputDeviceId;
     const captureChanged = inputChanged || next.mode !== this.settings.mode;
     this.settings = next;
     if (inputChanged) this.patch({ activeInputDeviceId: "" });
+    if (outputChanged) void this.retryOutputDevice();
     this.graph?.setMasterVolume(next.masterVolume);
     this.applyRemoteVolumes();
-    this.capture?.processor.setVolume(
-      this.state.activeInputDeviceId ? next.microphoneGain : 100,
-    );
     if (captureChanged && (this.capture || this.opening)) {
       // Device/mode changes are privacy-sensitive: do not silently recapture on a passive update.
       void this.closeMicrophone();
       this.patch({
         microphoneError: "输入设备或音质模式已更新，请重新开启麦克风",
       });
+    } else if (this.capture) {
+      this.capture.processor.setVolume(this.inputGain(this.capture.deviceId));
     }
+  }
+
+  // While publishing, the UI may still refer to the previous device, or to
+  // none. In particular, never replace a hardware-specific mute with its 100% fallback.
+  private inputGain(deviceId: string): number {
+    if (!deviceId) return 100;
+    return (
+      this.options.resolveMicrophoneGain?.(deviceId) ??
+      this.settings.microphoneGain
+    );
+  }
+
+  private startSending(capture: MicrophoneCapture): void {
+    // Permissions, publishing and SDK unmute can all outlive a gain update.
+    capture.processor.setVolume(this.inputGain(capture.deviceId));
+    capture.processor.setSending(true);
   }
 
   openMicrophone(pushToTalk = false): Promise<void> {
@@ -304,8 +338,8 @@ export class VoiceSession {
       !this.graph
     )
       return Promise.resolve();
-    if (this.capture) return Promise.resolve();
     if (this.opening) return this.opening;
+    if (this.capture) return Promise.resolve();
     void this.enableAudio();
     const generation = ++this.captureGeneration;
     this.pttPressed = false;
@@ -359,6 +393,11 @@ export class VoiceSession {
       if (!this.captureIsCurrent(room, generation)) return;
       const raw = stream.getAudioTracks()[0];
       if (!raw) throw new Error("没有可用麦克风音轨");
+      // Device enumeration and processor setup may stall in a background tab.
+      // Exit must be able to stop the physical device before either completes.
+      this.preparingInput = raw;
+      raw.addEventListener("ended", this.onInputEnded);
+      if (raw.readyState === "ended") throw new Error("麦克风已被系统中断");
       const actual = raw.getSettings();
       let actualDeviceId = concreteInputDeviceId(actual);
       if (!actualDeviceId && actual.groupId) {
@@ -369,11 +408,10 @@ export class VoiceSession {
         actualDeviceId = concreteInputDeviceId(actual, devices);
       }
       const channels = captureChannels(actual);
-      const gain = actualDeviceId
-        ? (this.options.resolveMicrophoneGain?.(actualDeviceId) ??
-          this.settings.microphoneGain)
-        : 100;
-      processor = new MicrophoneGainProcessor(gain, channels.channels);
+      processor = new MicrophoneGainProcessor(
+        this.inputGain(actualDeviceId),
+        channels.channels,
+      );
       local = new LocalAudioTrack(raw, constraints, true, graph.context);
       local.source = Track.Source.Microphone;
       await local.setProcessor(processor);
@@ -385,11 +423,13 @@ export class VoiceSession {
         processor,
         room,
         pushToTalk,
+        republishing: false,
       };
       this.capture = capture;
-      raw.addEventListener("ended", this.onInputEnded);
+      this.preparingInput = null;
       // Publish with a closed gate. Permission/publish races must never leak a first frame.
       await local.mute();
+      if (!this.captureIsCurrent(room, generation)) return;
       await room.localParticipant.publishTrack(
         sdkTrack(local),
         voicePublishOptions(settings.mode, channels.channels),
@@ -405,9 +445,7 @@ export class VoiceSession {
       if (!pushToTalk) {
         await local.unmute();
         if (this.captureIsCurrent(room, generation) && this.capture === capture)
-          processor.setSending(true);
-      } else if (this.pttPressed) {
-        this.setPushToTalkPressed(true);
+          this.startSending(capture);
       }
       // The capture now owns these resources until closeMicrophone().
       stream = null;
@@ -415,13 +453,14 @@ export class VoiceSession {
       processor = null;
     } catch (error) {
       if (!this.captureIsCurrent(room, generation)) return;
-      await this.closeMicrophone();
+      const closing = this.closeMicrophone();
       this.patch({
         microphone: "error",
         microphoneError: isPermissionError(error)
           ? "麦克风权限未授予，仍可收听语音和影片；允许权限后再开麦"
           : "麦克风采集或发布失败，请检查输入设备后重试；收听不受影响",
       });
+      await closing;
     } finally {
       if (local) {
         await room.localParticipant
@@ -434,15 +473,91 @@ export class VoiceSession {
     }
   }
 
+  /** A full reconnect may succeed even when the SDK's track republish failed. */
+  private async checkMicrophonePublication(
+    capture: MicrophoneCapture,
+  ): Promise<void> {
+    const { room, local, raw, processor, pushToTalk } = capture;
+    const participant = room.localParticipant;
+    const current = () =>
+      this.capture === capture && this.room === room && !this.disposed;
+    const published = () =>
+      [...participant.audioTrackPublications.values()].some(
+        (publication) => publication.track === sdkTrack(local),
+      );
+    const usable = () =>
+      participant.permissions?.canPublish === true &&
+      raw.readyState === "live" &&
+      processor.processedTrack?.readyState === "live" &&
+      (pushToTalk || (raw.enabled && !local.isMuted));
+    if (this.opening) await this.opening;
+    if (
+      !current() ||
+      capture.republishing ||
+      this.state.connection !== "connected"
+    )
+      return;
+    capture.republishing = true;
+    try {
+      if (!usable()) throw new Error("Microphone unavailable");
+      if (published()) return;
+      // No new permission or capture. Close the audio gate before negotiation
+      // and never compete with a different sender or undo a forced mute.
+      processor.setSending(false);
+      if (pushToTalk) await this.microphoneMutation;
+      if (!current() || this.state.connection !== "connected") return;
+      if (
+        !usable() ||
+        participant.audioTrackPublications.size ||
+        (pushToTalk && !local.isMuted)
+      )
+        throw new Error("Microphone cannot be republished");
+      await participant.publishTrack(
+        sdkTrack(local),
+        voicePublishOptions(
+          this.settings.mode,
+          this.state.captureChannels ?? 1,
+        ),
+      );
+      if (!current()) {
+        await participant
+          .unpublishTrack(sdkTrack(local))
+          .catch(() => undefined);
+        return;
+      }
+      if (!usable() || !published())
+        throw new Error("Microphone publication lost");
+      if (!pushToTalk) this.startSending(capture);
+    } catch {
+      if (!current()) return;
+      void this.closeMicrophone();
+      this.patch({
+        microphoneError: "语音重连后麦克风未恢复，已停止采集，请重新开启",
+      });
+    } finally {
+      capture.republishing = false;
+    }
+  }
+
   setPushToTalkPressed(pressed: boolean): void {
     const capture = this.capture;
-    if (!capture?.pushToTalk || this.disposed) return;
+    if (!capture?.pushToTalk || this.disposed || pressed === this.pttPressed)
+      return;
+    if (
+      pressed &&
+      (capture.republishing ||
+        this.state.connection !== "connected" ||
+        this.state.microphone !== "armed" ||
+        document.visibilityState !== "visible")
+    )
+      return;
     this.pttPressed = pressed;
     const generation = this.captureGeneration;
     // Close synchronously, even if an earlier unmute is still awaiting the SDK lock.
     if (!pressed) {
       capture.processor.setSending(false);
       this.updateSpeakers();
+      this.patch({ microphone: "armed" });
     }
     this.microphoneMutation = this.microphoneMutation
       .catch(() => undefined)
@@ -452,7 +567,6 @@ export class VoiceSession {
         if (!this.pttPressed) {
           capture.processor.setSending(false);
           await capture.local.mute();
-          if (this.capture === capture) this.patch({ microphone: "armed" });
         } else {
           await capture.local.unmute();
           if (
@@ -460,7 +574,7 @@ export class VoiceSession {
             generation === this.captureGeneration &&
             this.pttPressed
           ) {
-            capture.processor.setSending(true);
+            this.startSending(capture);
             this.patch({ microphone: "transmitting" });
           } else {
             capture.processor.setSending(false);
@@ -478,7 +592,13 @@ export class VoiceSession {
 
   async closeMicrophone(): Promise<void> {
     ++this.captureGeneration;
+    // A dismissed permission prompt may never settle. Detach only its intent:
+    // late tracks still fail the generation check and get stopped in finally.
+    this.opening = null;
     this.pttPressed = false;
+    this.preparingInput?.removeEventListener("ended", this.onInputEnded);
+    this.preparingInput?.stop();
+    this.preparingInput = null;
     const capture = this.capture;
     this.capture = null;
     this.updateSpeakers();
@@ -530,6 +650,8 @@ export class VoiceSession {
   private async finishDisconnect(): Promise<void> {
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     window.removeEventListener("blur", this.onBlur);
+    window.removeEventListener("focus", this.onFocus);
+    window.removeEventListener("pagehide", this.onPageHide);
     window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("pointerup", this.onPointerReleased);
     window.removeEventListener("pointercancel", this.onPointerReleased);
@@ -612,8 +734,10 @@ export class VoiceSession {
     });
     const reconnecting = () => {
       if (!current()) return;
+      // LiveKit owns republishing this user-provided track on the same Room.
+      // Only a terminal disconnect or explicit release ends capture.
+      this.setPushToTalkPressed(false);
       this.patch({ connection: "reconnecting" });
-      void this.closeMicrophone();
       this.refreshParticipants();
     };
     room.on(RoomEvent.Reconnecting, reconnecting);
@@ -621,6 +745,7 @@ export class VoiceSession {
     room.on(RoomEvent.Reconnected, () => {
       if (!current()) return;
       this.patch({ connection: "connected" });
+      if (this.capture) void this.checkMicrophonePublication(this.capture);
       this.applyRemoteVolumes();
       void this.enableAudio();
     });
@@ -867,6 +992,7 @@ export class VoiceSession {
     this.patch({
       participants: [],
       output: "awaiting-gesture",
+      sink: "default",
       outputOverloaded: false,
     });
   }
@@ -882,7 +1008,8 @@ export class VoiceSession {
       !this.disposed &&
       this.room === room &&
       this.captureGeneration === generation &&
-      this.state.connection === "connected"
+      (this.state.connection === "connected" ||
+        this.state.connection === "reconnecting")
     );
   }
 
@@ -912,12 +1039,31 @@ export class VoiceSession {
   private readonly onVisibilityChange = (): void => {
     this.accumulator.reset();
     this.stats = { ...emptyVoiceStats };
-    if (document.visibilityState !== "visible") void this.closeMicrophone();
-    else if (this.state.connection === "connected") void this.enableAudio();
+    if (document.visibilityState !== "visible") {
+      this.setPushToTalkPressed(false);
+      return;
+    }
+    if (this.deviceCheckPending) this.onDevicesChanged();
+    if (this.state.connection === "connected") void this.enableAudio();
   };
 
   private readonly onBlur = (): void => {
-    void this.closeMicrophone();
+    this.setPushToTalkPressed(false);
+  };
+  private readonly onFocus = (): void => {
+    // A window can lose focus without changing document visibility.
+    const context = this.graph?.context;
+    if (
+      context &&
+      context.state !== "running" &&
+      context.state !== "closed" &&
+      document.visibilityState === "visible" &&
+      this.state.connection === "connected"
+    )
+      void this.enableAudio();
+  };
+  private readonly onPageHide = (): void => {
+    void this.disconnect();
   };
   private readonly onKeyUp = (event: KeyboardEvent): void => {
     if (event.code === "Space") this.setPushToTalkPressed(false);
@@ -933,19 +1079,31 @@ export class VoiceSession {
     });
   };
   private readonly onDevicesChanged = (): void => {
+    // Device lists can be unavailable in a hidden document. A real track
+    // termination is still handled immediately by the independent ended event.
+    this.deviceCheckPending = document.visibilityState !== "visible";
+    if (this.deviceCheckPending) return;
     const capture = this.capture;
+    const generation = this.captureGeneration;
     // Publishing can still be pending when permission reveals new device
     // labels. Use the capture's identity, not the not-yet-published UI state.
+    if (!capture && this.state.microphone === "requesting") return;
     const deviceId = capture?.deviceId ?? this.state.activeInputDeviceId;
     if (!deviceId) return;
     void navigator.mediaDevices
       .enumerateDevices()
       .then((devices) => {
         if (
+          this.disposed ||
+          generation !== this.captureGeneration ||
           this.capture !== capture ||
           (capture === null && this.state.activeInputDeviceId !== deviceId)
         )
           return;
+        if (document.visibilityState !== "visible") {
+          this.deviceCheckPending = true;
+          return;
+        }
         const stillPresent = devices.some(
           (device) =>
             device.kind === "audioinput" && device.deviceId === deviceId,

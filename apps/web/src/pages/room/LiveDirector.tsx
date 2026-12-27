@@ -12,7 +12,7 @@ interface DirectorProps {
 
 const liveMessages = {
   online: "正在直播",
-  offline: "等待 OBS 推流",
+  offline: "等待直播信号",
   unknown: "无法确认直播信号",
   checking: "正在检查直播信号",
 } as const;
@@ -85,7 +85,7 @@ export function LiveDirector({ status, state }: DirectorProps) {
       )}
       {live && status.sourceHealth === "poor" && (
         <p className="director-warning" role="status">
-          上行波动，请检查 OBS 统计
+          推流端上行波动，请检查网络与推流速率
         </p>
       )}
     </div>
@@ -327,7 +327,7 @@ function ObsGuide() {
         </div>
       </dl>
       <p>
-        音轨只选一条，关闭单声道混音和音频监听。屏幕采集已有声音时，关闭重复的桌面音频。
+        只送播放器的立体声，关闭桌面声音、整屏源音频和监听。麦克风留给房间通话。
       </p>
       <p>所有人一起掉帧时，先看 OBS 统计中的渲染延迟、编码跳帧和网络丢帧。</p>
     </details>

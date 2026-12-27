@@ -95,6 +95,27 @@
 .voice-panel__fold {
   min-width: 0;
 }
+.voice-panel__entry-policy {
+  margin-bottom: 4px;
+  padding: 2px 0;
+  border-bottom: 1px solid var(--mix-divider);
+}
+.voice-panel__output-warning {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.voice-panel__output-warning p {
+  flex-basis: 100%;
+  font-size: 15px;
+  color: var(--room-warn, #ffda9d);
+}
+.voice-panel .voice-panel__output-warning .voice-panel__resolve {
+  flex: 1 1 auto;
+  width: auto;
+  margin: 0;
+}
 .voice-panel__desktop {
   padding-block: 18px 0;
   border-top: 1px solid var(--mix-divider);

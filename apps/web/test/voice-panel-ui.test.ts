@@ -31,6 +31,11 @@ const baseline: VoicePanelProps = {
   output: "awaiting-gesture",
   microphone: "off",
   inputDevices: [],
+  outputDevices: [],
+  sink: "default",
+  onEntryChange: noop,
+  onRetryOutput: noop,
+  restoreBlocked: false,
   onPreferencesChange: noop,
   onEnableAudio: noop,
   onToggleMicrophone: noop,
@@ -46,6 +51,53 @@ function render(overrides: Partial<VoicePanelProps> = {}) {
 }
 
 describe("voice mixer UI contract", () => {
+  it("distinguishes disabled listening from microphone sending and remembers entry intent", () => {
+    const html = render({
+      microphone: "transmitting",
+      sink: "unavailable",
+      preferences: {
+        ...baseline.preferences,
+        microphoneOnEntry: true,
+        outputDeviceId: "missing-headset",
+      },
+    });
+    expect(html).toContain("麦克风仍在使用");
+    expect(html).toContain("下次进房自动开麦");
+    expect(html).toContain("重试收听");
+    expect(html).toContain("改用系统默认");
+    expect(html).not.toContain("通话已静音");
+    expect(render({ microphone: "requesting" })).toContain("取消开麦");
+    expect(
+      render({
+        restoreBlocked: true,
+        preferences: {
+          ...baseline.preferences,
+          microphoneOnEntry: true,
+          pushToTalk: true,
+        },
+      }),
+    ).toContain("暂未恢复麦克风，请手动开启");
+  });
+
+  it("restores a visible selected microphone gain without requesting capture", () => {
+    const preferences = withMicrophoneGain(
+      { ...baseline.preferences, inputDeviceId: "fixture-one" },
+      177,
+    );
+    expect(
+      render({
+        preferences,
+        inputDevices: [{ deviceId: "fixture-one", label: "A" }],
+      }),
+    ).toContain("177%，增益区");
+    expect(
+      render({
+        preferences,
+        inputDevices: [{ deviceId: "fixture-two", label: "B" }],
+      }),
+    ).not.toContain("177%，增益区");
+  });
+
   it("separates channel connection, blocked output and an uncaptured microphone", () => {
     const html = render();
     expect(html).toContain("已加入语音频道");

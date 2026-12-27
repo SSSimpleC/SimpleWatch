@@ -19,7 +19,7 @@ import { z } from "zod";
 import type { liveStatusSchema } from "@simplewatch/contracts";
 
 import type { AppDatabase } from "../database.js";
-import { forbidden, unauthorized } from "../errors.js";
+import { conflict, forbidden, unauthorized } from "../errors.js";
 import { createOpaqueToken, hashToken } from "../security.js";
 import { enqueueMediaSessionKicks } from "./media-session-outbox.js";
 import type { RoomIdentity } from "./room-service.js";
@@ -46,15 +46,27 @@ const mediaClaimsSchema = z.object({
   action: z.enum(["read", "publish"]),
   path: z.string().min(1),
   jti: z.string().min(1),
+  seat: z.string().optional(),
 });
 
 export class TransportService {
+  // One API process, one active room. Reserve before signing; only this grant
+  // may bind a new session until that session appears in the path list.
+  private tabAdmission: {
+    path: string;
+    jtiHash: string;
+    until: number;
+    sessionId?: string;
+  } | null = null;
   private readonly now: () => number;
   private readonly mediaKey: Uint8Array;
   private readonly obsEncryptionKey: Buffer;
   private readonly webhookReceiver: WebhookReceiver;
   private readonly liveMetricSamples = new Map<string, SourceMetricSample>();
   private readonly liveRequests = new Map<string, Promise<LiveStatus>>();
+  // One active room. This is an observation, not authority: a stale path can
+  // never match another room, lease epoch or live revision.
+  private selectedTabPath: string | null = null;
   private pathsRequest: Promise<{ items?: unknown[] }> | null = null;
   private metricsRequest: Promise<{ text: string; atMs: number }> | null = null;
   private metricsCache: { text: string; atMs: number } | null = null;
@@ -143,8 +155,137 @@ export class TransportService {
       };
     }
 
-    const path = this.getLivePath(identity.roomId);
+    const path = await this.readerPath(identity.roomId);
     return this.issueMediaToken(identity, "read", path, 5 * 60_000, purpose);
+  }
+
+  // A normal cookie rotation changes the session hash, not the device lease.
+  // Bind the admission token to both; established streams survive only the former.
+  private tabSeat(roomId: string) {
+    const state = this.database
+      .prepare(
+        `SELECT s.revision, s.host_member_id, m.account_id
+       FROM room_state s JOIN room_members m ON m.member_id = s.host_member_id
+       WHERE s.room_id = ? AND m.room_id = s.room_id AND s.mode = 'live' AND m.role = 'host'`,
+      )
+      .get(roomId) as
+      | { revision: number; host_member_id: string; account_id: string }
+      | undefined;
+    if (!state?.host_member_id) return null;
+    const lease = getRtcLease(this.database, state.host_member_id);
+    if (
+      !lease ||
+      !isRtcIdentityActive(
+        this.database,
+        roomId,
+        rtcIdentity(lease),
+        this.now(),
+      )
+    )
+      return null;
+    const path =
+      "swtab-" +
+      hashToken(JSON.stringify([roomId, state.revision, rtcIdentity(lease)]));
+    return { path, lease, state };
+  }
+
+  public async issueTabCredential(identity: RoomIdentity, revision: number) {
+    const current = () => {
+      const seat = this.tabSeat(identity.roomId);
+      if (
+        identity.role !== "host" ||
+        !seat ||
+        seat.state.host_member_id !== identity.memberId ||
+        seat.state.account_id !== identity.accountId ||
+        seat.lease.session_hash !== identity.sessionHash ||
+        seat.lease.device_id !== identity.deviceId
+      )
+        throw forbidden("当前主持席位或直播状态已失效");
+      if (seat.state.revision !== revision)
+        throw conflict("REVISION_CONFLICT", "直播版本已变化，请重新选择节目");
+      return seat;
+    };
+    const seat = current();
+    const status = await this.getLiveStatus(identity.roomId);
+    if (status.state !== "offline" || status.sourceType)
+      throw conflict("PUBLISH_BUSY", "已有直播来源或无法确认来源状态");
+    if (current().path !== seat.path) throw forbidden("主持席位已变化");
+    const prior = this.tabAdmission;
+    if (prior?.path === seat.path && prior.until > this.now()) {
+      // A share can be stopped before the first status poll. Only let a
+      // confirmed absence bypass the short connection reservation.
+      if (
+        !prior.sessionId ||
+        !(await this.sessionEnded(prior.sessionId)) ||
+        this.tabAdmission !== prior ||
+        current().path !== seat.path
+      )
+        throw conflict("PUBLISH_BUSY", "已有网页正在连接，请稍后重试");
+    }
+    const jti = createOpaqueToken(24);
+    const reservation = {
+      path: seat.path,
+      jtiHash: hashToken(jti),
+      until: this.now() + 10_000,
+    };
+    this.tabAdmission = reservation;
+    try {
+      const { url, token } = await this.issueMediaToken(
+        identity,
+        "publish",
+        seat.path,
+        60_000,
+        "whip",
+        jti,
+      );
+      if (this.tabAdmission !== reservation || current().path !== seat.path)
+        throw forbidden("网页直播授权已失效");
+      return { url, token };
+    } catch (error) {
+      if (this.tabAdmission === reservation) this.tabAdmission = null;
+      throw error;
+    }
+  }
+
+  private async sessionEnded(id: string): Promise<boolean> {
+    try {
+      const response = await fetch(
+        new URL("/v3/webrtcsessions/list", this.options.mediamtxControlUrl),
+        { signal: AbortSignal.timeout(1500) },
+      );
+      if (!response.ok) return false;
+      const list = (await response.json()) as {
+        itemCount?: number;
+        items?: { id?: string }[];
+      };
+      return (
+        Array.isArray(list.items) &&
+        list.items.length === list.itemCount &&
+        list.items.every(
+          (entry) => typeof entry.id === "string" && entry.id !== id,
+        )
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private async readerPath(roomId: string) {
+    const obs = this.getLivePath(roomId);
+    const seat = this.tabSeat(roomId);
+    if (
+      !seat ||
+      !this.database
+        .prepare(
+          "SELECT 1 FROM media_transport_sessions WHERE room_id = ? AND path = ? AND action = 'publish' AND closed_at IS NULL LIMIT 1",
+        )
+        .get(roomId, seat.path)
+    )
+      return obs;
+    const status = await this.getLiveStatus(roomId);
+    if (status.state !== "online" || this.tabSeat(roomId)?.path !== seat.path)
+      throw forbidden("当前直播来源不可用");
+    return status.sourceType === "tab" ? seat.path : obs;
   }
 
   public getStablePublishCredential(identity: RoomIdentity) {
@@ -224,27 +365,94 @@ export class TransportService {
 
   public async getLiveStatus(roomId: string): Promise<LiveStatus> {
     const path = this.getLivePath(roomId);
+    const tab = this.tabSeat(roomId)?.path;
+    const key = tab ? path + ":" + tab : path;
     // Share the whole in-flight observation. A slow metrics response must not
     // restore a baseline after another poll has already reported a disconnect.
-    const pending = this.liveRequests.get(path);
+    const pending = this.liveRequests.get(key);
     if (pending) return pending;
-    const request = this.readLiveStatus(path);
-    this.liveRequests.set(path, request);
+    const request = this.readLiveStatus(path, roomId, tab).then((status) => {
+      if (
+        tab &&
+        this.tabSeat(roomId)?.path === tab &&
+        this.getLivePath(roomId) === path
+      )
+        this.selectedTabPath =
+          status.sourceType === "tab" && status.state === "online" ? tab : null;
+      return status;
+    });
+    this.liveRequests.set(key, request);
     try {
       return await request;
     } finally {
-      this.liveRequests.delete(path);
+      this.liveRequests.delete(key);
     }
   }
 
-  private async readLiveStatus(path: string): Promise<LiveStatus> {
+  private async readLiveStatus(
+    obs: string,
+    roomId: string,
+    tab?: string,
+  ): Promise<LiveStatus> {
+    let path = obs;
     const checkedAt = new Date(this.now()).toISOString();
     try {
       const { items } = await this.getLivePaths();
       if (!Array.isArray(items)) throw new Error("Invalid MediaMTX path list");
-      const item = items.find(
-        (entry): entry is LivePath => (entry as LivePath | null)?.name === path,
-      );
+      const active = (name: string) =>
+        items.find((entry): entry is LivePath => {
+          const candidate = entry as LivePath | null;
+          return (
+            candidate?.name === name &&
+            !!candidate.source &&
+            candidate.available !== false &&
+            (candidate.online ?? candidate.available ?? candidate.ready) ===
+              true
+          );
+        });
+      let item = active(obs);
+      if (tab && this.tabSeat(roomId)?.path === tab) {
+        const admission =
+          this.tabAdmission?.path === tab ? this.tabAdmission : null;
+        // Do not depend on the host tab being foregrounded or even responsive.
+        // Also invalidate grants that are still connecting when OBS takes over.
+        if (item && admission) {
+          this.tabAdmission = null;
+          if (admission.sessionId)
+            this.checkOrPreemptTabPublisher(
+              roomId,
+              tab,
+              admission.sessionId,
+              true,
+            );
+        }
+        const candidate = active(tab);
+        const source = candidate?.source as { id?: unknown } | undefined;
+        if (candidate) {
+          if (
+            typeof source?.id === "string" &&
+            this.checkOrPreemptTabPublisher(roomId, tab, source.id, !!item)
+          ) {
+            if (admission?.sessionId === source.id) this.tabAdmission = null;
+            path = tab;
+            item = candidate;
+          } else if (!item) {
+            // Never issue a competing grant until an unrecognised or retired
+            // publisher has actually disappeared from MediaMTX.
+            return {
+              state: "offline",
+              sourceType: "tab",
+              ...liveTracks([]),
+              ...unknownSourceQuality(),
+              checkedAt,
+            };
+          }
+        }
+      }
+      const source =
+        tab && item
+          ? { sourceType: path === tab ? ("tab" as const) : ("obs" as const) }
+          : {};
       const online = item?.online ?? item?.available ?? item?.ready;
       if (online !== true || item?.available === false || !item?.source) {
         this.liveMetricSamples.delete(path);
@@ -269,6 +477,7 @@ export class TransportService {
         this.liveMetricSamples.delete(path);
         return {
           state: "offline",
+          ...source,
           ...tracks,
           ...unknownSourceQuality(),
           checkedAt,
@@ -280,7 +489,7 @@ export class TransportService {
           return unknownSourceQuality();
         },
       );
-      return { state: "online", ...tracks, ...quality, checkedAt };
+      return { state: "online", ...source, ...tracks, ...quality, checkedAt };
     } catch {
       this.liveMetricSamples.delete(path);
       return {
@@ -290,6 +499,34 @@ export class TransportService {
         checkedAt,
       };
     }
+  }
+
+  private checkOrPreemptTabPublisher(
+    roomId: string,
+    path: string,
+    sessionId: string,
+    obsOnline: boolean,
+  ): boolean {
+    const dedupeKey = "mediamtx-tab-preempt:" + sessionId;
+    const row = this.database
+      .prepare(
+        `SELECT member_id FROM media_transport_sessions WHERE room_id = ? AND path = ? AND action = 'publish'
+         AND mediamtx_session_id = ? AND closed_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM service_outbox WHERE dedupe_key = ?)`,
+      )
+      .get(roomId, path, sessionId, dedupeKey) as
+      | { member_id: string }
+      | undefined;
+    if (!row) return false;
+    if (!obsOnline) return true;
+    enqueueMediaSessionKicks(this.database, {
+      roomId,
+      memberId: row.member_id,
+      sessionIds: [sessionId],
+      dedupeKey,
+      timestamp: this.now(),
+    });
+    return false;
   }
 
   private async getLivePaths(): Promise<{ items?: unknown[] }> {
@@ -442,7 +679,7 @@ export class TransportService {
     readonly id?: string | undefined;
   }): Promise<void> {
     if (!input.token) throw unauthorized("缺少媒体凭据");
-    if (input.action === "publish") {
+    if (input.action === "publish" && !input.token.includes(".")) {
       this.authorizeStablePublisher(input);
       return;
     }
@@ -461,18 +698,65 @@ export class TransportService {
     if (action !== input.action || path !== input.path) {
       throw forbidden("媒体 action/path 与凭据不匹配");
     }
+    // Never call MediaMTX's path API from its own authentication callback:
+    // the path manager is waiting on this answer. Issuance and polling perform
+    // discovery; here only recheck the selected source and current ownership.
+    if (action === "read") {
+      const tab = this.tabSeat(roomId)?.path;
+      const selected =
+        tab && tab === this.selectedTabPath ? tab : this.getLivePath(roomId);
+      if (path !== selected) throw forbidden("直播来源已变化，请重新连接");
+    }
     this.requireActiveMember(roomId, memberId);
     const tokenRow = this.database
       .prepare(
         `SELECT revoked_at FROM token_jti
          WHERE jti_hash = ? AND kind = 'media' AND expires_at > ?
-           AND room_id = ? AND scope = ?`,
+           AND room_id = ? AND scope = ? AND subject_id = ?`,
       )
-      .get(hashToken(jti), this.now(), roomId, action) as
+      .get(hashToken(jti), this.now(), roomId, action, memberId) as
       | { readonly revoked_at: number | null }
       | undefined;
     if (!tokenRow || tokenRow.revoked_at !== null)
       throw forbidden("媒体凭据已撤销");
+
+    if (action === "publish") {
+      const seat = this.tabSeat(roomId);
+      if (
+        !seat ||
+        path !== seat.path ||
+        memberId !== seat.lease.member_id ||
+        payload.seat !== hashToken(seat.lease.session_hash)
+      )
+        throw forbidden("网页直播席位已失效");
+      // MediaMTX may first authorize without an ID. A positive admission is
+      // bound to one WebRTC session, even after that session has been closed.
+      const used = this.database
+        .prepare(
+          "SELECT mediamtx_session_id, closed_at FROM media_transport_sessions WHERE jti_hash = ? AND action = 'publish' LIMIT 1",
+        )
+        .get(hashToken(jti)) as
+        | { mediamtx_session_id: string; closed_at: number | null }
+        | undefined;
+      if (
+        used &&
+        (used.mediamtx_session_id !== input.id || used.closed_at !== null)
+      )
+        throw forbidden("网页直播凭据已使用");
+      if (!used) {
+        const admission = this.tabAdmission;
+        if (
+          !admission ||
+          admission.path !== path ||
+          admission.jtiHash !== hashToken(jti)
+        )
+          throw forbidden("网页直播授权已被替代");
+        if (input.id) {
+          admission.sessionId = input.id;
+          admission.until = this.now() + 30_000;
+        }
+      }
+    }
 
     if (input.id) {
       const exists = this.database
@@ -504,17 +788,20 @@ export class TransportService {
 
   private async issueMediaToken(
     identity: RoomIdentity,
-    action: "read",
+    action: "read" | "publish",
     path: string,
     ttlMs: number,
-    purpose: "whep",
+    purpose: "whep" | "whip",
+    jti = createOpaqueToken(24),
   ) {
-    const jti = createOpaqueToken(24);
     const expiresAt = this.now() + ttlMs;
     const token = await new SignJWT({
       roomId: identity.roomId,
       action,
       path,
+      ...(action === "publish"
+        ? { seat: hashToken(identity.sessionHash) }
+        : {}),
     })
       .setProtectedHeader({ alg: "HS256", kid: "local-v1", typ: "JWT" })
       .setIssuer("simplewatch")

@@ -1042,7 +1042,7 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
     status = "offline";
     receivingCheckFailed = false;
     await expect(
-      host.page.getByText("等待 OBS 推流", { exact: true }),
+      host.page.getByText("等待直播信号", { exact: true }),
     ).toBeVisible();
     await expect(
       viewer.page.getByText("等待直播信号", { exact: true }),

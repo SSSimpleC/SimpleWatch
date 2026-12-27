@@ -1,0 +1,181 @@
+.room-shell .relay-source {
+  background:
+    linear-gradient(140deg, rgb(53 100 108 / 26%), transparent 57%),
+    rgb(28 47 63 / 68%);
+  gap: 10px;
+}
+.relay-source .room-section-heading {
+  flex-wrap: wrap;
+}
+.room-shell .relay-share:not(:disabled) {
+  background: var(--accent);
+  color: #102d32;
+}
+.room-shell .relay-share.relay-stop {
+  background: #ffc6c1;
+  color: #561e21;
+}
+.room-shell .relay-share:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+.relay-source .relay-note,
+.relay-guide ol,
+.relay-guide .relay-check {
+  color: var(--room-quiet);
+  font-size: 15px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+.relay-guide {
+  border-top: 1px solid var(--room-rim);
+  padding-top: 5px;
+}
+.relay-guide summary,
+.relay-options,
+.relay-route span,
+.relay-check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.relay-guide summary {
+  justify-content: space-between;
+  min-height: 44px;
+  font-weight: 580;
+  font-size: 16px;
+  list-style: none;
+  cursor: pointer;
+}
+.relay-guide summary::-webkit-details-marker {
+  display: none;
+}
+.relay-guide[open] summary svg {
+  transform: rotate(180deg);
+}
+.relay-route {
+  display: grid;
+  grid-template-columns: 1fr 20px 1fr;
+  align-items: center;
+  gap: 10px 17px;
+  border-radius: 17px;
+  padding: 15px;
+  background: #0612214d;
+  font-size: 15px;
+}
+.relay-route svg,
+.relay-check .sw-icon {
+  flex: none;
+  color: var(--accent);
+}
+.relay-options {
+  margin-top: 15px;
+  gap: 5px;
+}
+.relay-options button {
+  font-size: 15px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 14px;
+  box-shadow: none;
+  color: var(--room-quiet);
+  padding: 0 16px;
+  background: transparent;
+}
+.relay-options [aria-pressed="true"] {
+  background: #e2f5ff18;
+  color: var(--paper);
+}
+.relay-guide ol {
+  padding-left: 1.4em;
+  margin: 12px 0 6px;
+}
+.relay-guide li {
+  margin-bottom: 0.55em;
+  padding-inline-start: 3px;
+}
+.relay-guide li::marker,
+.room-shell .relay-download {
+  color: var(--accent);
+}
+.relay-guide .relay-check {
+  margin-top: 12px;
+  border-top: 1px solid var(--room-rim);
+  padding-top: 14px;
+  color: var(--paper);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .relay-guide summary svg {
+    transition: transform 0.2s ease;
+  }
+  .relay-guide[open] .relay-route {
+    animation: relay-expand 0.24s ease both;
+  }
+  @keyframes relay-expand {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+}
+
+.room-shell[hidden] {
+  display: none !important;
+}
+.room-call-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 10px 6px;
+  color: var(--paper);
+  background: #122333f7;
+  box-shadow:
+    0 1px 0 #d0efff26,
+    0 6px 17px #050c1626;
+  font-size: 15px;
+}
+.room-call-bar button {
+  background: #ebf9ff12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: center;
+  color: var(--paper);
+  border: 1px solid transparent;
+  border-radius: 24px;
+  min-height: 44px;
+  font: inherit;
+  padding: 0 16px;
+  box-shadow: none;
+}
+.room-call-bar button.call-live {
+  color: #ffc4ba;
+  border-color: #f6a39540;
+  background: #f4867614;
+}
+.room-call-bar button:hover {
+  background: #ffffff20;
+}
+body:has(.room-call-bar) {
+  scroll-padding-top: 75px;
+}
+@media (max-width: 520px) {
+  .room-call-bar {
+    font-size: 14px;
+    gap: 6px;
+    padding-inline: 4px;
+  }
+  .room-call-bar button {
+    padding-inline: 9px;
+    gap: 4px;
+  }
+}
+@media (max-width: 360px) {
+  .room-call-bar button svg {
+    display: none;
+  }
+}

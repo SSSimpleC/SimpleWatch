@@ -242,7 +242,9 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const isCredentialRequest =
       ["GET", "POST"].includes(request.method) &&
       (/^\/api\/v1\/rooms\/[^/]+\/credentials$/.test(path) ||
-        /^\/api\/v1\/rooms\/[^/]+\/live\/publish-config$/.test(path));
+        /^\/api\/v1\/rooms\/[^/]+\/live\/(?:publish-config|tab-credential)$/.test(
+          path,
+        ));
     const roomSession = getAccountCookie(request);
     const credentialKey = roomSession
       ? createHash("sha256").update(roomSession).digest("hex")

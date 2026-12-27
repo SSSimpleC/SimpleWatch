@@ -397,8 +397,8 @@ export class RoomService {
             rtcLease ? rtcIdentity(rtcLease) : lease.member_id,
           );
         } else {
-          // Host logging out must release voice without changing the existing
-          // long-lived OBS/program publishing lifecycle.
+          // A browser share belongs to the seat. Long-lived OBS does not.
+          this.revokeTabShare(lease.room_id, lease.member_id, timestamp);
           enqueueRtcRevocation(this.database, {
             roomId: lease.room_id,
             memberId: lease.member_id,
@@ -605,6 +605,8 @@ export class RoomService {
             )
           : applyRoomCommand(this.database, state, request, effectiveAt);
       const revision = state.revision + 1;
+      if (state.mode === "live")
+        this.revokeTabShare(identity.roomId, state.host_member_id, now);
       this.database
         .prepare("DELETE FROM room_commands WHERE expires_at <= ?")
         .run(now);
@@ -1036,6 +1038,34 @@ export class RoomService {
       roomId,
       position: suppressedRoomId ? null : rank.count,
     };
+  }
+
+  private revokeTabShare(
+    roomId: string,
+    memberId: string,
+    timestamp: number,
+  ): void {
+    this.database
+      .prepare(
+        "UPDATE token_jti SET revoked_at = ? WHERE room_id = ? AND scope = 'publish' AND revoked_at IS NULL",
+      )
+      .run(timestamp, roomId);
+    // Browser paths are longer than a 32-character OBS path. Include attached
+    // readers, but never kick unrelated OBS publishers or their viewers.
+    const rows = this.database
+      .prepare(
+        `SELECT mediamtx_session_id FROM media_transport_sessions
+       WHERE room_id = ? AND closed_at IS NULL AND mediamtx_session_id IS NOT NULL
+         AND path GLOB 'swtab-*' AND length(path) = 70`,
+      )
+      .all(roomId) as Array<{ mediamtx_session_id: string }>;
+    enqueueMediaSessionKicks(this.database, {
+      roomId,
+      memberId,
+      timestamp,
+      sessionIds: rows.map((row) => row.mediamtx_session_id),
+      dedupeKey: `mediamtx-tab:${uuidv7()}`,
+    });
   }
 
   private revokeMediaForTakeover(

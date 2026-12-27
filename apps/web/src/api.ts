@@ -84,6 +84,7 @@ export interface MediaItem {
 export type { RoomSnapshot } from "@simplewatch/contracts";
 
 export interface LiveStatus {
+  sourceType?: "tab" | "obs";
   state: "offline" | "online" | "unknown";
   hasVideo: boolean;
   hasAudio: boolean;

@@ -68,6 +68,29 @@ export function registerTransportRoutes(
   );
 
   app.post(
+    "/api/v1/rooms/:roomId/live/tab-credential",
+    {
+      schema: {
+        params: roomParamsSchema,
+        body: z.object({ revision: z.number().int().nonnegative() }).strict(),
+        response: { 200: z.object({ url: z.url(), token: z.string().min(1) }) },
+      },
+    },
+    (request, reply) => {
+      const identity = roomService.authenticate(
+        request.cookies["__Host-sw_session"],
+        request.params.roomId,
+      );
+      roomService.requireCsrf(identity, header(request, "x-csrf-token"));
+      reply.header("Cache-Control", "private, no-store");
+      return transportService.issueTabCredential(
+        identity,
+        request.body.revision,
+      );
+    },
+  );
+
+  app.post(
     "/api/v1/internal/livekit/webhook",
     {
       schema: {

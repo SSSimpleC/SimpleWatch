@@ -9,7 +9,9 @@ import {
   loadPreferences,
   programOutputVolume,
   purgeNonAudioStorage,
+  recheckMicrophoneOnEntry,
   savePreferences,
+  setMicrophoneOnEntry,
   subscribeAudioPreferences,
   subscribeAudioPreferenceResets,
   toggleParticipantVolume,
@@ -179,6 +181,131 @@ describe("local program ducking", () => {
       inputDeviceId: "mic-b",
       mode: "original",
     });
+  });
+});
+
+describe("microphone entry intent", () => {
+  const key = audioPreferencesKey(owner)!;
+
+  it("only accepts explicit intent and ignores stale mixer snapshots in either direction", () => {
+    const off = loadPreferences(owner);
+    savePreferences({ ...off, microphoneOnEntry: true }, owner);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    setMicrophoneOnEntry(owner, true);
+    savePreferences({ ...off, programVolume: 23 }, owner);
+    const on = loadPreferences(owner);
+    expect(on.microphoneOnEntry).toBe(true);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(true);
+    expect(recheckMicrophoneOnEntry(otherOwner)).toBe(false);
+    setMicrophoneOnEntry(owner, false);
+    savePreferences({ ...on, callVolume: 20 }, owner);
+    expect(loadPreferences(owner)).toMatchObject({
+      microphoneOnEntry: false,
+      callVolume: 20,
+      programVolume: 23,
+    });
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+  });
+
+  it("revokes both always-on and armed intent on either PTT change", () => {
+    for (const pushToTalk of [true, false]) {
+      setMicrophoneOnEntry(owner, true);
+      expect(recheckMicrophoneOnEntry(owner)).toBe(true);
+      savePreferences({ ...loadPreferences(owner), pushToTalk }, owner);
+      expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+      expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    }
+  });
+
+  it("invalidates the cache while the lobby has no audio subscribers", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeAudioPreferences(listener);
+    setMicrophoneOnEntry(owner, true);
+    unsubscribe();
+    listener.mockClear();
+    localStorage.removeItem(key);
+    window.dispatchEvent(
+      Object.assign(new Event("storage"), { key, newValue: null }),
+    );
+    expect(listener).not.toHaveBeenCalled();
+    expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+  });
+
+  it("rechecks across tabs even before a queued storage event arrives", () => {
+    setMicrophoneOnEntry(owner, true);
+    const on = loadPreferences(owner);
+    for (const change of [
+      { pushToTalk: true },
+      { mode: "original" as const },
+      { inputDeviceId: "new-mic" },
+      { microphoneOnEntry: false },
+    ]) {
+      localStorage.setItem(key, stored({ ...on, ...change }));
+      expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    }
+    savePreferences({ ...on, callVolume: 25 }, owner);
+    expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+    localStorage.setItem(key, stored({ ...on, callVolume: 30 }));
+    savePreferences({ ...loadPreferences(owner), programVolume: 17 }, owner);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(true);
+    localStorage.removeItem(key);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    localStorage.setItem(key, "{");
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+  });
+
+  it("does not restore an old opt-in after a failed mute or reset", () => {
+    setMicrophoneOnEntry(owner, true);
+    const deny = () => {
+      throw new Error("denied");
+    };
+    const write = vi.spyOn(localStorage, "setItem").mockImplementation(deny);
+    const remove = vi
+      .spyOn(localStorage, "removeItem")
+      .mockImplementation(deny);
+    setMicrophoneOnEntry(owner, false);
+    expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    clearAudioPreferences();
+    write.mockRestore();
+    remove.mockRestore();
+    expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    savePreferences({ ...loadPreferences(owner), programVolume: 10 }, owner);
+    expect(loadPreferences(owner).microphoneOnEntry).toBe(false);
+  });
+
+  it("never treats rejected storage reads as permission to restore", () => {
+    setMicrophoneOnEntry(owner, true);
+    const read = vi.spyOn(localStorage, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    read.mockRestore();
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    purgeNonAudioStorage();
+    expect(localStorage.getItem(key)).toContain('"microphoneOnEntry":false');
+  });
+
+  it("keeps valid mixer preferences when updating only the mic intent", () => {
+    const mixer = {
+      ...loadPreferences(owner),
+      outputDeviceId: "headphones",
+      inputDeviceId: "usb-mic",
+      previousCallVolume: 78,
+      callVolume: 0,
+      microphoneGains: { "usb-mic": 0 },
+    };
+    localStorage.setItem(key, stored(mixer));
+    setMicrophoneOnEntry(owner, true);
+    expect(loadPreferences(owner)).toEqual({
+      ...mixer,
+      microphoneOnEntry: true,
+    });
+    expect(recheckMicrophoneOnEntry(owner)).toBe(true);
+    setMicrophoneOnEntry(owner, false);
+    expect(loadPreferences(owner)).toEqual(mixer);
   });
 });
 

@@ -1,6 +1,6 @@
 # SimpleWatch
 
-SimpleWatch 是面向小范围熟人房间的自托管同步观影系统，支持受保护的 MP4 点播、家庭完整片库按需传输、Host 节目单、WebVTT 字幕、OBS WHIP 直播、多人麦克风语音、主持控制和独立音量调节。
+SimpleWatch 是面向小范围熟人房间的自托管同步观影系统，支持受保护的 MP4 点播、家庭完整片库按需传输、Host 节目单、WebVTT 字幕、浏览器节目标签页或 OBS WHIP 直播、多人麦克风语音、主持控制和独立音量调节。
 
 ## 技术栈
 
@@ -60,6 +60,7 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 - [家庭片库按需传输运行手册](docs/operations/EDGE-MEDIA-PIPELINE.md)
 - [P0–P9 门禁矩阵](docs/gates/P0-P9-GATE-MATRIX.md)
 - [正式部署前测试用例](tests/docs/PREDEPLOY-TEST-CASES.md)
+- [后台通话、下次进房开麦、网页共享与 OBS 防回声](docs/gates/VOICE-RELAY-20261227.md)
 - [新版放映室、OBS 参数、直播实测与回滚](docs/gates/PRISM-LIVE-20261227.md)
 - [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（历史候选版；当前测试见[新版节目与语音联动](docs/gates/PRISM-LIVE-20261227.md#节目与语音联动)）
 
@@ -69,9 +70,11 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 
 ## 当前状态
 
-2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `44f0bae6811d`，只更新 App / Worker。新版修复了连续开房时空席误报满员的问题，提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对。本地五席模拟通话与点播持续 30 分钟通过，真实 OBS、跨设备公网时差、原生单声道麦克风采集与真机通话仍须实测。
+2026-12-27 12:16（北京时间）上线 [通话保持和直播防回声](docs/gates/VOICE-RELAY-20261227.md)，播放器版本 `dd1333493b77`。Host 和观众常开麦切窗口不再被应用关掉。同一浏览器按账户保存开关和混音。直播只分享节目的声音：优先在房间选择「共享节目标签页」，或在 OBS 单独采集播放器音频。**OBS 采集整个系统的声音时，通话仍然会被一起录进去。**
 
 ## 之前的里程碑
+
+2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `44f0bae6811d`，只更新 App / Worker。新版修复了连续开房时空席误报满员的问题，提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对。本地五席模拟通话与点播持续 30 分钟通过，真实 OBS、跨设备公网时差、原生单声道麦克风采集与真机通话仍须实测。
 
 2026-10-24 达成点播同步阶段里程碑：用户分别在 Mac + iPad、Mac + iPhone 上测试，确认画面同步迅速、延时及卡顿明显改善，正常播放基本稳定。对应应用提交为 `010dfc2`，已通过 [PR #9](https://github.com/SSSimpleC/SimpleWatch/pull/9) 合并；当时播放器构建标识为 `961e5f022858`。实施、上线及验收边界见[点播同步重构记录](docs/gates/VOD-FIXED-RATE-20261023.md)。
 

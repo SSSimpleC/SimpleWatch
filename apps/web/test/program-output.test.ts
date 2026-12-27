@@ -14,7 +14,11 @@ class Stream {
 function setup(mode: "native" | "locked" | "throws") {
   function media(stream: Stream | null = null) {
     let volume = 1;
+    const events = new EventTarget();
     return {
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      dispatchEvent: events.dispatchEvent.bind(events),
       srcObject: stream,
       hasAttribute: (key: string) => key === "src" && !stream,
       currentTime: 37,
@@ -153,5 +157,38 @@ it("keeps one live audio path and detaches replaced and released tracks", () => 
   expect(context.nodes[1]?.disconnect).toHaveBeenCalledOnce();
   expect(sources.calls).toHaveLength(2);
   expect(video).toMatchObject({ currentTime: 37, muted: true });
+  output.dispose();
+});
+
+it("silences paused live Web Audio and restores the latest mix on playback", () => {
+  const { media, output, context, gain } = setup("locked");
+  const video = media(new Stream([{}]));
+  Object.assign(video, { paused: true });
+  output.unlock();
+  output.apply(video, mix);
+  expect(output.level(video)).toBe(0);
+  expect(gain.setTargetAtTime).not.toHaveBeenCalled();
+  Object.assign(video, { paused: false });
+  video.dispatchEvent(new Event("playing"));
+  expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.4, 1, 0.012);
+  Object.assign(video, { paused: true });
+  video.dispatchEvent(new Event("pause"));
+  expect(gain.setValueAtTime).toHaveBeenCalledTimes(2);
+  expect(gain.setValueAtTime).toHaveBeenLastCalledWith(0, 1);
+  output.apply(video, { ...mix, level: 0.7 });
+  context.onstatechange?.();
+  expect(gain.setTargetAtTime).toHaveBeenCalledOnce();
+  Object.assign(video, { paused: false });
+  video.dispatchEvent(new Event("playing"));
+  expect(gain.setTargetAtTime).toHaveBeenLastCalledWith(0.7, 1, 0.012);
+  expect(context.createMediaStreamSource).toHaveBeenCalledOnce();
+  expect(video.muted).toBe(true);
+  output.release(video);
+  const next = media(new Stream([{}]));
+  output.apply(next, mix);
+  gain.cancelScheduledValues.mockClear();
+  video.dispatchEvent(new Event("playing"));
+  video.dispatchEvent(new Event("pause"));
+  expect(gain.cancelScheduledValues).not.toHaveBeenCalled();
   output.dispose();
 });

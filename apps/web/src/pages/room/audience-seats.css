@@ -1,0 +1,196 @@
+.viewer-readiness {
+  flex: 0 0 100%;
+  min-width: 0;
+  border-block-start: 1px solid var(--room-rim);
+  padding-block: 3px;
+}
+.viewer-readiness summary,
+.viewer-readiness li {
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+  font-size: 14px;
+  color: var(--room-quiet);
+}
+.viewer-readiness summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  min-height: 46px;
+  list-style: none;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.viewer-readiness summary::-webkit-details-marker {
+  display: none;
+}
+.viewer-readiness summary span:first-of-type,
+.viewer-readiness strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.viewer-readiness[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.viewer-readiness [data-tone="ready"] {
+  color: var(--accent);
+}
+.viewer-readiness [data-tone="help"] {
+  color: var(--room-warn);
+}
+.viewer-readiness ul {
+  padding: 0 0 12px;
+  margin: 0;
+}
+.viewer-readiness li {
+  display: flex;
+  justify-content: space-between;
+  min-height: 34px;
+}
+.viewer-readiness li span {
+  flex: none;
+}
+.viewer-readiness strong {
+  color: var(--paper);
+  font-weight: 550;
+}
+@media (max-width: 960px) {
+  .viewer-readiness {
+    flex: 0 0 auto;
+    order: -1;
+    margin-top: -10px;
+    padding-inline: 4px;
+  }
+}
+.room-shell :is(.seat-mix-trigger, .seat-network-trigger) {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  margin-block: -3px;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+}
+:is(.seat-mix-trigger, .seat-network-trigger):is(
+  :hover,
+  [aria-expanded="true"]
+) {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.seat-local-mute {
+  display: inline-flex;
+  vertical-align: -2px;
+  margin-inline-end: 3px;
+  color: var(--danger);
+}
+.seat-link-detail {
+  color: var(--room-quiet);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+}
+.seat-mixer,
+.seat-dock-content,
+.seat-dock-toggle {
+  border: 1px solid var(--room-rim);
+  color: var(--paper);
+  background: #19283a;
+  border-radius: 19px;
+  box-shadow: var(--room-light);
+}
+.seat-mixer {
+  --mix-tint: var(--accent);
+  --mix-ease: var(--room-shift);
+  --mix-control-hover: #cee3ff1b;
+  padding: 9px 11px 5px 14px;
+  margin-top: 13px;
+  scroll-margin-block: 14px;
+  background: linear-gradient(155deg, #283e52, #152234);
+}
+.seat-mixer-row {
+  display: flex;
+  align-items: center;
+}
+.seat-mixer-title {
+  flex: 1;
+  min-width: 0;
+}
+.seat-mixer-title > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+.seat-mixer-title span {
+  font-size: 12px;
+  color: var(--room-quiet);
+}
+.seat-mixer-row button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--paper);
+  border: 0;
+  background: transparent;
+}
+.seat-mixer-row button:hover {
+  background: #cee3ff1b;
+}
+.seat-mixer-row button[aria-pressed="true"] {
+  color: var(--danger);
+}
+.room-seat-dock {
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  width: min(356px, 100%);
+  display: grid;
+  justify-items: end;
+  gap: 5px;
+  pointer-events: none;
+}
+.seat-dock-toggle,
+.seat-dock-content {
+  pointer-events: auto;
+}
+.room-shell[data-controls="hidden"]:not(:has(dialog[open])) .seat-dock-toggle {
+  pointer-events: none;
+}
+.seat-dock-toggle {
+  padding: 0 13px;
+  gap: 6px;
+  font-size: 14px;
+  background: rgb(13 23 35 / 88%);
+}
+.seat-dock-content {
+  position: static;
+  margin: 0;
+  padding: 15px;
+  width: 100%;
+  min-width: 0;
+  max-height: calc(
+    100dvh - 155px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+  );
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #122030;
+}
+.room-shell .seat-dock-content .room-section-heading h2 {
+  font-size: 15px;
+}
+@media (max-width: 350px) {
+  .seat-dock-content {
+    padding-inline: 9px;
+  }
+  .room-shell .seat-dock-content .room-online-count {
+    font-size: 12px;
+  }
+}

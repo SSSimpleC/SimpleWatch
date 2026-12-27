@@ -89,6 +89,8 @@ describe("voice policy", () => {
       { kind: "audiooutput" as const, deviceId: "speaker", groupId: "group-a" },
     ];
     expect(concreteInputDeviceId({ deviceId: "known" })).toBe("known");
+    expect(concreteInputDeviceId({ deviceId: "system-default" })).toBe("");
+    expect(concreteInputDeviceId({ deviceId: "__proto__" })).toBe("");
     expect(concreteInputDeviceId({ deviceId: "default" }, devices)).toBe("");
     expect(
       concreteInputDeviceId(

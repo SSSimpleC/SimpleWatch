@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type { AudioPreferences } from "./preferences.js";
+import type { AudioPreferenceEdit, AudioPreferences } from "./preferences.js";
 import {
   getMicrophoneGain,
   loadPreferences,
@@ -18,6 +18,8 @@ import {
   type VoiceBootstrap,
 } from "./voice-credentials.js";
 import type { VoiceSession } from "./voice/session.js";
+import { RoomEntryCues } from "./voice/sound-cues.js";
+import { noiseLevelFor } from "./voice/policy.js";
 import { canStartGlobalPushToTalk } from "./voice/push-to-talk-key.js";
 import {
   trackVoiceOwnerRelease,
@@ -59,6 +61,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   const latest = useRef(options);
   latest.current = options;
   const session = useRef<VoiceSession | null>(null);
+  const [entryCues] = useState(() => new RoomEntryCues());
   const teardown = useRef<Promise<void>>(Promise.resolve());
   const [state, setState] = useState(initialVoiceState);
   const [diagnostics, setDiagnostics] = useState<VoiceDiagnostics | null>(null);
@@ -199,6 +202,8 @@ export function useRoomVoice(options: RoomVoiceOptions) {
         owner = new Session({
           accountId,
           roomId,
+          entryCues,
+          cuesEnabled: () => latest.current.preferences.soundCues !== false,
           members: [...latest.current.members],
           settings: settings(),
           resolveMicrophoneGain: (deviceId) =>
@@ -268,8 +273,25 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     session.current?.updateSettings(settings());
   }, [mixKey, state.activeInputDeviceId]);
   useEffect(() => {
+    if (options.enabled && options.memberId && !released)
+      entryCues.observe(
+        options.roomId,
+        options.memberId,
+        options.members,
+        options.preferences.soundCues !== false &&
+          options.preferences.callVolume > 0,
+      );
     session.current?.updateMembers([...options.members]);
-  }, [options.members]);
+  }, [
+    entryCues,
+    options.enabled,
+    options.memberId,
+    options.members,
+    options.preferences.callVolume,
+    options.preferences.soundCues,
+    options.roomId,
+    released,
+  ]);
   useEffect(() => {
     if (appliedPtt.current === options.preferences.pushToTalk) return;
     appliedPtt.current = options.preferences.pushToTalk;
@@ -318,7 +340,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     cancelRestore.current?.();
     ++command.current;
     setRestoreBlocked(false);
-    void session.current?.closeMicrophone();
+    void session.current?.closeMicrophone(true);
     const accountId = latest.current.accountId;
     if (accountId && useSession.getState().account?.id === accountId)
       setMicrophoneOnEntry(accountId, false);
@@ -352,7 +374,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     accountId: string,
     ptt: boolean,
   ) {
-    void owner.openMicrophone(ptt).then(() => {
+    void owner.openMicrophone(ptt, true).then(() => {
       if (
         id !== command.current ||
         session.current !== owner ||
@@ -369,28 +391,46 @@ export function useRoomVoice(options: RoomVoiceOptions) {
 
   // This callback is only called by this room's own mixer. Storage events from
   // other tabs may change settings but cannot open the microphone.
-  function changePreferences(next: AudioPreferences) {
+  function changePreferences(edit: AudioPreferenceEdit) {
     const accountId = latest.current.accountId;
     if (!accountId || useSession.getState().account?.id !== accountId) return;
     const before = loadPreferences(accountId);
+    const next = edit(before);
     const owner = session.current;
     const changedSource =
-      before.inputDeviceId !== next.inputDeviceId || before.mode !== next.mode;
+      before.inputDeviceId !== next.inputDeviceId ||
+      before.mode !== next.mode ||
+      (noiseLevelFor(before) === 0) !== (noiseLevelFor(next) === 0);
     const changedPTT = before.pushToTalk !== next.pushToTalk;
+    // Unidentified inputs have no persistent gain. Never promote a muted
+    // track to an unidentified or different device at unity on a recapture.
+    const stopInstead = changedSource && owner?.isInputSilenced();
     if (changedPTT) {
       // Arming a key is not permission to switch to an always-live mic.
       ++command.current;
       setRestoreBlocked(false);
-      next = { ...next, microphoneOnEntry: false };
       void owner?.closeMicrophone();
     }
     if (changedSource || changedPTT) cancelRestore.current?.();
     const intent = owner?.getState();
-    savePreferences(next, accountId);
+    savePreferences(edit, accountId);
+    const saved = loadPreferences(accountId);
+    if (stopInstead) {
+      ++command.current;
+      setMicrophoneOnEntry(accountId, false);
+      void owner?.closeMicrophone();
+      return;
+    }
     if (
       owner &&
       changedSource &&
       !changedPTT &&
+      saved.inputDeviceId === next.inputDeviceId &&
+      saved.mode === next.mode &&
+      saved.pushToTalk === next.pushToTalk &&
+      noiseLevelFor(saved) === noiseLevelFor(next) &&
+      (!intent?.activeInputDeviceId ||
+        getMicrophoneGain(saved, intent.activeInputDeviceId) > 0) &&
       intent?.connection === "connected" &&
       (intent.microphone === "armed" ||
         intent.microphone === "transmitting" ||
@@ -399,7 +439,6 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       latest.current.enabled
     ) {
       ++command.current;
-      const saved = loadPreferences(accountId);
       owner.updateSettings(
         voiceMixSettings(
           saved,
@@ -434,9 +473,23 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       void session.current?.enableAudio();
     },
     toggleMicrophone,
+    changeTemporaryGain: (value: number) => {
+      const accountId = latest.current.accountId;
+      const owner = session.current;
+      if (
+        !owner ||
+        !accountId ||
+        useSession.getState().account?.id !== accountId
+      )
+        return;
+      if (owner.setTemporaryGain(value) && owner.isInputSilenced()) {
+        ++command.current;
+        setMicrophoneOnEntry(accountId, false);
+      }
+    },
     closeMicrophone,
-    pressToTalk: (pressed: boolean) => {
-      void session.current?.setPushToTalkPressed(pressed);
+    pressToTalk: (pressed: boolean, regularRelease = false) => {
+      void session.current?.setPushToTalkPressed(pressed, regularRelease);
     },
     retry: () => {
       setReleased(false);

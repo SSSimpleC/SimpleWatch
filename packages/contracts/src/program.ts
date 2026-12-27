@@ -45,6 +45,7 @@ export const watchRangeSchema = z
 
 export const watchCoverageSchema = z.object({
   historyId: idSchema,
+  resumePositionSec: z.number().positive().nullable().optional(),
   durationMs: z.number().int().nonnegative().nullable(),
   coveredMs: z.number().int().nonnegative(),
   coveredRatio: z.number().min(0).max(1),
@@ -107,6 +108,9 @@ export const activateProgramQueueItemCommandSchema = z.object({
   kind: z.literal("activate-queue-item"),
   programQueueId: idSchema,
   programItemId: idSchema,
+  resumeHistoryId: idSchema.optional(),
+  restartHistoryId: idSchema.optional(),
+  playNow: z.boolean().optional(),
   departureDecision: departureDecisionSchema.optional(),
 });
 export type ActivateProgramQueueItemCommand = z.infer<

@@ -7,3 +7,4 @@ tmp/
 IMPLEMENTATION_PLAN.md
 conda-win-64.lock
 apps/web/src/vendor/mediamtx-reader.js
+apps/web/public/voice/rnnoise-0.8.3/

@@ -76,6 +76,8 @@ const workerHeartbeatTimer = setInterval(() => {
   void sendWorkerHeartbeat();
 }, 15_000);
 workerHeartbeatTimer.unref();
+// A large media job must not block session revocations.
+void runOutbox();
 
 while (true) {
   if (Date.now() >= nextEdgeReconciliationAt) {
@@ -132,40 +134,6 @@ while (true) {
       // 或单个目录项异常不能终止整个 Worker。
       console.error("SFTP 扫描或导入登记暂不可用", error);
     }
-  }
-  try {
-    const outboxResponse = await callApi("/api/v1/internal/outbox/claim", {
-      method: "POST",
-      body: JSON.stringify({ workerId: config.workerId }),
-    });
-    if (outboxResponse.ok && outboxResponse.status !== 204) {
-      const item = (await outboxResponse.json()) as {
-        id: string;
-        kind: string;
-        payload: unknown;
-        leaseToken: string;
-      };
-      try {
-        await processOutboxItem(item, {
-          livekit,
-          mediamtxControlUrl: config.mediamtxControlUrl,
-        });
-        await submitOutboxResult(item.id, "complete", {
-          leaseToken: item.leaseToken,
-        });
-      } catch (error) {
-        await submitOutboxResult(item.id, "fail", {
-          leaseToken: item.leaseToken,
-          error: errorMessage(error),
-        });
-      }
-      continue;
-    }
-    if (!outboxResponse.ok) {
-      console.error(`Outbox 领取失败：HTTP ${outboxResponse.status}`);
-    }
-  } catch (error) {
-    console.error("Outbox 服务暂不可用", error);
   }
   let response: Response;
   try {
@@ -267,6 +235,47 @@ while (true) {
   }
 }
 
+async function runOutbox(): Promise<void> {
+  while (true) {
+    try {
+      const outboxResponse = await callApi("/api/v1/internal/outbox/claim", {
+        method: "POST",
+        signal: AbortSignal.timeout(5000),
+        body: JSON.stringify({ workerId: config.workerId }),
+      });
+      if (outboxResponse.ok && outboxResponse.status !== 204) {
+        const item = (await outboxResponse.json()) as {
+          id: string;
+          kind: string;
+          payload: unknown;
+          leaseToken: string;
+        };
+        try {
+          await processOutboxItem(item, {
+            livekit,
+            mediamtxControlUrl: config.mediamtxControlUrl,
+          });
+          await submitOutboxResult(item.id, "complete", {
+            leaseToken: item.leaseToken,
+          });
+        } catch (error) {
+          await submitOutboxResult(item.id, "fail", {
+            leaseToken: item.leaseToken,
+            error: errorMessage(error),
+          });
+        }
+        continue;
+      }
+      if (!outboxResponse.ok) {
+        console.error(`Outbox 领取失败：HTTP ${outboxResponse.status}`);
+      }
+    } catch (error) {
+      console.error("Outbox 服务暂不可用", error);
+    }
+    await delay(1500);
+  }
+}
+
 function callApi(path: string, init: RequestInit): Promise<Response> {
   return fetch(new URL(path, config.apiOrigin), {
     ...init,
@@ -356,6 +365,7 @@ async function submitOutboxResult(
 ): Promise<void> {
   const response = await callApi(`/api/v1/internal/outbox/${id}/${action}`, {
     method: "POST",
+    signal: AbortSignal.timeout(5000),
     body: JSON.stringify(body),
   });
   if (!response.ok) {

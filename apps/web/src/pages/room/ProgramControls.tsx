@@ -9,6 +9,11 @@ import {
 
 import type { MediaItem } from "../../api.js";
 import { Icon } from "../../components/Prism.js";
+import {
+  bindPictureInPicture,
+  type PictureInPictureState,
+} from "./picture-in-picture.js";
+import "./picture-in-picture.css";
 
 interface ControlsProps {
   readonly videoRef: RefObject<HTMLVideoElement | null>;
@@ -285,6 +290,10 @@ export function ProgramControls(props: ControlsProps) {
               </select>
             </label>
           )}
+          <PictureInPictureButton
+            videoRef={videoRef}
+            soundUnlocked={soundUnlocked}
+          />
           <button
             type="button"
             className="room-tool room-web-fullscreen"
@@ -308,6 +317,51 @@ export function ProgramControls(props: ControlsProps) {
         </div>
       </div>
     </div>
+  );
+}
+
+function PictureInPictureButton({
+  videoRef,
+  soundUnlocked,
+}: Pick<ControlsProps, "videoRef" | "soundUnlocked">) {
+  const [state, setState] = useState<PictureInPictureState>();
+  const control = useRef<ReturnType<typeof bindPictureInPicture> | null>(null);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const binding = bindPictureInPicture(video, setState);
+    control.current = binding;
+    return () => {
+      control.current = null;
+      binding.dispose();
+    };
+  }, [videoRef]);
+
+  if (!state || (!soundUnlocked && !state.active)) return null;
+  if (!state.available && !state.notice) return null;
+  const label = state.active ? "退出画中画" : "画中画";
+  return (
+    <>
+      {state.available && (
+        <button
+          type="button"
+          className="room-tool room-pip"
+          title={label}
+          aria-label={label}
+          aria-pressed={state.active}
+          aria-busy={state.pending}
+          disabled={state.pending}
+          onClick={() => void control.current?.toggle(soundUnlocked)}
+        >
+          <Icon name="pip" size={21} />
+        </button>
+      )}
+      {state.notice && (
+        <span role="status" className="room-pip-notice">
+          {state.notice}
+        </span>
+      )}
+    </>
   );
 }
 

@@ -1,5 +1,14 @@
 import type { TrackPublishOptions } from "livekit-client";
 import type { VoiceMember, VoiceMode, VoiceSettings } from "./types.js";
+import { isNoiseLevel, type NoiseLevel } from "./types.js";
+import { isRememberableMicrophoneDevice } from "../preferences.js";
+
+export function noiseLevelFor(
+  settings: Pick<VoiceSettings, "mode" | "noiseLevel">,
+): NoiseLevel {
+  if (settings.mode === "original") return 0;
+  return isNoiseLevel(settings.noiseLevel) ? settings.noiseLevel : 2;
+}
 
 export function volumeGain(
   value: number,
@@ -26,17 +35,18 @@ export function normalizeVoiceSettings(settings: VoiceSettings): VoiceSettings {
       ? { outputDeviceId: settings.outputDeviceId }
       : {}),
     mode: settings.mode === "original" ? "original" : "dialogue",
+    noiseLevel: noiseLevelFor(settings),
   };
 }
 
 export function captureConstraints(
-  settings: Pick<VoiceSettings, "mode" | "inputDeviceId">,
+  settings: Pick<VoiceSettings, "mode" | "inputDeviceId" | "noiseLevel">,
   relaxed = false,
 ): MediaTrackConstraints {
   const dialogue = settings.mode === "dialogue";
   return {
     echoCancellation: dialogue,
-    noiseSuppression: dialogue,
+    noiseSuppression: noiseLevelFor(settings) > 0,
     autoGainControl: dialogue,
     ...(settings.inputDeviceId
       ? { deviceId: { exact: settings.inputDeviceId } }
@@ -65,7 +75,7 @@ export function concreteInputDeviceId(
   > = [],
 ): string {
   const concrete = (id: string | undefined): id is string =>
-    Boolean(id && id !== "default" && id !== "communications");
+    Boolean(id && isRememberableMicrophoneDevice(id));
   if (concrete(settings.deviceId)) return settings.deviceId;
   if (!settings.groupId) return "";
   const matches = new Set(

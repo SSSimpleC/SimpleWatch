@@ -1,0 +1,34 @@
+.room-shell .room-tool.room-pip[aria-pressed="true"] {
+  color: var(--accent);
+  background: rgb(150 242 213 / 12%);
+}
+.room-shell .room-pip-notice {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 6px);
+  right: 8px;
+  max-width: calc(100% - 16px);
+  padding: 8px 14px;
+  border: 1px solid var(--room-rim);
+  border-radius: 16px;
+  color: var(--paper);
+  background: var(--room-frost);
+  box-shadow: var(--room-light);
+  font-size: 14px;
+  pointer-events: none;
+}
+
+/* Keep the play cluster centered until the subtitle / PiP tools need room. */
+@container room-player (width >= 610px) {
+  .room-shell .room-controls-row:has(.room-pip) {
+    grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
+  }
+}
+@container room-player (width < 610px) {
+  .room-shell .room-controls-row:has(.room-pip) .room-view-tools,
+  .room-shell .room-controls-row:has(.room-pip) .room-audio-zone {
+    flex-shrink: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}

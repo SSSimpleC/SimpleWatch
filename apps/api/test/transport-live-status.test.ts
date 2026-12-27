@@ -33,7 +33,16 @@ function harness(mediamtxControlUrl = "http://mediamtx:9997") {
   });
   vi.stubGlobal("fetch", fetchMock);
   const database = {
-    prepare: () => ({ get: () => ({ live_path: "program" }) }),
+    prepare: () => ({
+      get: () => ({
+        live_path: "program",
+        host_member_id: "0198a1c2-4b20-7a11-8000-000000000001",
+        member_id: "0198a1c2-4b20-7a11-8000-000000000001",
+        device_id: "0198a1c2-4b20-7a11-8000-000000000002",
+        acquired_at: 1,
+        revision: 1,
+      }),
+    }),
   } as unknown as AppDatabase;
   const service = new TransportService(database, {
     mediaJwtSecret: "test-live-media-secret-at-least-32-bytes",

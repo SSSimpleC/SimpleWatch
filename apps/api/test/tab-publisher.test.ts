@@ -5,9 +5,10 @@ import { AuthService } from "../src/services/auth-service.js";
 import { EdgeTaskService } from "../src/services/edge-task-service.js";
 import { ProgramService } from "../src/services/program-service.js";
 import { RoomService } from "../src/services/room-service.js";
+import { OutboxService } from "../src/services/outbox-service.js";
 import { TransportService } from "../src/services/transport-service.js";
 
-async function setup() {
+async function setup(withViewer = false) {
   let timestamp = 1_750_000_000_000;
   const now = () => timestamp;
   const db = openDatabase({ databasePath: ":memory:", now });
@@ -32,7 +33,12 @@ async function setup() {
     now,
   });
   const password = "tested-web-tab-room-passphrase";
-  await auth.provisionAccounts([{ username: "Host", role: "host", password }]);
+  await auth.provisionAccounts([
+    { username: "Host", role: "host", password },
+    ...(withViewer
+      ? [{ username: "Viewer", role: "viewer" as const, password }]
+      : []),
+  ]);
   const login = () => auth.login("Host", password, "127.0.0.1");
   const { sessionToken } = await login();
   const host = auth.authenticate(sessionToken);
@@ -89,10 +95,12 @@ async function setup() {
   const kicks = () =>
     db
       .prepare(
-        "SELECT payload_json FROM service_outbox WHERE kind='mediamtx.kick-sessions'",
+        "SELECT payload_json FROM service_outbox WHERE kind IN ('mediamtx.kick-sessions','mediamtx.drain-path')",
       )
       .all();
   return {
+    outbox: new OutboxService(db, now),
+    db,
     rooms,
     transport,
     host,
@@ -107,6 +115,7 @@ async function setup() {
     auth,
     login,
     sessionToken,
+    password,
     advance: (ms: number) => {
       timestamp += ms;
     },
@@ -114,6 +123,247 @@ async function setup() {
 }
 
 describe("room-scoped browser publishing", () => {
+  it("binds WHEP to the viewer lease across async issuance, but not to a rotating cookie", async () => {
+    const h = await setup(true);
+    h.live();
+    const login = () => h.auth.login("Viewer", h.password, "127.0.0.1");
+    const first = await login();
+    h.rooms.getAccountRoomState(h.auth.authenticate(first.sessionToken));
+    h.advance(24 * 3600000 + 1);
+    const viewer = h.rooms.authenticate(first.sessionToken);
+    const rotating = h.transport.issueCredential(viewer, "whep");
+    const renewed = h.auth.resume(first.sessionToken);
+    const request = {
+      token: (await rotating).token,
+      path: h.obs.path,
+      action: "read",
+    };
+    await h.transport.authorizeMedia(request);
+    const second = await login();
+    const pending = h.transport.issueCredential(
+      h.rooms.authenticate(renewed.sessionToken),
+      "whep",
+    );
+    h.rooms.takeoverAccountRoom(
+      h.auth.authenticate(second.sessionToken),
+      h.roomId,
+    );
+    await expect(pending).rejects.toThrow("观看席位已失效");
+    await expect(h.transport.authorizeMedia(request)).rejects.toThrow(
+      "观看席位已失效",
+    );
+    const next = h.rooms.authenticate(second.sessionToken);
+    expect(next.memberId).toBe(viewer.memberId);
+    const grant = await h.transport.issueCredential(next, "whep");
+    await h.transport.authorizeMedia({ ...request, token: grant.token });
+  });
+
+  it.each([undefined, "obs-before-reset"])(
+    "fences OBS on account reprovisioning with session %s",
+    async (id) => {
+      const h = await setup();
+      h.live();
+      const publish = () =>
+        h.transport.authorizeMedia({ ...h.obs, action: "publish", id });
+      await publish();
+      await h.auth.provisionAccounts([
+        { username: "Host", role: "host", password: h.password },
+      ]);
+      const { sessionToken } = await h.login();
+      h.rooms.createAccountRoom(h.auth.authenticate(sessionToken), h.obs.path);
+      h.rooms.applyCommand(h.rooms.authenticate(sessionToken), {
+        commandId: randomUUID(),
+        expectedRevision: 0,
+        effectiveAtServerMs: 0,
+        command: { kind: "select-live" },
+      });
+      await expect(publish()).rejects.toThrow();
+      const closedAt = () =>
+        h.db
+          .prepare<
+            [string],
+            { closed_at: number | null }
+          >("SELECT closed_at FROM media_transport_sessions WHERE room_id = ?")
+          .get(h.roomId)?.closed_at;
+      if (id) expect(closedAt()).toBeNull();
+      let task = h.outbox.claim("worker")!;
+      while (task.kind === "rtc.remove-participant") {
+        h.outbox.complete(task.id, task.leaseToken);
+        task = h.outbox.claim("worker")!;
+      }
+      expect(task).toMatchObject({
+        kind: "mediamtx.drain-path",
+        payload: {
+          roomId: h.roomId,
+          drainPath: h.obs.path,
+          sessionIds: id ? [id] : [],
+        },
+      });
+      h.outbox.complete(task.id, task.leaseToken);
+      if (id) expect(closedAt()).toBeTypeOf("number");
+      await h.transport.authorizeMedia({
+        ...h.obs,
+        action: "publish",
+        id: "next",
+      });
+    },
+  );
+
+  it("drains the retired OBS path on rotation even without a session ID", async () => {
+    const h = await setup();
+    h.live();
+    const publish = () =>
+      h.transport.authorizeMedia({ ...h.obs, action: "publish" });
+    await publish();
+    const rotated = h.transport.rotateStablePublishCredential();
+    const drain = h.outbox.claim("worker")!;
+    expect(drain).toMatchObject({
+      kind: "mediamtx.drain-path",
+      payload: { drainPath: h.obs.path, sessionIds: [] },
+    });
+    await expect(publish()).rejects.toThrow();
+    await h.transport.authorizeMedia({ ...rotated, action: "publish" });
+    h.outbox.complete(drain.id, drain.leaseToken);
+    await expect(publish()).rejects.toThrow();
+  });
+
+  it("requires a fresh live start after an expired host lease", async () => {
+    const h = await setup();
+    h.live();
+    const publish = () =>
+      h.transport.authorizeMedia({ ...h.obs, action: "publish" });
+    await publish();
+    h.advance(8 * 24 * 60 * 60 * 1000);
+    expect(() => h.auth.authenticate(h.sessionToken)).toThrow();
+    await expect(publish()).rejects.toThrow();
+    const { sessionToken } = await h.login();
+    const host = h.auth.authenticate(sessionToken);
+    h.rooms.takeoverAccountRoom(host, h.roomId);
+    const state = h.rooms.getSnapshot(h.roomId);
+    expect(state).toMatchObject({ mode: "idle", revision: 2 });
+    const drain = h.outbox.claim("worker")!;
+    expect(drain).toMatchObject({
+      kind: "mediamtx.drain-path",
+      payload: { drainPath: h.obs.path },
+    });
+    h.outbox.complete(drain.id, drain.leaseToken);
+    await expect(publish()).rejects.toThrow();
+    h.rooms.applyCommand(h.rooms.authenticate(sessionToken), {
+      commandId: randomUUID(),
+      expectedRevision: state.revision,
+      effectiveAtServerMs: 0,
+      command: { kind: "select-live" },
+    });
+    await publish();
+  });
+
+  it("only admits OBS while live, even across forced closure and stable path reuse", async () => {
+    const h = await setup();
+    const publish = () =>
+      h.transport.authorizeMedia({ ...h.obs, action: "publish" });
+    await expect(publish()).rejects.toThrow();
+    h.live();
+    await publish();
+    h.advance(100);
+    h.rooms.closeActiveRoom(h.host.account_id);
+    expect(h.kicks()).toHaveLength(1);
+    expect(JSON.stringify(h.kicks())).toContain(h.obs.path);
+    await expect(publish()).rejects.toThrow();
+    h.rooms.createAccountRoom(h.host, h.transport.getStablePublishPath());
+    await expect(publish()).rejects.toThrow();
+    const next = h.rooms.authenticate(h.sessionToken);
+    h.rooms.applyCommand(next, {
+      commandId: randomUUID(),
+      expectedRevision: 0,
+      effectiveAtServerMs: 0,
+      command: { kind: "select-live" },
+    });
+    await expect(publish()).rejects.toThrow();
+    await expect(
+      h.transport.issueCredential(next, "whep"),
+    ).rejects.toMatchObject({ code: "LIVE_DRAINING" });
+    expect(await h.transport.getLiveStatus(next.roomId)).toMatchObject({
+      state: "offline",
+      draining: true,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    let task = h.outbox.claim("worker");
+    while (task && task.kind !== "mediamtx.drain-path") {
+      h.outbox.complete(task.id, task.leaseToken);
+      task = h.outbox.claim("worker");
+    }
+    if (!task) throw new Error("missing drain");
+    await expect(publish()).rejects.toThrow();
+    h.outbox.complete(task.id, task.leaseToken);
+    await publish();
+  });
+
+  it("invalidates existing OBS readers and denies stale grants after a same-room restart", async () => {
+    const h = await setup();
+    const read = () => h.transport.issueCredential(h.seat, "whep");
+    await expect(read()).rejects.toThrow();
+    h.live();
+    const old = {
+      token: (await read()).token,
+      path: h.obs.path,
+      action: "read",
+      id: "old-reader",
+    };
+    await h.transport.authorizeMedia(old);
+    h.rooms.applyCommand(h.seat, {
+      commandId: randomUUID(),
+      expectedRevision: 1,
+      effectiveAtServerMs: 0,
+      command: { kind: "leave-live" },
+    });
+    expect(JSON.stringify(h.kicks())).toContain("old-reader");
+    await expect(h.transport.authorizeMedia(old)).rejects.toThrow();
+    h.live();
+    const task = h.outbox.claim("worker")!;
+    expect(task.kind).toBe("mediamtx.drain-path");
+    h.db
+      .prepare("UPDATE service_outbox SET state = 'failed' WHERE id = ?")
+      .run(task.id);
+    await expect(read()).rejects.toThrow();
+    expect(h.outbox.claim("worker")).toBeNull();
+    h.advance(30_000);
+    const retried = h.outbox.claim("worker")!;
+    expect(retried.id).toBe(task.id);
+    expect(() => h.outbox.complete(task.id, task.leaseToken)).toThrow();
+    h.outbox.complete(retried.id, retried.leaseToken);
+    await expect(h.transport.authorizeMedia(old)).rejects.toThrow();
+    await read();
+  });
+
+  it("fences legacy paths only on the next explicit live start", async () => {
+    const h = await setup();
+    h.db
+      .prepare("UPDATE broadcast_credentials SET created_at = created_at - 1")
+      .run();
+    expect(h.kicks()).toHaveLength(0);
+    h.live();
+    expect(h.kicks()).toHaveLength(1);
+    const task = h.outbox.claim("worker")!;
+    expect(task.kind).toBe("mediamtx.drain-path");
+    await expect(h.transport.issueCredential(h.seat, "whep")).rejects.toThrow();
+    h.outbox.complete(task.id, task.leaseToken);
+    await h.transport.issueCredential(h.seat, "whep");
+  });
+
+  it("leaves OBS alone on viewer departure or a rejected host leave", async () => {
+    const h = await setup(true);
+    h.live();
+    const publish = () =>
+      h.transport.authorizeMedia({ ...h.obs, action: "publish", id: "obs-id" });
+    await publish();
+    const viewer = await h.auth.login("Viewer", h.password, "127.0.0.1");
+    h.rooms.getAccountRoomState(h.auth.authenticate(viewer.sessionToken));
+    h.rooms.leave(h.rooms.authenticate(viewer.sessionToken));
+    expect(() => h.rooms.leave(h.seat)).toThrow("主持人");
+    expect(h.kicks()).toHaveLength(0);
+    await publish();
+  });
+
   it("reserves one concurrent grant and keeps a connecting publisher exclusive", async () => {
     const h = await setup();
     h.live();
@@ -272,9 +522,20 @@ describe("room-scoped browser publishing", () => {
       await expect(h.transport.authorizeMedia(tab)).rejects.toThrow();
       const kicks = JSON.stringify(h.kicks());
       expect(kicks).toContain("tab-id");
-      if (reason === "logout" || reason === "new revision") {
-        expect(kicks).not.toContain("obs-id");
+      if (reason !== "takeover") {
+        expect(kicks).toContain("obs-id");
         expect(kicks).toContain("read-id");
+        if (reason === "logout") {
+          h.rooms.getAccountRoomState(h.host);
+          expect(h.rooms.getSnapshot(h.roomId).mode).toBe("idle");
+        }
+        await expect(
+          h.transport.authorizeMedia({
+            ...h.obs,
+            action: "publish",
+            id: "retry",
+          }),
+        ).rejects.toThrow();
       }
     },
   );

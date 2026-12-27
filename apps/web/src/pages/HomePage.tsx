@@ -237,7 +237,7 @@ export function HomePage() {
   }
 
   async function takeover() {
-    if (takingOver || submitting) return;
+    if (takingOver || submitting || destination?.state !== "taken-over") return;
     const accountId = useSession.getState().account?.id;
     if (!accountId) return;
     const generation = currentSessionGeneration();
@@ -252,10 +252,14 @@ export function HomePage() {
     try {
       const next = await api<AccountDestination>("/api/v1/room/takeover", {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify({ expectedRoomId: destination.roomId }),
         signal: AbortSignal.timeout(10_000),
       });
       if (!current()) return;
+      if (next.state === "room" && next.roomId !== destination.roomId) {
+        setMessage("放映室已变化，请刷新后重新确认席位");
+        return;
+      }
       setDestination(next);
       routeDestination(next);
     } catch (error) {

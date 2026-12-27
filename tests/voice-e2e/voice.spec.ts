@@ -8,6 +8,16 @@ import {
   type Page,
 } from "@playwright/test";
 import { installStableMicrophones } from "./capture-fixture.js";
+import {
+  closeVoiceSettings,
+  enableVoiceOutput,
+  expectRemoteLevel,
+  expectVoiceJoined,
+  memberButton,
+  openVoiceSettings,
+  voiceDock,
+  voiceStatus,
+} from "./voice-ui.js";
 
 const rtc = new RoomServiceClient(
   "http://127.0.0.1:17880",
@@ -192,11 +202,7 @@ async function createRoom(page: Page): Promise<string> {
   await expect(page).toHaveURL(/\/room\//);
   const roomId = new URL(page.url()).pathname.split("/").at(-1);
   if (!roomId) throw new Error("Missing test room");
-  await expect(
-    page
-      .locator(".voice-panel__desktop")
-      .getByText("已加入语音频道", { exact: true }),
-  ).toBeVisible();
+  await expectVoiceJoined(page);
   return roomId;
 }
 
@@ -328,10 +334,10 @@ async function audioEvidence(page: Page) {
         time: context.currentTime,
       })),
       levels: [
-        ...document.querySelectorAll<HTMLMeterElement>(
-          ".voice-panel__desktop meter",
-        ),
-      ].map((meter) => meter.value),
+        ...document.querySelectorAll<HTMLElement>(".seat-list .voice-avatar"),
+      ].map((avatar) =>
+        Number(avatar.style.getPropertyValue("--person-energy")),
+      ),
       analyserRms: (
         window as unknown as InstrumentedWindow
       ).voiceAnalyserObservations.map((analyser) => {
@@ -406,7 +412,7 @@ async function microphoneDeviceEvidence(page: Page) {
           device.kind === "audioinput" &&
           device.deviceId ===
             document.querySelector<HTMLSelectElement>(
-              '.voice-panel__desktop select[id$="-input"]',
+              '.voice-options select[id$="-input"]',
             )?.value,
       ),
       tracks: (
@@ -437,13 +443,6 @@ async function microphoneDeviceEvidence(page: Page) {
         })),
     };
   });
-}
-
-async function enableVoiceOutput(page: Page) {
-  const button = page
-    .locator(".voice-panel__desktop")
-    .getByRole("button", { name: /^(启用|恢复)语音收听$/ });
-  if (await button.isVisible()) await button.click();
 }
 
 async function expectSilentDecoderBridges(page: Page, count: number) {
@@ -497,17 +496,16 @@ async function observeSustainedPlayback(page: Page): Promise<void> {
     };
     frameHandle = video.requestVideoFrameCallback(onFrame);
     const timer = window.setInterval(() => {
-      for (const meter of document.querySelectorAll<HTMLMeterElement>(
-        '.voice-panel__desktop meter[aria-label$=" 收听电平"]',
+      for (const button of document.querySelectorAll<HTMLButtonElement>(
+        ".seat-list .seat-mix-trigger",
       )) {
-        const name = meter.getAttribute("aria-label")!;
+        const name = button.getAttribute("aria-label")!;
+        const avatar = button.querySelector<HTMLElement>(".voice-avatar");
+        const level = Number(avatar?.style.getPropertyValue("--person-energy"));
         sample.remoteNonzeroTicks[name] ??= 0;
         sample.remotePeaks[name] ??= 0;
-        if (meter.value > 0) sample.remoteNonzeroTicks[name] += 1;
-        sample.remotePeaks[name] = Math.max(
-          sample.remotePeaks[name],
-          meter.value,
-        );
+        if (level > 0) sample.remoteNonzeroTicks[name] += 1;
+        sample.remotePeaks[name] = Math.max(sample.remotePeaks[name], level);
       }
     }, 200);
     target.voiceSustainedProbe = {
@@ -539,20 +537,33 @@ async function stopSustainedPlayback(page: Page): Promise<void> {
 }
 
 async function slider(
-  page: Page,
+  panel: Locator,
   label: string,
   value: number,
   maximum: number,
 ) {
-  const control = page
-    .locator(".voice-panel__desktop")
-    .getByRole("slider", { name: label, exact: true });
+  const control = panel.getByRole("slider", { name: label, exact: true });
+  await expect(control).toHaveAttribute("max", String(maximum));
   await control.focus();
   await control.press(value > maximum / 2 ? "End" : "Home");
   const difference = value > maximum / 2 ? maximum - value : value;
   for (let index = 0; index < difference; index += 1)
     await control.press(value > maximum / 2 ? "ArrowLeft" : "ArrowRight");
   await expect(control).toHaveValue(String(value));
+}
+
+async function openHostMixer(page: Page) {
+  const trigger = memberButton(page, "Host");
+  await trigger.click();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  const mixer = page.getByRole("dialog", {
+    name: "Host 收听音量",
+    exact: true,
+  });
+  const volume = mixer.getByRole("slider", { name: "Host 收听音量" });
+  await expect(volume).toBeFocused();
+  await expect(volume).toBeInViewport();
+  return { mixer, volume, trigger };
 }
 
 function duckingControls(panel: Locator) {
@@ -573,11 +584,11 @@ function duckingControls(panel: Locator) {
 }
 
 async function expectAlignedFaders(panel: Locator) {
-  const faders = panel.locator(
-    ":is(.voice-panel__master, .voice-panel__self, .voice-panel__channel) > .voice-level",
+  // Microphone gain, voice master, program and (when opted in) duck amount.
+  const faders = panel.locator(".voice-option-group > .voice-level");
+  await expect(faders).toHaveCount(
+    (await duckingControls(panel).toggle.isChecked()) ? 4 : 3,
   );
-  // This fixture contains the viewer and exactly one other member.
-  await expect(faders).toHaveCount(3);
   const positions = await faders.evaluateAll((rows) =>
     rows.map((row) => {
       const track = row.querySelector(".voice-level__track");
@@ -625,22 +636,20 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       const viewer = await client(browser);
       clients.push(viewer);
       await login(viewer.page, name);
-      await expect(
-        viewer.page
-          .locator(".voice-panel__desktop")
-          .getByText("已加入语音频道", { exact: true }),
-      ).toBeVisible();
+      await expectVoiceJoined(viewer.page);
     }
     await expect
       .poll(async () => (await rtc.listParticipants(`voice:${roomId}`)).length)
       .toBe(5);
     for (const { page } of clients) {
       expect(await captureCount(page)).toBe(0);
-      await expect(
-        page
-          .locator(".voice-panel__desktop")
-          .getByRole("slider", { name: "语音总音量", exact: true }),
-      ).toHaveValue("50");
+      const dock = voiceDock(page);
+      await dock.getByRole("button", { name: "静音所有语音" }).hover();
+      const master = dock.getByRole("slider", { name: "语音总音量" });
+      await expect(master).toHaveValue("50");
+      await expect(master).toHaveAttribute("aria-orientation", "vertical");
+      await master.press("Escape");
+      await expect(master).toBeHidden();
     }
     const participants = await rtc.listParticipants(`voice:${roomId}`);
     expect(
@@ -653,11 +662,10 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
     await host.page
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
-    await expect(
-      host.page
-        .locator(".voice-panel__desktop")
-        .getByText("麦克风开启 · 正在发送", { exact: true }),
-    ).toBeVisible();
+    await expect(voiceStatus(host.page)).toHaveAttribute(
+      "title",
+      /麦克风开启 · 正在发送$/,
+    );
     await expect
       .poll(async () =>
         (await rtc.listParticipants(`voice:${roomId}`)).reduce(
@@ -691,18 +699,7 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
           { intervals: [37, 53, 71] },
         )
         .toEqual({ receivers: 1, advancing: true, outputAndRemote: 2 });
-      await expect
-        .poll(
-          async () =>
-            Number(
-              await page
-                .locator(".voice-panel__desktop")
-                .getByLabel("Host 收听电平", { exact: true })
-                .getAttribute("value"),
-            ),
-          { intervals: [37, 53, 71] },
-        )
-        .toBeGreaterThan(0);
+      await expectRemoteLevel(page, "Host");
       await expectSilentDecoderBridges(page, 1);
     }
     await expect
@@ -783,17 +780,20 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
   try {
     await createRoom(host.page);
     await login(viewer.page, "Simple");
-    await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByText("已加入语音频道", { exact: true }),
-    ).toBeVisible();
-    await slider(viewer.page, "语音总音量", 0, 100);
-    await slider(viewer.page, "Host 收听音量", 500, 500);
-    const desktop = viewer.page.locator(".voice-panel__desktop");
+    await expectVoiceJoined(viewer.page);
+    const { mixer, volume, trigger } = await openHostMixer(viewer.page);
+    await expect(volume).toHaveValue("100");
+    await slider(mixer, "Host 收听音量", 500, 500);
+    await mixer.getByRole("button", { name: "静音 Host" }).click();
+    await expect(volume).toHaveValue("0");
+    await mixer.getByRole("button", { name: "恢复 Host 声音" }).click();
+    await expect(volume).toHaveValue("500");
+    await volume.press("Escape");
+    await expect(mixer).toBeHidden();
+    await expect(trigger).toBeFocused();
+    const desktop = await openVoiceSettings(viewer.page);
+    await slider(desktop, "语音总音量", 0, 100);
     await expectAlignedFaders(desktop);
-    const options = desktop.getByText("声音与设备选项", { exact: true });
-    await options.click();
     const duck = duckingControls(desktop);
     await expect(duck.toggle).not.toBeChecked();
     await expect(duck.slider).toHaveCount(0);
@@ -806,36 +806,61 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     await expect(duck.input).toHaveValue("50");
     await duck.slider.fill("63");
     await expect(duck.input).toHaveValue("63");
-    await options.click();
     expect(await captureCount(viewer.page)).toBe(0);
-    const microphoneGain = viewer.page
-      .locator(".voice-panel__desktop")
-      .getByRole("slider", { name: "我的麦克风发送增益", exact: true });
+    const microphoneGain = desktop.getByRole("slider", {
+      name: "我的麦克风发送增益",
+      exact: true,
+    });
     await expect(microphoneGain).toBeDisabled();
     await expect(microphoneGain).toHaveValue("100");
     await testInfo.attach("microphone-device-before-first-open", {
       body: JSON.stringify(await microphoneDeviceEvidence(viewer.page)),
       contentType: "application/json",
     });
-    await viewer.page
+    await desktop
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
     await expect(
-      viewer.page.getByRole("button", { name: "关闭麦克风", exact: true }),
+      desktop.getByRole("button", { name: "关闭麦克风", exact: true }),
     ).toBeVisible();
     await testInfo.attach("microphone-device-after-open", {
       body: JSON.stringify(await microphoneDeviceEvidence(viewer.page)),
       contentType: "application/json",
     });
     // Chromium's default fake device has a synthetic group with no matching
-    // concrete microphone. Unknown must stay at 100%; select an actual fake
-    // input to test hardware-keyed persistence without treating an alias as ID.
-    await expect(microphoneGain).toBeDisabled();
+    // concrete microphone. Its gain must expire with this capture instead
+    // of being persisted under the default route or a guessed hardware ID.
+    await expect(microphoneGain).toBeEnabled();
     await expect(microphoneGain).toHaveValue("100");
-    await viewer.page
+    await microphoneGain.fill("165");
+    await expect(microphoneGain).toHaveValue("165");
+    await desktop
       .getByRole("button", { name: "关闭麦克风", exact: true })
       .click();
     await expect.poll(() => liveCaptureCount(viewer.page)).toBe(0);
+    await expect(microphoneGain).toBeDisabled();
+    await expect(microphoneGain).toHaveValue("100");
+    await desktop.getByRole("button", { name: "打开麦克风" }).click();
+    await expect(microphoneGain).toBeEnabled();
+    await expect(microphoneGain).toHaveValue("100");
+    // Positive noise presets share the same capture. Crossing to "off" with
+    // a silenced unknown device must stop, not recapture at unity gain.
+    const calls = await captureCount(viewer.page);
+    const noise = desktop.getByRole("slider", { name: "降噪强度" });
+    await desktop.getByRole("button", { name: "降噪：均衡" }).click();
+    await expect(noise).toHaveValue("3");
+    await expect(microphoneGain).toBeEnabled();
+    expect(await captureCount(viewer.page)).toBe(calls);
+    await microphoneGain.fill("0");
+    await expect(microphoneGain).toHaveValue("0");
+    await desktop.getByRole("button", { name: "降噪：关闭" }).click();
+    await expect(noise).toHaveValue("0");
+    await expect.poll(() => liveCaptureCount(viewer.page)).toBe(0);
+    await expect(
+      desktop.getByRole("button", { name: "打开麦克风" }),
+    ).toBeVisible();
+    expect(await captureCount(viewer.page)).toBe(calls);
+    await desktop.getByRole("button", { name: "降噪：轻度" }).click();
     const concreteDevice = await viewer.page.evaluate(async () => {
       const devices = await navigator.mediaDevices.enumerateDevices();
       return devices.find(
@@ -846,42 +871,36 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
       )?.deviceId;
     });
     expect(concreteDevice).toBeTruthy();
-    await viewer.page
-      .locator(".voice-panel__desktop")
+    await desktop
       .getByLabel("输入设备", { exact: true })
       .selectOption(concreteDevice!);
-    await viewer.page
+    await desktop
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
+    await expect(
+      desktop.getByRole("button", { name: "关闭麦克风" }),
+    ).toBeVisible();
     await expect(microphoneGain).toBeEnabled();
-    await slider(viewer.page, "我的麦克风发送增益", 175, 200);
-    await viewer.page
+    await slider(desktop, "我的麦克风发送增益", 175, 200);
+    await desktop
       .getByRole("button", { name: "关闭麦克风", exact: true })
       .click();
     await expect.poll(() => liveCaptureCount(viewer.page)).toBe(0);
     await expect(microphoneGain).toHaveValue("175");
+    await closeVoiceSettings(viewer.page);
     await viewer.page.reload();
+    await expectVoiceJoined(viewer.page);
+    await openHostMixer(viewer.page);
+    await expect(volume).toHaveValue("500");
+    await mixer.getByRole("button", { name: "关闭收听音量" }).click();
+    await openVoiceSettings(viewer.page);
     await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByText("已加入语音频道", { exact: true }),
-    ).toBeVisible();
-    await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByRole("slider", { name: "语音总音量", exact: true }),
+      desktop.getByRole("slider", { name: "语音总音量" }),
     ).toHaveValue("0");
-    await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByRole("slider", { name: "Host 收听音量", exact: true }),
-    ).toHaveValue("500");
     expect(await captureCount(viewer.page)).toBe(0);
     const restoredDevices = await microphoneDeviceEvidence(viewer.page);
-    await options.click();
     await expect(duck.toggle).toBeChecked();
     await expect(duck.slider).toHaveValue("63");
-    await options.click();
     expect(restoredDevices.selectedInputAvailable).toBe(true);
     await testInfo.attach("microphone-device-after-refresh", {
       body: JSON.stringify(restoredDevices),
@@ -892,42 +911,39 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     await expect(microphoneGain).toBeEnabled();
     await expect(microphoneGain).toHaveValue("175");
     expect(await captureCount(viewer.page)).toBe(0);
-    await viewer.page
+    await desktop
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
+    await expect(
+      desktop.getByRole("button", { name: "关闭麦克风" }),
+    ).toBeVisible();
     await expect(microphoneGain).toBeEnabled();
     await expect(microphoneGain).toHaveValue("175");
-    await viewer.page
+    await desktop
       .getByRole("button", { name: "关闭麦克风", exact: true })
       .click();
     await expect.poll(() => liveCaptureCount(viewer.page)).toBe(0);
+    await closeVoiceSettings(viewer.page);
     const second = await viewer.context.newPage();
     await second.goto(viewer.page.url());
-    await expect(
-      second
-        .locator(".voice-panel__desktop")
-        .getByText("语音由另一标签页使用", { exact: true }),
-    ).toBeVisible();
+    await expect(voiceStatus(second)).toContainText("语音由另一标签页使用");
     await second
       .getByRole("button", { name: "在此标签页使用语音", exact: true })
       .click();
-    await expect(
-      second
-        .locator(".voice-panel__desktop")
-        .getByText("已加入语音频道", { exact: true }),
-    ).toBeVisible();
-    await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByText("语音由另一标签页使用", { exact: true }),
-    ).toBeVisible();
+    await expectVoiceJoined(second);
+    await expect(voiceStatus(viewer.page)).toContainText(
+      "语音由另一标签页使用",
+    );
     await second.setViewportSize({ width: 390, height: 844 });
-    await second.getByRole("button", { name: /同场声音/ }).click();
-    const drawer = second.getByRole("dialog");
-    await expect(drawer).toBeVisible();
-    await expect(
-      drawer.getByRole("slider", { name: "Host 收听音量", exact: true }),
-    ).toHaveValue("500");
+    const mobile = await openHostMixer(second);
+    await expect(mobile.volume).toHaveValue("500");
+    await mobile.mixer
+      .getByRole("button", { name: "重置 Host 收听音量为 100%" })
+      .click();
+    await expect(mobile.volume).toHaveValue("100");
+    await mobile.trigger.click();
+    await expect(mobile.mixer).toBeHidden();
+    const drawer = await openVoiceSettings(second);
     await expectAlignedFaders(drawer);
     expect(
       await second.evaluate(
@@ -951,12 +967,12 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     });
     await expect(stop).toBeVisible();
     await expect.poll(() => liveCaptureCount(second)).toBeGreaterThan(0);
-    const body = drawer.locator(".voice-panel__sheet-scroll");
+    const body = drawer.locator(".voice-option-scroll");
     await body.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    expect(await body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
     await expect(stop).toBeInViewport({ ratio: 1 });
     await stop.click();
     await expect.poll(() => liveCaptureCount(second)).toBe(0);
-    await drawer.getByText("声音与设备选项", { exact: true }).click();
     const mobileDuck = duckingControls(drawer);
     await expect(mobileDuck.toggle).toBeChecked();
     await expect(mobileDuck.slider).toHaveValue("63");
@@ -968,11 +984,7 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
     await expect(mobileDuck.input).toHaveCount(0);
     await mobileDuck.toggle.check();
     await expect(mobileDuck.slider).toHaveValue("73");
-    await second.getByRole("button", { name: "收起语音设置" }).click();
-    await expect(drawer).not.toBeVisible();
-    await expect(
-      second.getByRole("button", { name: /同场声音/ }),
-    ).toBeFocused();
+    await closeVoiceSettings(second);
     await viewer.page.getByRole("link", { name: "设置", exact: true }).click();
     const settings = duckingControls(
       viewer.page.locator(".sound-channel--listen"),
@@ -1026,27 +1038,25 @@ test("LiveKit active speaker ducks only the opted-in viewer and restores the pro
       .getByLabel("选择点播影片")
       .selectOption({ label: "sync-player-fixture.mp4" });
     await login(viewer.page, "Simple");
-    const panel = viewer.page.locator(".voice-panel__desktop");
-    await expect(
-      panel.getByText("已加入语音频道", { exact: true }),
-    ).toBeVisible();
+    await expectVoiceJoined(viewer.page);
     for (const { page } of [host, viewer]) {
       await page
         .getByRole("button", { name: "启用节目声音", exact: true })
         .click();
-      await page.locator(".room-picture").hover();
-      await page
-        .locator(".room-transport input[aria-label='节目音量']")
+      const options = await openVoiceSettings(page);
+      await options
+        .getByRole("slider", { name: "节目音量", exact: true })
         .fill("80");
+      await closeVoiceSettings(page);
       await enableVoiceOutput(page);
     }
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
       .click();
     const video = viewer.page.locator("video");
-    const hostChannel = panel.locator(".voice-panel__channel").filter({
-      has: viewer.page.getByRole("heading", { name: "Host", exact: true }),
-    });
+    const hostChannel = memberButton(viewer.page, "Host").locator(
+      ".voice-avatar",
+    );
     const expectLevels = async (expected: number) => {
       await expect(video).toHaveJSProperty("volume", expected);
       await expect(video).toHaveJSProperty("muted", false);
@@ -1054,24 +1064,29 @@ test("LiveKit active speaker ducks only the opted-in viewer and restores the pro
       await expect(video).toHaveJSProperty("paused", false);
       await expect(video).toHaveJSProperty("playbackRate", 1);
     };
-    await panel.getByText("声音与设备选项", { exact: true }).click();
+    const panel = await openVoiceSettings(viewer.page);
     const duck = duckingControls(panel);
     await duck.toggle.check();
     await expect(duck.slider).toHaveValue("50");
+    await closeVoiceSettings(viewer.page);
     await expectLevels(0.8);
     await host.page
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
     await expect(hostChannel).toHaveAttribute("data-speaking", "true");
     await expectLevels(0.4);
+    await openVoiceSettings(viewer.page);
     await duck.slider.fill("75");
+    await closeVoiceSettings(viewer.page);
     await expectLevels(0.2);
     await host.page
       .getByRole("button", { name: "关闭麦克风", exact: true })
       .click();
     await expect(hostChannel).toHaveAttribute("data-speaking", "false");
     await expectLevels(0.8);
+    await openVoiceSettings(viewer.page);
     await expect(duck.slider).toHaveValue("75");
+    await closeVoiceSettings(viewer.page);
     await expect.poll(() => liveCaptureCount(host.page)).toBe(0);
     expect(await captureCount(viewer.page)).toBe(0);
     await closeRoom(host.page);
@@ -1125,16 +1140,7 @@ test("program playback and Host seek remain stable while a known-tone voice chan
       ).toBeVisible();
       await enableVoiceOutput(viewer.page);
       await expectSilentDecoderBridges(viewer.page, 1);
-      await expect
-        .poll(async () =>
-          Number(
-            await viewer.page
-              .locator(".voice-panel__desktop")
-              .getByLabel("Host 收听电平", { exact: true })
-              .getAttribute("value"),
-          ),
-        )
-        .toBeGreaterThan(0);
+      await expectRemoteLevel(viewer.page, "Host");
       await host.page
         .getByRole("button", { name: "关闭麦克风", exact: true })
         .click();
@@ -1214,13 +1220,8 @@ test("real stereo capture survives the production processor, Opus SFU and remote
   try {
     await createRoom(host.page);
     await login(viewer.page, "Simple");
-    await expect(
-      viewer.page
-        .locator(".voice-panel__desktop")
-        .getByText("已加入语音频道", { exact: true }),
-    ).toBeVisible();
-    const panel = host.page.locator(".voice-panel__desktop");
-    await panel.getByText("声音与设备选项", { exact: true }).click();
+    await expectVoiceJoined(viewer.page);
+    const panel = await openVoiceSettings(host.page);
     await panel
       .getByLabel("麦克风处理模式", { exact: true })
       .selectOption("original");
@@ -1272,7 +1273,9 @@ test("real stereo capture survives the production processor, Opus SFU and remote
     await panel
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
+    await panel.getByText("语音诊断", { exact: true }).click();
     await expect(panel.getByText(/当前采集：双声道/)).toBeVisible();
+    await closeVoiceSettings(host.page);
     await enableVoiceOutput(viewer.page);
     await expect
       .poll(async () => (await audioEvidence(viewer.page)).receivedBytes)
@@ -1432,11 +1435,7 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
       const viewer = await client(browser);
       clients.push(viewer);
       await login(viewer.page, username);
-      await expect(
-        viewer.page
-          .locator(".voice-panel__desktop")
-          .getByText("已加入语音频道", { exact: true }),
-      ).toBeVisible();
+      await expectVoiceJoined(viewer.page);
     }
     for (const { page } of clients) {
       await page

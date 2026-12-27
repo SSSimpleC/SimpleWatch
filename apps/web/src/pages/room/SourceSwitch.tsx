@@ -20,12 +20,14 @@ export function SourceSwitch({
       className="source-switch"
       role="group"
       aria-label="节目来源"
-      data-live={live && !picking}
+      data-live={live}
     >
       <button
         type="button"
         aria-label="选片"
-        aria-pressed={!live || picking}
+        aria-pressed={!live}
+        aria-expanded={picking}
+        aria-controls={picking ? "film-picker" : undefined}
         onClick={onPick}
       >
         <Icon name="film" size={19} />
@@ -34,7 +36,7 @@ export function SourceSwitch({
       <button
         type="button"
         aria-label={live ? "直播控制" : "切换直播"}
-        aria-pressed={live && !picking}
+        aria-pressed={live}
         disabled={!live && !ready}
         onClick={onLive}
       >
@@ -47,7 +49,8 @@ export function SourceSwitch({
 
 interface PickerProps {
   ready: boolean;
-  queue: ReactNode;
+  queue: (filter: string, hasLibraryMatches: boolean) => ReactNode;
+  hasQueue: boolean;
   library: readonly MediaItem[] | undefined;
   currentId?: string | undefined;
   loading: boolean;
@@ -65,6 +68,7 @@ interface PickerProps {
 export function FilmPicker({
   ready,
   queue,
+  hasQueue,
   library,
   currentId,
   loading,
@@ -78,6 +82,7 @@ export function FilmPicker({
   onStandby,
 }: PickerProps) {
   const [term, search] = useState("");
+  const searchBox = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -107,6 +112,7 @@ export function FilmPicker({
   return (
     <section
       className="film-picker"
+      id="film-picker"
       aria-label="选片面板"
       tabIndex={-1}
       ref={root}
@@ -122,12 +128,12 @@ export function FilmPicker({
           </span>
         )}
         <button
-          className="room-tool"
+          className="room-light-action picker-return"
           type="button"
-          aria-label="收起选片"
           onClick={onClose}
         >
-          <Icon name="x" />
+          <Icon name="arrow-left" size={16} />
+          {onStandby ? "返回直播" : currentId ? "返回画面" : "收起选片"}
         </button>
       </header>
       {restore}
@@ -136,61 +142,77 @@ export function FilmPicker({
           {error}
         </p>
       )}
-      {queue}
-      <div className="film-library">
-        <header className="room-section-heading">
-          <h2>
-            <Icon name="cloud" />
-            云端片库
-          </h2>
-          {Boolean(library?.length) && (
-            <label className="film-search">
-              <Icon name="search" size={17} />
-              <input
-                type="search"
-                aria-label="搜索片库"
-                placeholder="搜索片名"
-                value={term}
-                onChange={(e) => search(e.target.value)}
-              />
-            </label>
+      {(hasQueue || Boolean(library?.length)) && (
+        <div className="film-search">
+          <Icon name="search" size={17} />
+          <input
+            ref={searchBox}
+            type="search"
+            aria-label="搜索片库"
+            placeholder="搜索片名或集数"
+            value={term}
+            onChange={(e) => search(e.target.value)}
+          />
+          {query && (
+            <button
+              className="film-clear room-light-action"
+              type="button"
+              onClick={() => {
+                search("");
+                searchBox.current?.focus({ preventScroll: true });
+              }}
+              aria-label="清空搜索"
+            >
+              <Icon name="x" size={18} />
+            </button>
           )}
-        </header>
-        {failed ? (
-          <button type="button" className="room-light-action" onClick={onRetry}>
-            <Icon name="refresh" size={16} />
-            重试片库
-          </button>
-        ) : loading ? (
-          <p role="status">正在读取片库…</p>
-        ) : !filtered?.length ? (
-          <p role="status">
-            {query ? "没有匹配的影片" : "暂无其他可点播的影片"}
-          </p>
-        ) : (
-          <ul className="film-results">
-            {filtered.map((f) => (
-              <li key={f.id}>
-                <button
-                  type="button"
-                  title={f.displayName}
-                  onClick={() => onSelect(f.id)}
-                  aria-current={currentId === f.id}
-                  disabled={!ready || currentId === f.id}
-                >
-                  <Icon name="film" size={18} />
-                  <strong>{f.displayName}</strong>
-                  {currentId === f.id ? (
-                    <span>正在放映</span>
-                  ) : (
-                    <Icon name="chevron-right" size={18} />
-                  )}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+        </div>
+      )}
+      {queue(query, Boolean(filtered?.length))}
+      {(failed || loading || Boolean(filtered?.length)) && (
+        <div className="film-library">
+          <header className="room-section-heading">
+            <h2>
+              <Icon name="cloud" />
+              云端片库
+            </h2>
+          </header>
+          {failed ? (
+            <button
+              type="button"
+              className="room-light-action"
+              onClick={onRetry}
+            >
+              <Icon name="refresh" size={16} />
+              重试片库
+            </button>
+          ) : loading ? (
+            <p role="status">正在读取片库…</p>
+          ) : filtered?.length ? (
+            <ul className="film-results">
+              {filtered.map((f) => (
+                <li key={f.id}>
+                  <button
+                    type="button"
+                    title={f.displayName}
+                    onClick={() => onSelect(f.id)}
+                    aria-current={currentId === f.id}
+                    disabled={!ready || currentId === f.id}
+                  >
+                    <Icon name="film" size={18} />
+                    <strong>{f.displayName}</strong>
+                    {currentId === f.id ? (
+                      <span>正在放映</span>
+                    ) : (
+                      <span>开始放映</span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      )}
       {onStandby && (
         <button
           className="room-light-action film-standby"

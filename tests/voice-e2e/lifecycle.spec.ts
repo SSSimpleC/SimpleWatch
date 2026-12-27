@@ -11,6 +11,14 @@ import {
   logoutFixtureSession,
   stopFixturePageActivity,
 } from "./cleanup.js";
+import {
+  closeVoiceSettings,
+  enableVoiceOutput,
+  expectRemoteLevel,
+  expectVoiceJoined,
+  openVoiceSettings,
+  voiceStatus,
+} from "./voice-ui.js";
 
 // All endpoints and credentials below belong to the loopback-only voice gate.
 const origin = "https://127.0.0.1:18443";
@@ -266,16 +274,14 @@ async function voiceJoined(
   restoreMode?: Mode,
 ) {
   await expect(current.page).toHaveURL(`${origin}/room/${roomId}`);
-  const panel = current.page.locator(".voice-panel__desktop");
-  await expect(
-    panel.getByText("已加入语音频道", { exact: true }),
-  ).toBeVisible();
+  await expectVoiceJoined(current.page);
   if (restoreMode)
     await microphoneLive(current, inputB, restoreMode, expectedCalls);
   else
-    await expect(
-      panel.getByText("麦克风关闭 · 未采集", { exact: true }),
-    ).toBeVisible();
+    await expect(voiceStatus(current.page)).toHaveAttribute(
+      "title",
+      /麦克风关闭 · 未采集$/,
+    );
   await expect
     .poll(async () => (await resources(current.page)).activeContexts)
     .toBe(1);
@@ -287,25 +293,9 @@ async function voiceJoined(
   expect(state.allBridgesSilent).toBe(true);
 }
 
-async function enableOutput(page: Page) {
-  const button = page
-    .locator(".voice-panel__desktop")
-    .getByRole("button", { name: /^(启用|恢复)语音收听$/ });
-  if (await button.isVisible()) await button.click();
-}
-
 async function receivedAudio(listener: Client, speaker: Client) {
-  await enableOutput(listener.page);
-  const panel = listener.page.locator(".voice-panel__desktop");
-  await expect
-    .poll(async () =>
-      Number(
-        await panel
-          .getByLabel(`${speaker.username} 收听电平`, { exact: true })
-          .getAttribute("value"),
-      ),
-    )
-    .toBeGreaterThan(0);
+  await enableVoiceOutput(listener.page);
+  await expectRemoteLevel(listener.page, speaker.username);
   const bridge = listener.page.locator(
     'audio[data-simplewatch-voice="playout-bridge"]',
   );
@@ -594,13 +584,16 @@ test("room continuity keeps both original microphones across tools, isolates PTT
 
     // Positive control: the exact same body shortcut must transmit in-room.
     const page = viewer.page;
-    const panel = page.locator(".voice-panel__desktop");
-    await panel.getByText("声音与设备选项", { exact: true }).click();
-    await panel.getByText("使用按键说话", { exact: true }).click();
+    const panel = await openVoiceSettings(page);
+    await panel.getByRole("checkbox", { name: "使用按键说话" }).check();
+    await closeVoiceSettings(page);
     await page
       .getByRole("button", { name: "启用按键说话", exact: true })
       .click();
-    await expect(panel.getByText("按键待命 · 麦克风仍在使用")).toBeVisible();
+    await expect(voiceStatus(page)).toHaveAttribute(
+      "title",
+      /按键待命 · 麦克风仍在使用$/,
+    );
     const pressSpace = async () => {
       await page.evaluate(() => {
         if (document.activeElement instanceof HTMLElement)
@@ -610,7 +603,10 @@ test("room continuity keeps both original microphones across tools, isolates PTT
     };
     await pressSpace();
     try {
-      await expect(panel.getByText("麦克风开启 · 正在发送")).toBeVisible();
+      await expect(voiceStatus(page)).toHaveAttribute(
+        "title",
+        /麦克风开启 · 正在发送$/,
+      );
       await receivedAudio(host, viewer);
       await page.getByRole("link", { name: "设置", exact: true }).click();
       await expect(
@@ -762,11 +758,11 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
           await closeMicrophone(listener, speaker, calls.get(listener)!);
 
         const mode = modes.get(speaker)!;
-        const panel = speaker.page.locator(".voice-panel__desktop");
-        await panel.getByText("声音与设备选项", { exact: true }).click();
+        const panel = await openVoiceSettings(speaker.page);
         await panel
           .getByLabel("输入设备", { exact: true })
           .selectOption(inputA);
+        await closeVoiceSettings(speaker.page);
         await speaker.page
           .getByRole("button", { name: "打开麦克风", exact: true })
           .click();
@@ -779,16 +775,20 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
 
         // Explicit input and processing changes each replace the old track
         // once without a second click on the microphone switch.
+        await openVoiceSettings(speaker.page);
         await panel
           .getByLabel("输入设备", { exact: true })
           .selectOption(inputB);
+        await closeVoiceSettings(speaker.page);
         await microphoneLive(speaker, inputB, mode, nextCall(speaker));
         const second = await receivedAudio(listener, speaker);
 
         const nextMode = mode === "dialogue" ? "original" : "dialogue";
+        await openVoiceSettings(speaker.page);
         await panel
           .getByLabel("麦克风处理模式", { exact: true })
           .selectOption(nextMode);
+        await closeVoiceSettings(speaker.page);
         modes.set(speaker, nextMode);
         await microphoneLive(speaker, inputB, nextMode, nextCall(speaker));
         const third = await receivedAudio(listener, speaker);

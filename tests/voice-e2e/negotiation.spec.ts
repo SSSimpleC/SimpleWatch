@@ -5,6 +5,12 @@ import {
   logoutFixtureSession,
   stopFixturePageActivity,
 } from "./cleanup.js";
+import {
+  enableVoiceOutput,
+  expectRemoteLevel,
+  expectVoiceJoined,
+  openVoiceSettings,
+} from "./voice-ui.js";
 
 const origin = "https://127.0.0.1:18443";
 const rtc = new RoomServiceClient(
@@ -347,17 +353,13 @@ for (const scenario of matrix) {
       contexts.push(viewerContext);
       const viewer = await viewerContext.newPage();
       await login(viewer, "Simple");
-      const hostPanel = host.locator(".voice-panel__desktop");
-      const viewerPanel = viewer.locator(".voice-panel__desktop");
-      for (const panel of [hostPanel, viewerPanel])
-        await expect(
-          panel.getByText("已加入语音频道", { exact: true }),
-        ).toBeVisible();
-      await hostPanel.getByText("声音与设备选项", { exact: true }).click();
+      await expectVoiceJoined(host);
+      await expectVoiceJoined(viewer);
+      const hostPanel = await openVoiceSettings(host);
       await hostPanel
         .getByLabel("麦克风处理模式", { exact: true })
         .selectOption(scenario.mode);
-      await host
+      await hostPanel
         .getByRole("button", { name: "打开麦克风", exact: true })
         .click();
       await expect
@@ -383,21 +385,10 @@ for (const scenario of matrix) {
         });
       }
       await expect(
-        host.getByRole("button", { name: "关闭麦克风", exact: true }),
+        hostPanel.getByRole("button", { name: "关闭麦克风", exact: true }),
       ).toBeVisible();
-      const unlock = viewerPanel.getByRole("button", {
-        name: /^(启用|恢复)语音收听$/,
-      });
-      if (await unlock.isVisible()) await unlock.click();
-      await expect
-        .poll(async () =>
-          Number(
-            await viewerPanel
-              .getByLabel("Host 收听电平", { exact: true })
-              .getAttribute("value"),
-          ),
-        )
-        .toBeGreaterThan(0);
+      await enableVoiceOutput(viewer);
+      await expectRemoteLevel(viewer, "Host");
       await expect
         .poll(async () => (await encodingEvidence(host!)).length)
         .toBe(1);

@@ -1,6 +1,7 @@
 import { v7 as uuidv7 } from "uuid";
 
 import type {
+  PlaybackProgress,
   RoomCommandRequest,
   RoomSnapshot,
   TransportAnchor,
@@ -22,6 +23,7 @@ import type { ProgramService } from "./program-service.js";
 import {
   enqueueRtcRevocation,
   getRtcLease,
+  isRtcIdentityActive,
   rtcIdentity,
 } from "./rtc-identity.js";
 
@@ -61,6 +63,11 @@ interface MemberRow {
   readonly last_seen_at: number;
 }
 
+interface EntryOptions {
+  readonly forceTakeover?: boolean;
+  readonly expectedRoomId?: string | undefined;
+}
+
 export interface RoomIdentity {
   readonly sessionHash: string;
   readonly accountId: string;
@@ -81,6 +88,7 @@ export type AccountRoomEntry =
       readonly nickname: string;
       readonly role: "host" | "member";
       readonly tookOverSessionHash: string | null;
+      readonly broadcastReset?: boolean;
     }
   | {
       readonly state: "waiting";
@@ -102,12 +110,15 @@ export class RoomService {
   // One API process serves the fixed accounts. A short-lived queue heartbeat
   // survives tab changes and cookie rotation, not unrelated API traffic.
   private readonly waitSeenAt = new Map<string, number>();
+  private readonly startedAt: number;
 
   public constructor(
     private readonly database: AppDatabase,
     private readonly programService: ProgramService,
     private readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.startedAt = this.now();
+  }
 
   public createAccountRoom(
     session: AccountSession,
@@ -151,6 +162,7 @@ export class RoomService {
             ) VALUES (?, 0, 'idle', NULL, ?, NULL, ?, ?)`,
           )
           .run(roomId, livePath, memberId, timestamp);
+        this.programService.reconcileRoomBindings(true);
         this.database
           .prepare(
             `INSERT INTO room_device_leases(member_id, session_hash, device_id, acquired_at)
@@ -179,7 +191,7 @@ export class RoomService {
 
   public enterAccountRoom(
     session: AccountSession,
-    options: { readonly forceTakeover?: boolean } = {},
+    options: EntryOptions = {},
   ): AccountRoomEntry {
     return this.database
       .transaction(() =>
@@ -190,7 +202,7 @@ export class RoomService {
 
   private enterAccountRoomWithinTransaction(
     session: AccountSession,
-    options: { readonly forceTakeover?: boolean },
+    options: EntryOptions,
   ): AccountRoomEntry {
     const room = this.database
       .prepare(
@@ -199,6 +211,12 @@ export class RoomService {
       .get() as
       | { readonly id: string; readonly max_members: number }
       | undefined;
+    // A delayed confirmation must not replace a lease in a different room.
+    if (
+      options.expectedRoomId !== undefined &&
+      room?.id !== options.expectedRoomId
+    )
+      throw conflict("ROOM_CHANGED", "放映室已变化，请刷新后重新确认席位");
     if (!room && session.role === "host") throw notFound("当前没有活动房间");
     if (session.role === "viewer") this.expireWaiters();
     if (!room) return this.enqueueWaiting(session, "no-room", null);
@@ -249,6 +267,25 @@ export class RoomService {
               memberId: member.member_id,
             };
           }
+          // Check the old lease before replacing it. A new login cannot
+          // implicitly re-arm a broadcast left behind by an expired session.
+          let broadcastReset = false;
+          if (
+            member.role === "host" &&
+            (!lease ||
+              !isRtcIdentityActive(
+                this.database,
+                room.id,
+                rtcIdentity(lease),
+                timestamp,
+              ))
+          ) {
+            const state = this.getRoomState(room.id);
+            if (state.mode === "live") {
+              this.releaseHostBroadcast(state, timestamp);
+              broadcastReset = true;
+            }
+          }
           const epoch =
             lease && !changedOwner
               ? lease.acquired_at
@@ -272,7 +309,8 @@ export class RoomService {
             .prepare("DELETE FROM room_wait_queue WHERE account_id = ?")
             .run(session.account_id);
           if (lease && changedOwner) {
-            this.revokeMediaForTakeover(room.id, member.member_id, timestamp);
+            if (!broadcastReset)
+              this.revokeMediaForTakeover(room.id, member.member_id, timestamp);
             enqueueRtcRevocation(this.database, {
               roomId: room.id,
               memberId: member.member_id,
@@ -288,6 +326,7 @@ export class RoomService {
             nickname: session.username,
             role: member.role,
             tookOverSessionHash: changedOwner ? lease.session_hash : null,
+            ...(broadcastReset && { broadcastReset }),
           };
         })
         .immediate();
@@ -360,8 +399,8 @@ export class RoomService {
     return this.enterAccountRoom(session, { forceTakeover: false });
   }
 
-  public releaseAccountSession(session: AccountSession): void {
-    this.database
+  public releaseAccountSession(session: AccountSession) {
+    return this.database
       .transaction(() => {
         const lease = this.database
           .prepare(
@@ -397,8 +436,10 @@ export class RoomService {
             rtcLease ? rtcIdentity(rtcLease) : lease.member_id,
           );
         } else {
-          // A browser share belongs to the seat. Long-lived OBS does not.
-          this.revokeTabShare(lease.room_id, lease.member_id, timestamp);
+          this.releaseHostBroadcast(
+            this.getRoomState(lease.room_id),
+            timestamp,
+          );
           enqueueRtcRevocation(this.database, {
             roomId: lease.room_id,
             memberId: lease.member_id,
@@ -406,13 +447,20 @@ export class RoomService {
             reason: "account-logout",
             timestamp,
           });
+          return lease;
         }
       })
       .immediate();
   }
 
-  public takeoverAccountRoom(session: AccountSession): AccountRoomEntry {
-    return this.enterAccountRoom(session, { forceTakeover: true });
+  public takeoverAccountRoom(
+    session: AccountSession,
+    expectedRoomId?: string,
+  ): AccountRoomEntry {
+    return this.enterAccountRoom(session, {
+      forceTakeover: true,
+      expectedRoomId,
+    });
   }
 
   public getActiveRoomSummary(adminId: string) {
@@ -596,7 +644,7 @@ export class RoomService {
         });
       }
 
-      const next =
+      let next =
         request.command.kind === "activate-queue-item"
           ? this.programService.activateWithinRoomTransaction(
               identity.roomId,
@@ -604,9 +652,48 @@ export class RoomService {
               effectiveAt,
             )
           : applyRoomCommand(this.database, state, request, effectiveAt);
+      // Replaying from the end is a fresh viewing, not an ordinary seek.
+      // Keep the first viewing's coverage intact and start a clean checkpoint.
+      if (
+        request.command.kind === "play" &&
+        state.current_program_item_id &&
+        state.program_queue_id &&
+        state.media_id &&
+        next.transport?.positionSec === 0 &&
+        (parseTransport(state.transport_json)?.positionSec ?? 0) > 0
+      ) {
+        next = this.programService.activateWithinRoomTransaction(
+          identity.roomId,
+          {
+            kind: "activate-queue-item",
+            programItemId: state.current_program_item_id,
+            programQueueId: state.program_queue_id,
+            playNow: true,
+          },
+          effectiveAt,
+          { mediaId: state.media_id, rate: next.transport.rate },
+        );
+      }
       const revision = state.revision + 1;
-      if (state.mode === "live")
-        this.revokeTabShare(identity.roomId, state.host_member_id, now);
+      if (state.mode === "live" && next.mode !== "live")
+        this.stopBroadcast(state, now);
+      // A previous release allowed OBS even in idle/VOD and may have left no
+      // session ID. Fence the first explicit reuse, never an ongoing live room
+      // merely because the API restarted.
+      if (
+        request.command.kind === "select-live" &&
+        state.live_path &&
+        this.database
+          .prepare(
+            `SELECT 1 FROM broadcast_credentials WHERE path = ? AND created_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM service_outbox WHERE kind = 'mediamtx.drain-path'
+             AND created_at >= ? AND json_extract(payload_json, '$.drainPath') = ?
+         )`,
+          )
+          .get(state.live_path, this.startedAt, this.startedAt, state.live_path)
+      )
+        this.stopBroadcast(state, now);
       this.database
         .prepare("DELETE FROM room_commands WHERE expires_at <= ?")
         .run(now);
@@ -627,6 +714,12 @@ export class RoomService {
           now,
           identity.roomId,
         );
+      if (
+        request.command.kind === "select-vod" ||
+        request.command.kind === "leave-live" ||
+        request.command.kind === "restore-vod"
+      )
+        this.programService.reconcileRoomBindings(true);
       result = {
         ...this.getSnapshot(identity.roomId),
         cause: { commandId: request.commandId, kind: request.command.kind },
@@ -828,12 +921,15 @@ export class RoomService {
     };
   }
 
-  public closeByHost(identity: RoomIdentity): {
+  public closeByHost(
+    identity: RoomIdentity,
+    finalProgress?: PlaybackProgress,
+  ): {
     readonly id: string;
     readonly status: "closed";
   } {
     if (identity.role !== "host") throw forbidden("只有主持人可以关闭房间");
-    return this.closeRoomInternal(identity.roomId) as {
+    return this.closeRoomInternal(identity.roomId, finalProgress) as {
       readonly id: string;
       readonly status: "closed";
     };
@@ -850,7 +946,10 @@ export class RoomService {
     return this.closeRoomInternal(roomId);
   }
 
-  private closeRoomInternal(roomId: string): {
+  private closeRoomInternal(
+    roomId: string,
+    finalProgress?: PlaybackProgress,
+  ): {
     readonly id: string;
     readonly status: "active" | "closed";
   } {
@@ -863,6 +962,25 @@ export class RoomService {
         | undefined;
       if (!room) throw notFound("房间不存在");
       if (room.status === "active") {
+        // A separate WebSocket flush can arrive after the DELETE. Accept a
+        // final sample under the same room transaction and revision check.
+        if (finalProgress) {
+          try {
+            this.programService.recordProgress(roomId, {
+              ...finalProgress,
+              playing: false,
+            });
+          } catch (error) {
+            if (
+              !(
+                error instanceof AppError &&
+                (error.code === "PLAYBACK_PROGRESS_STALE" ||
+                  error.code === "NOT_FOUND")
+              )
+            )
+              throw error;
+          }
+        }
         const members = this.database
           .prepare(
             `SELECT member_id FROM room_members
@@ -927,15 +1045,18 @@ export class RoomService {
           .prepare(
             `UPDATE room_state
              SET mode = 'idle', media_id = NULL, transport_json = NULL,
+                 program_queue_id = NULL, current_program_item_id = NULL,
                  revision = revision + 1, updated_at = ?
              WHERE room_id = ?`,
           )
           .run(now, roomId);
+        this.programService.reconcileRoomBindings(true);
         enqueueMediaSessionKicks(this.database, {
           roomId,
           memberId: "all",
           sessionIds: mediaSessionIds,
           dedupeKey: `mediamtx-force-close:${uuidv7()}`,
+          obsPath: this.getRoomState(roomId).live_path,
           timestamp: now,
         });
         for (const member of members) {
@@ -1040,31 +1161,45 @@ export class RoomService {
     };
   }
 
-  private revokeTabShare(
-    roomId: string,
-    memberId: string,
-    timestamp: number,
-  ): void {
+  private releaseHostBroadcast(state: RoomStateRow, timestamp: number): void {
+    this.stopBroadcast(state, timestamp);
+    if (state.mode !== "live") return;
     this.database
       .prepare(
-        "UPDATE token_jti SET revoked_at = ? WHERE room_id = ? AND scope = 'publish' AND revoked_at IS NULL",
+        `UPDATE room_state SET mode = 'idle', media_id = NULL,
+           transport_json = NULL, revision = revision + 1, updated_at = ?
+         WHERE room_id = ?`,
+      )
+      .run(timestamp, state.room_id);
+    this.programService.reconcileRoomBindings(true);
+  }
+
+  private stopBroadcast(state: RoomStateRow, timestamp: number): void {
+    const {
+      room_id: roomId,
+      host_member_id: memberId,
+      live_path: path,
+    } = state;
+    this.database
+      .prepare(
+        "UPDATE token_jti SET revoked_at = ? WHERE room_id = ? AND kind = 'media' AND scope IN ('publish', 'read') AND revoked_at IS NULL",
       )
       .run(timestamp, roomId);
-    // Browser paths are longer than a 32-character OBS path. Include attached
-    // readers, but never kick unrelated OBS publishers or their viewers.
     const rows = this.database
       .prepare(
         `SELECT mediamtx_session_id FROM media_transport_sessions
        WHERE room_id = ? AND closed_at IS NULL AND mediamtx_session_id IS NOT NULL
-         AND path GLOB 'swtab-*' AND length(path) = 70`,
+         AND ((path GLOB 'swtab-*' AND length(path) = 70)
+              OR path = ?)`,
       )
-      .all(roomId) as Array<{ mediamtx_session_id: string }>;
+      .all(roomId, path) as Array<{ mediamtx_session_id: string }>;
     enqueueMediaSessionKicks(this.database, {
       roomId,
       memberId,
       timestamp,
       sessionIds: rows.map((row) => row.mediamtx_session_id),
-      dedupeKey: `mediamtx-tab:${uuidv7()}`,
+      obsPath: path,
+      dedupeKey: `mediamtx-stop:${uuidv7()}`,
     });
   }
 
@@ -1160,7 +1295,7 @@ function applyRoomCommand(
       mode: "vod",
       mediaId: command.mediaId,
       transport: {
-        state: "paused",
+        state: command.playNow === true ? "playing" : "paused",
         positionSec: 0,
         rate: 1,
         anchoredAtServerMs: effectiveAt,
@@ -1198,7 +1333,10 @@ function applyRoomCommand(
         ? {
             ...previous,
             state: "paused",
-            positionSec: projectPosition(previous, effectiveAt),
+            positionSec: Math.min(
+              projectPosition(previous, effectiveAt),
+              mediaEnd(database, state.media_id),
+            ),
             anchoredAtServerMs: effectiveAt,
             ...(suspended && { resumeHistoryId: suspended.id }),
           }
@@ -1250,7 +1388,15 @@ function applyRoomCommand(
       mode: "vod",
       mediaId: state.media_id,
       transport: previous
-        ? { ...previous, state: "paused", anchoredAtServerMs: effectiveAt }
+        ? {
+            ...previous,
+            state: "paused",
+            positionSec: Math.min(
+              previous.positionSec,
+              mediaEnd(database, state.media_id),
+            ),
+            anchoredAtServerMs: effectiveAt,
+          }
         : {
             state: "paused",
             positionSec: 0,
@@ -1267,7 +1413,8 @@ function applyRoomCommand(
 
   const current = parseTransport(state.transport_json);
   if (!current) throw conflict("NO_TRANSPORT", "当前没有可控制的播放状态");
-  const projected = projectPosition(current, effectiveAt);
+  const end = mediaEnd(database, state.media_id);
+  const projected = Math.min(end, projectPosition(current, effectiveAt));
 
   switch (command.kind) {
     case "play":
@@ -1277,7 +1424,10 @@ function applyRoomCommand(
         transport: {
           ...current,
           state: "playing",
-          positionSec: projected,
+          positionSec:
+            current.state === "paused" && projected >= end - 0.01
+              ? 0
+              : projected,
           anchoredAtServerMs: effectiveAt,
         },
         programQueueId: state.program_queue_id,
@@ -1297,25 +1447,14 @@ function applyRoomCommand(
         programItemId: state.current_program_item_id,
       };
     case "seek": {
-      const mediaDuration = state.media_id
-        ? (
-            database
-              .prepare("SELECT duration_ms FROM media WHERE id = ?")
-              .get(state.media_id) as
-              | { readonly duration_ms: number | null }
-              | undefined
-          )?.duration_ms
-        : null;
-      const maximumPosition = Math.max(0, (mediaDuration ?? 0) / 1000);
+      const positionSec = Math.min(command.positionSec, end);
       return {
         mode: "vod",
         mediaId: state.media_id,
         transport: {
           ...current,
-          positionSec:
-            maximumPosition > 0
-              ? Math.min(command.positionSec, maximumPosition)
-              : command.positionSec,
+          state: positionSec >= end - 0.01 ? "paused" : current.state,
+          positionSec,
           anchoredAtServerMs: effectiveAt,
         },
         programQueueId: state.program_queue_id,
@@ -1336,6 +1475,16 @@ function applyRoomCommand(
         programItemId: state.current_program_item_id,
       };
   }
+}
+
+function mediaEnd(database: AppDatabase, mediaId: string | null): number {
+  if (!mediaId) return Infinity;
+  const row = database
+    .prepare("SELECT duration_ms FROM media WHERE id = ?")
+    .get(mediaId) as { duration_ms: number | null } | undefined;
+  return row?.duration_ms && row.duration_ms > 0
+    ? row.duration_ms / 1000
+    : Infinity;
 }
 
 function projectPosition(anchor: TransportAnchor, atMs: number): number {

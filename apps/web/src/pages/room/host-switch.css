@@ -85,6 +85,10 @@
 .source-switch[data-live="true"] button[aria-pressed="true"] {
   color: #431727;
 }
+.source-switch[data-live="true"] button[aria-expanded="true"] {
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px #93f5db5c;
+}
 .source-switch button:enabled:active {
   transform: scale(0.96);
 }
@@ -92,7 +96,17 @@
   opacity: 0.6;
   cursor: default;
 }
-.room-shell[data-host="true"] :where(button, a, input, select, summary) {
+.room-shell[data-host="true"]
+  :where(
+    button,
+    a,
+    input,
+    select,
+    summary,
+    .room-program-queue,
+    .room-program-card,
+    .film-library li
+  ) {
   scroll-margin-top: 90px;
 }
 
@@ -116,6 +130,7 @@
 }
 .film-picker > .room-section-heading {
   justify-content: flex-start;
+  flex-wrap: wrap;
 }
 .film-picker > .room-section-heading h2 {
   font-size: 22px;
@@ -124,8 +139,29 @@
   color: var(--room-quiet);
   font-size: 15px;
 }
-.film-picker > .room-section-heading .room-tool {
+.film-picker > .room-section-heading .picker-return {
   margin-left: auto;
+  color: var(--accent);
+  min-height: 44px;
+}
+.film-picker .film-search .film-clear {
+  padding: 0;
+  width: 44px;
+  min-height: 44px;
+  justify-content: center;
+}
+.film-search input::-webkit-search-cancel-button {
+  display: none;
+}
+@media (max-width: 418px) {
+  .room-shell .film-picker > .room-section-heading {
+    row-gap: 0;
+  }
+  .film-tally {
+    order: 1;
+    flex-basis: 100%;
+    font-size: 14px;
+  }
 }
 .film-library {
   display: grid;
@@ -169,6 +205,10 @@
 }
 .film-search input::placeholder {
   color: var(--room-quiet);
+}
+.room-shell .film-picker > .film-search {
+  width: 100%;
+  box-sizing: border-box;
 }
 .film-results {
   list-style: none;
@@ -312,7 +352,17 @@
     transform: none;
     width: 100%;
   }
-  .room-shell[data-host="true"] :where(button, a, input, select, summary) {
+  .room-shell[data-host="true"]
+    :where(
+      button,
+      a,
+      input,
+      select,
+      summary,
+      .room-program-queue,
+      .room-program-card,
+      .film-library li
+    ) {
     scroll-margin-top: 130px;
   }
   .source-switch button {

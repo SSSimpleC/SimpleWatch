@@ -167,6 +167,7 @@ describe("local program ducking", () => {
       microphoneGain: 145,
       inputDeviceId: "",
       mode: "dialogue",
+      noiseLevel: 2,
     });
     const muted = toggleParticipantVolume(current, member);
     const changed = voiceMixSettings(
@@ -180,6 +181,7 @@ describe("local program ducking", () => {
       microphoneGain: 100,
       inputDeviceId: "mic-b",
       mode: "original",
+      noiseLevel: 0,
     });
   });
 });
@@ -238,6 +240,7 @@ describe("microphone entry intent", () => {
     for (const change of [
       { pushToTalk: true },
       { mode: "original" as const },
+      { noiseLevel: 4 as const },
       { inputDeviceId: "new-mic" },
       { microphoneOnEntry: false },
     ]) {
@@ -253,6 +256,41 @@ describe("microphone entry intent", () => {
     expect(recheckMicrophoneOnEntry(owner)).toBe(false);
     localStorage.setItem(key, "{");
     expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+  });
+
+  it("edits only the selected level when other tabs mute sources before storage events", () => {
+    savePreferences(
+      withMicrophoneGain(loadPreferences(owner), 170, "usb-mic"),
+      owner,
+    );
+    const prior = loadPreferences(owner);
+    const muted = withParticipantVolume(
+      withMicrophoneGain(prior, 0, "usb-mic"),
+      member,
+      0,
+    );
+    localStorage.setItem(
+      key,
+      stored({
+        ...muted,
+        callVolume: 0,
+        previousCallVolume: 72,
+        programVolume: 0,
+      }),
+    );
+    savePreferences((latest) => ({ ...latest, noiseLevel: 4 }), owner);
+    savePreferences(
+      (latest) => withMicrophoneGain(latest, 120, "studio"),
+      owner,
+    );
+    expect(loadPreferences(owner)).toMatchObject({
+      noiseLevel: 4,
+      callVolume: 0,
+      previousCallVolume: 72,
+      programVolume: 0,
+      participantVolumes: { [member]: 0 },
+      microphoneGains: { "usb-mic": 0, studio: 120 },
+    });
   });
 
   it("does not restore an old opt-in after a failed mute or reset", () => {

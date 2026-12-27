@@ -259,7 +259,7 @@ export function AdminPage() {
         memberId: string;
       }>("/api/v1/room/takeover", {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify({ expectedRoomId: activeRoom.data.id }),
       });
       if (currentSessionGeneration() !== generation) return;
       if (result.state !== "room" || result.roomId !== activeRoom.data.id) {
@@ -273,6 +273,11 @@ export function AdminPage() {
       setMemberId(result.memberId);
       void navigate(`/room/${result.roomId}`);
     } catch (error) {
+      if (currentSessionGeneration() !== generation) return;
+      if (error instanceof ApiError && error.code === "ROOM_CHANGED")
+        void queryClient.invalidateQueries({
+          queryKey: adminQueryKeys.activeRoom,
+        });
       setMessage(
         error instanceof ApiError ? error.message : "无法进入主持房间",
       );

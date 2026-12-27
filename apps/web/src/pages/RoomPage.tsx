@@ -6,11 +6,13 @@ import type {
   RoomCommandRequest,
   PlaybackStatus,
   PlaybackStatusSummary,
+  RoomSignal,
 } from "@simplewatch/contracts";
 import {
   playbackStatusSummarySchema,
   roomCommandAppliedSchema,
   roomSnapshotSchema,
+  roomSignalSchema,
 } from "@simplewatch/contracts";
 import {
   estimateClock,
@@ -75,7 +77,7 @@ import {
   requestSeatCredential,
   type VoiceBootstrap,
 } from "../voice-credentials.js";
-import { VoiceAvatar, VoicePanel } from "../components/VoicePanel.js";
+import { VoicePanel } from "../components/VoicePanel.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { Projector } from "../components/Projector.js";
 import { confirmAction } from "../components/ConfirmAction.js";
@@ -86,7 +88,13 @@ import {
   sourceIssue,
 } from "./room/LiveDirector.js";
 import { LiveSources } from "./room/LiveSources.js";
+import { ViewerReadiness } from "./room/ViewerReadiness.js";
+import { AudienceSeats } from "./room/AudienceSeats.js";
 import { useScreenChrome } from "./room/use-screen-chrome.js";
+import {
+  isProgramInPictureInPicture,
+  observePictureInPicture,
+} from "./room/picture-in-picture.js";
 import { TransportWake } from "./room/transport-wake.js";
 import { ProgramControls } from "./room/ProgramControls.js";
 import "./room/screening-room.css";
@@ -98,6 +106,7 @@ import {
   buildProgramActivationCommand,
   currentProgramItem,
   departureCoverageRatio,
+  formatMediaTime,
   nextPlaybackSequence,
   PendingProgramCommands,
   shouldLoadHostProgram,
@@ -149,6 +158,12 @@ export function RoomPage() {
   const [managingSeats, setManagingSeats] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // In system PiP the document can be hidden while the viewer is watching.
+  // Never rely on a render-time visibility snapshot inside timers or WS callbacks.
+  function watching() {
+    return !document.hidden || isProgramInPictureInPicture(videoRef.current);
+  }
+  const presentationChanged = useRef<(() => void) | null>(null);
   const screenRef = useRef<HTMLElement | null>(null);
   const liveReaderRef = useRef<{
     close(): void;
@@ -200,7 +215,7 @@ export function RoomPage() {
           const current = latestSnapshotRef.current;
           if (
             mountedRef.current &&
-            !document.hidden &&
+            watching() &&
             programEnabledRef.current &&
             allowsVodControl(playbackComparisonRef.current) &&
             current?.roomId === roomIdRef.current &&
@@ -261,6 +276,9 @@ export function RoomPage() {
   const [pendingCommandCount, setPendingCommandCount] = useState(0);
   const [playbackReports, setPlaybackReports] =
     useState<PlaybackStatusSummary | null>(null);
+  const [signals, setSignals] = useState<
+    ReadonlyMap<string, RoomSignal["quality"]>
+  >(new Map());
   const [seekDraftSec, setSeekDraftSec] = useState<number | null>(null);
   const [pendingSeekSec, setPendingSeekSec] = useState<number | null>(null);
   const [liveProgramState, setLiveProgramState] = useState<
@@ -349,9 +367,10 @@ export function RoomPage() {
       : null;
   const [publishConfigError, setPublishConfigError] = useState("");
   const pendingProgramCommandsRef = useRef(new PendingProgramCommands());
-  const activationTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const activationTriggerRef = useRef<HTMLElement | null>(null);
   const activationStillValid = useRef<(() => boolean) | null>(null);
   const progressSequenceRef = useRef(0);
+  const firstSampleRef = useRef("");
   const [pendingProgramItemId, setPendingProgramItemId] = useState<
     string | null
   >(null);
@@ -377,7 +396,10 @@ export function RoomPage() {
   });
   const hostProgramEnabled = shouldLoadHostProgram(isHost, adminCsrf);
   const program = useQuery({
-    queryKey: adminQueryKeys.program,
+    // The same queue survives across rooms but its active item does not.
+    // Never display the previous room's action while its new checkpoint loads.
+    queryKey: [...adminQueryKeys.program, "room", roomId],
+    gcTime: 0,
     queryFn: ({ signal }) =>
       api<ProgramQueue | null>("/api/v1/admin/program", { signal }),
     enabled: hostProgramEnabled,
@@ -390,13 +412,14 @@ export function RoomPage() {
     enabled: hostProgramEnabled,
     refetchInterval: hostProgramEnabled ? 5000 : false,
   });
+  const liveRevision = snapshot?.mode === "live" ? snapshot.revision : null;
   const liveStatus = useQuery({
-    queryKey: ["live-status", roomId],
+    queryKey: ["live-status", roomId, liveRevision],
     queryFn: ({ signal }) =>
       api<LiveStatus>(`/api/v1/rooms/${roomId}/live/status`, { signal }),
     enabled: joined && snapshot?.mode === "live",
     refetchIntervalInBackground: sharing || (!isHost && programEnabled),
-    refetchInterval: 2000,
+    refetchInterval: (query) => (query.state.data?.draining ? 900 : 2000),
     retry: false,
   });
   // Failed polling says nothing about the current WebRTC stream. Don't reuse
@@ -434,6 +457,13 @@ export function RoomPage() {
     ) ?? [],
   );
   const isVod = snapshot?.mode === "vod";
+  const queueChoices =
+    program.data?.items.filter(
+      (item) =>
+        item.mediaId &&
+        item.preparationState === "ready" &&
+        item.playbackState !== "removed",
+    ) ?? [];
   const isLive = snapshot?.mode === "live";
   useEffect(() => {
     if (!isLive || !isHost || picking || away) setObsGuide(false);
@@ -483,6 +513,7 @@ export function RoomPage() {
     setPicking(false);
     setObsGuide(false);
     setPlaybackReports(null);
+    setSignals(new Map());
     setReportCopyState("");
     setReportText("");
     setPublishForSeat(null);
@@ -622,6 +653,7 @@ export function RoomPage() {
 
   useEffect(() => {
     progressSequenceRef.current = 0;
+    firstSampleRef.current = "";
     pendingProgramCommandsRef.current.clear();
     setPendingProgramItemId(null);
     setDeparturePrompt(null);
@@ -726,6 +758,7 @@ export function RoomPage() {
         )
           return;
         setConnected(false);
+        setSignals(new Map());
         window.clearTimeout(refreshTimerRef.current);
         refreshRequestRef.current = null;
         if ([4001, 4003, 4010].includes(event.code)) {
@@ -764,11 +797,28 @@ export function RoomPage() {
         let message: {
           type: string;
           payload: unknown;
+          roomId?: string;
           replyTo?: string;
         };
         try {
           message = JSON.parse(String(event.data)) as typeof message;
         } catch {
+          return;
+        }
+        if (message.type === "room.signal" && message.roomId === roomId) {
+          const parsed = roomSignalSchema.safeParse(message.payload);
+          if (!parsed.success) return;
+          const { memberId: id, quality } = parsed.data;
+          const roster = latestSnapshotRef.current?.members;
+          if (!roster?.some((m) => m.id === id)) return;
+          setSignals((before) => {
+            const next = new Map<string, RoomSignal["quality"]>();
+            for (const seat of roster) {
+              const rating = seat.id === id ? quality : before.get(seat.id);
+              if (rating && rating !== "unknown") next.set(seat.id, rating);
+            }
+            return next;
+          });
           return;
         }
         if (
@@ -887,8 +937,8 @@ export function RoomPage() {
         latestSnapshotRef.current?.mode === "vod" &&
         allowsVodControl(playbackComparisonRef.current)
       )
-        getVodController().setVisible(document.visibilityState !== "hidden");
-      if (document.visibilityState === "hidden") {
+        getVodController().setVisible(watching());
+      if (!watching()) {
         if (latestSnapshotRef.current?.mode === "live") {
           clearLiveMeasurements();
           window.clearTimeout(firstFrameTimer.current);
@@ -913,6 +963,7 @@ export function RoomPage() {
       }
     };
     document.addEventListener("visibilitychange", recalibrate);
+    presentationChanged.current = recalibrate;
     addEventListener("online", recalibrate);
     return () => {
       disposed = true;
@@ -923,11 +974,20 @@ export function RoomPage() {
       clockBurstTimersRef.current.forEach(window.clearTimeout);
       clockBurstTimersRef.current = [];
       document.removeEventListener("visibilitychange", recalibrate);
+      presentationChanged.current = null;
       removeEventListener("online", recalibrate);
       socketRef.current?.close(1000, "page leave");
       socketRef.current = null;
     };
   }, [joined, navigate, queryClient, roomId]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!joined || !canWatch || !video) return;
+    return observePictureInPicture(video, () => {
+      if (video === videoRef.current) presentationChanged.current?.();
+    });
+  }, [joined, canWatch, snapshot?.mode, snapshot?.media?.id]);
 
   useEffect(() => {
     reconcileVod("snapshot");
@@ -1036,10 +1096,16 @@ export function RoomPage() {
   }, [isHost, programEnabled, snapshot?.mode]);
 
   useEffect(() => {
-    if (snapshot?.mode !== "live" || isHost) {
-      closeLiveProgram();
-      return;
-    }
+    // Re-entering live is a different programme even if the room and OBS
+    // key are unchanged. Never reuse a failed reader or a cached "online".
+    liveRetryBlockedRef.current = false;
+    liveRecoveryRef.current = new LiveFreezeRecovery();
+    readerSourceType.current = undefined;
+    return () => closeLiveProgram();
+  }, [roomId, liveRevision, isHost]);
+
+  useEffect(() => {
+    if (liveRevision === null || isHost) return;
     const source = liveReading?.sourceType;
     if (
       source &&
@@ -1065,18 +1131,12 @@ export function RoomPage() {
   }, [
     isHost,
     liveRetry,
+    liveRevision,
     liveState,
     liveReading?.sourceType,
     programEnabled,
     snapshot?.mode,
   ]);
-
-  useEffect(
-    () => () => {
-      closeLiveProgram();
-    },
-    [],
-  );
 
   function commandContext(current = latestSnapshotRef.current) {
     return {
@@ -1231,6 +1291,7 @@ export function RoomPage() {
     if (socket?.readyState !== WebSocket.OPEN) return;
     const request = envelope(roomIdRef.current, "room.hello", {
       playbackStatus: latestIsHostRef.current,
+      roomSignals: true,
     });
     refreshRequestRef.current = request.id;
     window.clearTimeout(refreshTimerRef.current);
@@ -1294,9 +1355,24 @@ export function RoomPage() {
       next.cause?.commandId,
       next.revision,
     );
-    if (pendingProgramCommandsRef.current.resolveSnapshot(next)) {
+    const resolvedProgram =
+      pendingProgramCommandsRef.current.resolveSnapshot(next);
+    if (resolvedProgram) {
       setPendingProgramItemId(null);
       setDeparturePrompt(null);
+    }
+    if (
+      latestIsHostRef.current &&
+      (resolvedProgram ||
+        (previous &&
+          next.revision > previous.revision &&
+          (next.mode !== previous.mode ||
+            next.media?.id !== previous.media?.id ||
+            next.cause?.kind === "select-vod" ||
+            next.cause?.kind === "activate-queue-item" ||
+            (next.cause?.kind === "play" &&
+              next.transport?.positionSec === 0))))
+    ) {
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: adminQueryKeys.program }),
         queryClient.invalidateQueries({
@@ -1401,6 +1477,22 @@ export function RoomPage() {
           status.phase !== previous?.phase ||
           status.intentId !== previous?.intentId ||
           status.frameEvidence !== previous?.frameEvidence;
+        // Establish a baseline immediately, not five seconds into short
+        // episodes. Never bridge an explicit seek with a watched interval.
+        if (
+          latestIsHostRef.current &&
+          current?.mode === "vod" &&
+          status.activeRevision === current.revision &&
+          status.mediaId === current.media?.id &&
+          status.phase === "playing" &&
+          status.frameEvidence !== "pending" &&
+          !videoRef.current?.paused &&
+          !videoRef.current?.ended
+        ) {
+          const key = current.roomId + ":" + current.revision;
+          if (firstSampleRef.current !== key && sendPlaybackProgress(true))
+            firstSampleRef.current = key;
+        }
         if (changed)
           recordPlayerEvent(`vod-${status.phase}-${status.frameEvidence}`);
         if (!changed && performance.now() - lastVodUiRef.current < 250) return;
@@ -1432,7 +1524,7 @@ export function RoomPage() {
       socket?.readyState !== WebSocket.OPEN
     )
       return;
-    if (current.mode === "live" && (document.hidden || latestIsHostRef.current))
+    if (current.mode === "live" && (!watching() || latestIsHostRef.current))
       return;
     const phase = vodStatusRef.current?.phase;
     const state: PlaybackStatus["state"] =
@@ -1509,39 +1601,54 @@ export function RoomPage() {
     return id;
   }
 
-  function sendPlaybackProgress(playingOverride?: boolean): boolean {
-    // A/B playback must not count toward the automatic episode completion path.
-    if (playbackComparisonRef.current !== "normal") return false;
-    const socket = socketRef.current;
-    const currentSnapshot = latestSnapshotRef.current;
-    const currentProgram = latestProgramRef.current;
+  function samplePlaybackProgress(playingOverride?: boolean) {
+    const current = latestSnapshotRef.current;
+    const video = videoRef.current;
     if (
-      socket?.readyState !== WebSocket.OPEN ||
+      playbackComparisonRef.current !== "normal" ||
+      current?.mode !== "vod" ||
       !latestIsHostRef.current ||
-      !currentProgramItem(currentProgram, currentSnapshot?.media?.id)
-    ) {
-      return false;
-    }
+      !currentProgramItem(latestProgramRef.current, current.media?.id) ||
+      !video ||
+      !video.dataset.mediaId ||
+      video.dataset.mediaId !== current.media?.id ||
+      video.readyState < 1 ||
+      video.seeking ||
+      !Number.isFinite(video.currentTime) ||
+      vodStatusRef.current?.activeRevision !== current.revision ||
+      // Before the first valid frame don't overwrite a resumed position with 0.
+      (!programEnabledRef.current && !video.ended) ||
+      (video.currentTime === 0 && (current.transport?.positionSec ?? 0) > 1)
+    )
+      return null;
     const sequence = nextPlaybackSequence(
       roomId,
       progressSequenceRef.current,
       browserReportStorage(),
     );
-    const videoPosition = videoRef.current?.currentTime;
     const progress = buildPlaybackProgress({
-      isHost: latestIsHostRef.current,
-      queue: currentProgram,
-      snapshot: currentSnapshot,
+      isHost: true,
+      queue: latestProgramRef.current,
+      snapshot: current,
       sequence,
-      positionSec:
-        typeof videoPosition === "number" && Number.isFinite(videoPosition)
-          ? videoPosition
-          : (currentSnapshot?.transport?.positionSec ?? 0),
+      positionSec: video.currentTime,
       sampledAtClientMs: Date.now(),
-      ...(playingOverride === undefined ? {} : { playingOverride }),
+      playingOverride:
+        playingOverride ??
+        (current.transport?.state === "playing" &&
+          !video.paused &&
+          !video.ended),
     });
+    if (progress) progressSequenceRef.current = sequence;
+    return progress;
+  }
+
+  function sendPlaybackProgress(playingOverride?: boolean): boolean {
+    const socket = socketRef.current;
+    if (socket?.readyState !== WebSocket.OPEN || closingRoomRef.current)
+      return false;
+    const progress = samplePlaybackProgress(playingOverride);
     if (!progress) return false;
-    progressSequenceRef.current = sequence;
     socket.send(
       JSON.stringify(envelope(roomId, "playback.progress", progress)),
     );
@@ -1567,6 +1674,7 @@ export function RoomPage() {
     if (screen.theater) screen.toggleTheater();
     if (screen.fullscreen) void screen.toggleFullscreen();
     void library.refetch();
+    void program.refetch();
     if (isLive && snapshot?.media) void media.refetch();
     setPicking(true);
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -1628,8 +1736,8 @@ export function RoomPage() {
           tab || sharing || live?.sourceType === "tab"
             ? "网页共享会停止，房间通话保留。"
             : live?.sourceType === "obs" || live?.state === "online"
-              ? "观众将离开直播。OBS 仍会推流，请在 OBS 内停止直播。"
-              : "暂时无法确认直播信号。继续会让观众退出直播；如使用 OBS，仍需在 OBS 中停止推流。",
+              ? "服务器会断开本场推流，房间通话保留。"
+              : "继续会结束本场直播，服务器将断开推流。",
         confirm: standby ? "回到待机" : "切换影片",
       });
       if (!accepted) return;
@@ -1641,17 +1749,27 @@ export function RoomPage() {
     setError("");
     action();
   }
-  function chooseFilm(mediaId: string) {
+  function preparePlay() {
+    if (programEnabledRef.current) return;
+    programOutput.unlock();
+    voice.enableAudio();
+    programEnabledRef.current = true;
+    setProgramEnabled(true);
+  }
+  function chooseFilm(mediaId: string, playNow = false) {
     if (!mediaId) return;
     void changeProgram(() => {
       if (isVod) sendPlaybackProgress(false);
-      command({ kind: "select-vod", mediaId });
+      if (playNow) preparePlay();
+      command({ kind: "select-vod", mediaId, ...(playNow && { playNow }) });
     });
   }
 
   function activateProgramItem(
     item: ProgramQueueItem,
-    trigger: HTMLButtonElement,
+    trigger: HTMLElement,
+    playNow = false,
+    restart = false,
   ): void {
     const currentProgram = latestProgramRef.current;
     const currentSnapshot = latestSnapshotRef.current;
@@ -1665,6 +1783,15 @@ export function RoomPage() {
     ) {
       return;
     }
+    if (
+      currentSnapshot.mode === "live" &&
+      item.mediaId === currentSnapshot.media?.id &&
+      item.id === currentProgram.currentItemId &&
+      item.playbackState === "current"
+    ) {
+      command({ kind: "restore-vod" });
+      return;
+    }
     activationTriggerRef.current = trigger;
     activationStillValid.current = guardProgramSource();
     sendPlaybackProgress(false);
@@ -1675,6 +1802,12 @@ export function RoomPage() {
         mediaId: item.mediaId,
         displayName: item.displayName,
         expectedRoomRevision: currentSnapshot.revision,
+        playNow,
+        ...(item.watchCoverage?.resumePositionSec
+          ? restart
+            ? { restartHistoryId: item.watchCoverage.historyId }
+            : { resumeHistoryId: item.watchCoverage.historyId }
+          : {}),
       },
       undefined,
     );
@@ -1689,13 +1822,21 @@ export function RoomPage() {
       restoreActivationFocus();
       return;
     }
-    const commandId = command(
-      buildProgramActivationCommand(
+    if (activation.playNow) preparePlay();
+    const commandId = command({
+      ...buildProgramActivationCommand(
         { id: activation.programQueueId },
         { id: activation.programItemId },
         decision,
       ),
-    );
+      ...(activation.playNow && { playNow: true }),
+      ...(activation.resumeHistoryId
+        ? { resumeHistoryId: activation.resumeHistoryId }
+        : {}),
+      ...(activation.restartHistoryId
+        ? { restartHistoryId: activation.restartHistoryId }
+        : {}),
+    });
     if (!commandId || !currentSnapshot) {
       setError("同步连接尚未恢复，暂时不能切换节目");
       restoreActivationFocus();
@@ -1780,7 +1921,7 @@ export function RoomPage() {
       return;
     }
     const controller = getVodController();
-    if (document.visibilityState === "hidden") controller.setVisible(false);
+    if (!watching()) controller.setVisible(false);
     if (!programEnabledRef.current) controller.setEnabled(false);
     // A repeated snapshot can run tick(). Mark waiting before that call, or
     // automatic correction could seek once before the recovery guard is set.
@@ -1796,7 +1937,7 @@ export function RoomPage() {
           }
         : {}),
     });
-    controller.setVisible(document.visibilityState !== "hidden");
+    controller.setVisible(watching());
     controller.setEnabled(programEnabledRef.current);
     if (programEnabledRef.current)
       transportWake.schedule(transport.anchoredAtServerMs);
@@ -1808,11 +1949,11 @@ export function RoomPage() {
 
   function watchForLiveFrame(generation: number) {
     window.clearTimeout(firstFrameTimer.current);
-    if (document.hidden) return;
+    if (!watching()) return;
     firstFrameTimer.current = window.setTimeout(() => {
       if (
         generation !== liveReaderGenerationRef.current ||
-        document.hidden ||
+        !watching() ||
         !programEnabledRef.current ||
         liveStateRef.current !== "connecting" ||
         latestSnapshotRef.current?.mode !== "live"
@@ -1949,6 +2090,17 @@ export function RoomPage() {
         liveReaderRef.current = reader;
       else reader.close();
     } catch (readerError) {
+      if (generation !== liveReaderGenerationRef.current) return;
+      if (
+        readerError instanceof ApiError &&
+        readerError.code === "LIVE_DRAINING"
+      ) {
+        // Polling can have returned to "online" before credentials are ready.
+        // Identical query data does not re-run the reader effect on its own.
+        scheduleLiveRetry("正在等待上一场直播断开", false, 900);
+        void liveStatus.refetch();
+        return;
+      }
       if (
         generation === liveReaderGenerationRef.current &&
         readerError instanceof ApiError &&
@@ -2042,11 +2194,7 @@ export function RoomPage() {
   async function collectLiveStats() {
     const peer = liveReaderRef.current?.getPeerConnection();
     const generation = liveReaderGenerationRef.current;
-    if (
-      !peer ||
-      latestSnapshotRef.current?.mode !== "live" ||
-      document.visibilityState === "hidden"
-    )
+    if (!peer || latestSnapshotRef.current?.mode !== "live" || !watching())
       return;
     const sampleAt = performance.now();
     if (liveStatsRef.current && sampleAt - liveSampleAtRef.current > 3500)
@@ -2060,7 +2208,7 @@ export function RoomPage() {
       !sample ||
       generation !== liveReaderGenerationRef.current ||
       !mountedRef.current ||
-      document.hidden
+      !watching()
     )
       return;
     if (performance.now() - sampleAt > 3500) return;
@@ -2082,9 +2230,10 @@ export function RoomPage() {
       liveRecoveryRef.current.shouldRecover({
         generation,
         atMs: performance.now(),
-        foreground: !document.hidden,
+        foreground: watching(),
         enabled: programEnabledRef.current,
-        started: liveHasFrameRef.current,
+        // System PiP can pause the renderer while ICE still receives RTP.
+        started: liveHasFrameRef.current && videoRef.current?.paused === false,
         videoBytesReceived: sample.videoBytesReceived,
         renderedFrames: frameRef.current?.presentedFrames ?? null,
       })
@@ -2176,7 +2325,13 @@ export function RoomPage() {
       getCommandQueue().getPendingIds().length > 0
     )
       return;
-    if (current.transport.state === "playing") sendPlaybackProgress(false);
+    if (current.transport.state === "playing") {
+      sendPlaybackProgress(false);
+      if (videoRef.current?.ended) {
+        command({ kind: "seek", positionSec: 0 });
+        return;
+      }
+    }
     command({
       kind: current.transport.state === "playing" ? "pause" : "play",
     });
@@ -2215,6 +2370,7 @@ export function RoomPage() {
     const next = clamp(positionSec, 0, durationSec);
     setSeekDraftSec(null);
     seekDraftRef.current = null;
+    if (!pendingSeekRef.current) sendPlaybackProgress(false);
     const commandId = command({ kind: "seek", positionSec: next });
     if (commandId && getCommandQueue().getPendingIds().includes(commandId)) {
       // Keep the submitted target until it is acknowledged and presented.
@@ -2601,7 +2757,9 @@ export function RoomPage() {
     if (
       !(await confirmAction({
         title: "关闭放映室？",
-        message: "放映和语音会同时结束，所有成员将立即离开。",
+        message: isLive
+          ? "服务器会断开直播推流，结束通话并让所有成员离开。"
+          : "放映和语音会同时结束，所有成员将立即离开。",
         confirm: "关闭放映室",
         danger: true,
       }))
@@ -2616,6 +2774,7 @@ export function RoomPage() {
       generation === currentSessionGeneration() &&
       useSession.getState().account?.id === account?.id;
     closingRoomRef.current = true;
+    const finalProgress = samplePlaybackProgress(false);
     setClosingRoom(true);
     tabPublisher.current?.stop();
     const release = voice.disconnect();
@@ -2623,6 +2782,7 @@ export function RoomPage() {
       await api<void>(`/api/v1/rooms/${roomId}`, {
         method: "DELETE",
         headers: { "x-csrf-token": csrf },
+        ...(finalProgress ? { body: JSON.stringify({ finalProgress }) } : {}),
       });
       if (!currentRoom()) return;
       stopRoomMedia();
@@ -2775,9 +2935,9 @@ export function RoomPage() {
       ? "直播控制"
       : "同步直播"
     : snapshot?.media?.title;
-  const mediaChoices = library.data?.filter(
+  const mediaChoices = (program.isLoading ? undefined : library.data)?.filter(
     (item) =>
-      item.state === "published" &&
+      (item.state === "published" || item.state === "compatible") &&
       !programMediaIds.has(item.id) &&
       !(isLive && snapshot?.media?.id === item.id),
   );
@@ -2786,20 +2946,39 @@ export function RoomPage() {
     (media.error instanceof ApiError && media.error.status === 404) ||
     (!!media.data && !["published", "compatible"].includes(media.data.state));
   const activeItem = currentProgramItem(program.data, snapshot?.media?.id);
-  const programQueue = isHost && (
-    <HostProgramQueue
-      controlsReady={sourceReady}
-      program={program.data}
-      transfers={edgeTransfers.data ?? []}
-      loading={program.isLoading}
-      error={program.error ?? edgeTransfers.error}
-      pendingItemId={pendingProgramItemId}
-      onManage={retainCall}
-      onActivate={(item, trigger) =>
-        void changeProgram(() => activateProgramItem(item, trigger))
-      }
-    />
-  );
+  const programQueue = (filter = "", hasLibraryMatches = false) =>
+    isHost && (
+      <HostProgramQueue
+        filter={filter}
+        libraryAvailable={
+          picking &&
+          (hasLibraryMatches ||
+            library.isLoading ||
+            library.isError ||
+            (!filter && Boolean(returnFilm)))
+        }
+        playingItemId={isVod ? (activeItem?.id ?? null) : null}
+        playing={playing}
+        onShowCurrent={() => {
+          showStage();
+          if (!playing || videoRef.current?.ended) void toggleVodPlayback();
+        }}
+        controlsReady={sourceReady}
+        program={program.data}
+        transfers={edgeTransfers.data ?? []}
+        loading={program.isLoading}
+        error={program.error ?? edgeTransfers.error}
+        pendingItemId={pendingProgramItemId}
+        onManage={retainCall}
+        suspendedItemId={isLive ? (activeItem?.id ?? null) : null}
+        ended={isVod && durationSec > 0 && playheadSec >= durationSec - 0.01}
+        onActivate={(item, trigger, restart) =>
+          void changeProgram(() =>
+            activateProgramItem(item, trigger, true, restart),
+          )
+        }
+      />
+    );
   const returnFilm = isHost &&
     isLive &&
     snapshot?.media &&
@@ -2837,22 +3016,56 @@ export function RoomPage() {
         <select
           aria-label="选择点播影片"
           disabled={!sourceReady}
-          value={isVod && !activeItem ? (snapshot?.media?.id ?? "") : ""}
-          onChange={(event) => chooseFilm(event.target.value)}
+          value={
+            isVod
+              ? activeItem
+                ? "queue:" + activeItem.id
+                : (snapshot?.media?.id ?? "")
+              : ""
+          }
+          onChange={(event) => {
+            const trigger = event.currentTarget;
+            if (!trigger.value.startsWith("queue:")) {
+              chooseFilm(trigger.value);
+              return;
+            }
+            const item = queueChoices.find(
+              (candidate) => "queue:" + candidate.id === trigger.value,
+            );
+            if (item)
+              void changeProgram(() =>
+                activateProgramItem(item, trigger, true),
+              );
+          }}
         >
           <option value="">
             {isVod || isLive ? "从片库切换" : "选择片库影片"}
           </option>
-          {mediaChoices?.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.displayName}
-            </option>
-          ))}
-          {library.isLoading && <option disabled>正在读取片库…</option>}
-          {library.isError && <option disabled>片库暂不可用</option>}
-          {mediaChoices?.length === 0 && (
-            <option disabled>暂无可点播的影片</option>
+          {queueChoices.length > 0 && (
+            <optgroup label="节目单 · 选中即放映">
+              {queueChoices.map((item) => (
+                <option key={item.id} value={"queue:" + item.id}>
+                  {item.displayName}
+                </option>
+              ))}
+            </optgroup>
           )}
+          {Boolean(mediaChoices?.length) && (
+            <optgroup label="云端片库 · 选择待播">
+              {mediaChoices?.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.displayName}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {(library.isLoading || program.isLoading) && (
+            <option disabled>正在读取片库…</option>
+          )}
+          {library.isError && <option disabled>片库暂不可用</option>}
+          {mediaChoices?.length === 0 &&
+            queueChoices.length === 0 &&
+            !program.isLoading && <option disabled>暂无可点播的影片</option>}
         </select>
         <Icon name="chevron-down" size={16} />
       </label>
@@ -3027,6 +3240,7 @@ export function RoomPage() {
               <FilmPicker
                 ready={sourceReady}
                 queue={programQueue}
+                hasQueue={Boolean(program.data?.items.length)}
                 library={mediaChoices}
                 currentId={isVod ? snapshot?.media?.id : undefined}
                 loading={library.isLoading}
@@ -3036,7 +3250,7 @@ export function RoomPage() {
                     ? "当前为原生播放。请先在「播放诊断」切回正常同步。"
                     : error
                 }
-                onSelect={chooseFilm}
+                onSelect={(id) => chooseFilm(id, true)}
                 onRetry={() => void library.refetch()}
                 status={
                   isLive
@@ -3046,7 +3260,9 @@ export function RoomPage() {
                       ? "直播仍在继续"
                       : "直播模式"
                     : isVod
-                      ? "点播中"
+                      ? playing
+                        ? "点播仍在继续"
+                        : "点播已暂停"
                       : ""
                 }
                 restore={returnFilm}
@@ -3057,7 +3273,7 @@ export function RoomPage() {
                     ?.focus({ preventScroll: true });
                 }}
                 onStandby={
-                  isLive && previousUnavailable
+                  isLive
                     ? () =>
                         void changeProgram(
                           () => command({ kind: "leave-live" }),
@@ -3091,19 +3307,21 @@ export function RoomPage() {
                           <Icon name="radio" size={30} />
                         </div>
                         <span>
-                          {liveState === "unknown"
-                            ? "暂时无法确认直播信号，正在重试"
-                            : liveIssue
-                              ? "等待主持人调整推流"
-                              : !liveState
-                                ? "正在检查直播信号"
-                                : liveState === "offline"
-                                  ? "等待直播信号"
-                                  : !programEnabled
-                                    ? "直播已开始，启用声音加入"
-                                    : liveProgramState === "error"
-                                      ? "直播连接中断"
-                                      : "正在连接直播"}
+                          {liveReading?.draining
+                            ? "正在切换直播"
+                            : liveState === "unknown"
+                              ? "暂时无法确认直播信号，正在重试"
+                              : liveIssue
+                                ? "等待主持人调整推流"
+                                : !liveState
+                                  ? "正在检查直播信号"
+                                  : liveState === "offline"
+                                    ? "等待直播信号"
+                                    : !programEnabled
+                                      ? "直播已开始，启用声音加入"
+                                      : liveProgramState === "error"
+                                        ? "直播连接中断"
+                                        : "正在连接直播"}
                         </span>
                       </div>
                     )}
@@ -3166,6 +3384,20 @@ export function RoomPage() {
                     onEnded={(event) => {
                       updateProgramMetrics(event.currentTarget, "ended");
                       sendPlaybackProgress(false);
+                      if (
+                        isHost &&
+                        playing &&
+                        !native &&
+                        !closingRoomRef.current &&
+                        !pendingSeekRef.current &&
+                        event.currentTarget === videoRef.current &&
+                        event.currentTarget.ended &&
+                        snapshot?.revision ===
+                          latestSnapshotRef.current?.revision &&
+                        !getCommandQueue().getPendingIds().length &&
+                        hostControlsReady
+                      )
+                        command({ kind: "pause" });
                     }}
                     onWaiting={(event) => {
                       stallCountRef.current += 1;
@@ -3465,7 +3697,9 @@ export function RoomPage() {
                 onSharing={setSharing}
                 authorize={authorizeTab}
                 revision={snapshot?.revision ?? -1}
-                sourceState={liveReading?.state}
+                sourceState={
+                  liveReading?.draining ? undefined : liveReading?.state
+                }
                 sourceType={liveReading?.sourceType}
                 eligible={
                   present &&
@@ -3494,134 +3728,48 @@ export function RoomPage() {
             id="room-company"
             aria-label="同场成员与声音"
           >
-            <section
-              className="room-roster"
-              aria-labelledby="room-audience-heading"
-            >
-              <header className="room-section-heading">
-                <h2 id="room-audience-heading">
-                  <Icon name="users" size={20} />
-                  同场观众
-                </h2>
-                <div className="room-seat-actions">
-                  <span className="room-online-count">
-                    {onlinePlaybackEndpoints} / 5 在线
-                  </span>
-                  {isHost && (snapshot?.members.length ?? 0) > 1 && (
-                    <button
-                      type="button"
-                      className="room-light-action room-manage-seats"
-                      aria-pressed={managingSeats}
-                      aria-controls="room-seat-list"
-                      aria-label={
-                        managingSeats ? "完成成员管理" : "管理同场成员"
-                      }
-                      onClick={() => setManagingSeats((value) => !value)}
-                    >
-                      {managingSeats ? "完成" : "管理"}
-                    </button>
-                  )}
-                </div>
-              </header>
-              <ol className="seat-list" id="room-seat-list">
-                {snapshot?.members.map((member) => {
-                  const self = member.id === memberId;
-                  const participant = voice.state.participants.find(
-                    (entry) => entry.memberId === member.id,
-                  );
-                  const speaking = self
-                    ? voice.state.microphone === "transmitting" &&
-                      voice.state.inputLevel > 0.015
-                    : Boolean(
-                        participant?.connected &&
-                        participant.speaking &&
-                        !participant.muted,
-                      );
-                  return (
-                    <li
-                      key={member.id}
-                      data-online={member.online}
-                      data-speaking={speaking}
-                      data-self={self}
-                      title={[
-                        member.nickname,
-                        self && "我",
-                        member.role === "host" && "主持",
-                        member.online ? (speaking ? "发言中" : "在线") : "离线",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    >
-                      <span className="room-avatar">
-                        <VoiceAvatar
-                          name={member.nickname}
-                          size={38}
-                          speaking={speaking}
-                          level={
-                            self
-                              ? voice.state.inputLevel
-                              : (participant?.level ?? 0)
-                          }
-                        />
-                        <i aria-hidden="true" />
-                      </span>
-                      <strong
-                        className="room-seat-name"
-                        id={`seat-${member.id}`}
-                      >
-                        {member.nickname}
-                        <span className="sr-only">
-                          {self ? "，我" : ""}
-                          {member.role === "host" ? "，主持" : ""}
-                          {member.online
-                            ? speaking
-                              ? "，发言中"
-                              : ""
-                            : "，离线"}
-                        </span>
-                      </strong>
-                      {isHost && !self && managingSeats && (
-                        <button
-                          type="button"
-                          className="room-remove"
-                          title={`移出 ${member.nickname}`}
-                          aria-label={`移出 ${member.nickname}`}
-                          aria-haspopup="dialog"
-                          onClick={() => void removeMember(member.id)}
-                        >
-                          <span aria-hidden="true" />
-                        </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ol>
-            </section>
+            <AudienceSeats
+              signals={signals}
+              key={`${roomId}:${memberId}`}
+              members={snapshot?.members ?? []}
+              memberId={memberId}
+              isHost={isHost}
+              onlineCount={onlinePlaybackEndpoints}
+              managingSeats={managingSeats}
+              onManage={() => setManagingSeats((value) => !value)}
+              onRemove={(id) => void removeMember(id)}
+              immersive={immersive}
+              voice={voice.state}
+              diagnostics={voice.diagnostics}
+              clockRttMs={connected ? clockRttMs : null}
+              liveRttMs={
+                isLive && liveProgramState === "playing"
+                  ? (liveStats?.rttMs ?? null)
+                  : null
+              }
+              preferences={preferences}
+              transientVolumes={transientVoiceVolumes}
+              onParticipantVolumeChange={setParticipantVolume}
+            />
+            {isHost &&
+              isVod &&
+              connected &&
+              snapshot?.capabilities?.playbackStatus &&
+              !immersive && (
+                <ViewerReadiness
+                  snapshot={snapshot}
+                  reports={playbackReports}
+                  now={serverClockRef.current.serverNowMs()}
+                />
+              )}
             <VoicePanel
               preferences={preferences}
               onPreferencesChange={voice.changePreferences}
               onEntryChange={voice.changeEntry}
               selfName={account?.username ?? "自己"}
-              participants={(snapshot?.members ?? [])
-                .filter((member) => member.id !== memberId)
-                .map((member) => {
-                  const participant = voice.state.participants.find(
-                    (value) => value.memberId === member.id,
-                  );
-                  return {
-                    ...member,
-                    volume: member.accountId
-                      ? (preferences.participantVolumes[member.accountId] ??
-                        100)
-                      : (transientVoiceVolumes[`member:${member.id}`] ?? 100),
-                    connected: participant?.connected ?? false,
-                    speaking: participant?.speaking ?? false,
-                    muted: participant?.muted ?? true,
-                    level: participant?.level ?? 0,
-                  };
-                })}
               connection={voiceState === "closed" ? "idle" : voiceState}
               output={voice.state.output}
+              noiseState={voice.state.noiseState ?? "off"}
               microphone={voice.state.microphone}
               inputDevices={inputDevices}
               outputDevices={outputDevices}
@@ -3676,15 +3824,16 @@ export function RoomPage() {
               }
               onEnableAudio={voice.enableAudio}
               onToggleMicrophone={voice.toggleMicrophone}
+              onTemporaryGain={voice.changeTemporaryGain}
+              temporaryGain={voice.state.temporaryMicGain ?? 100}
               onRetry={voice.retry}
               onTakeover={voice.takeOverTab}
               onPushToTalk={voice.pressToTalk}
-              onParticipantVolumeChange={setParticipantVolume}
             />
           </aside>
           <div className="room-understage">
             {isVod && !picking && hostSelection}
-            {!picking && programQueue}
+            {!picking && programQueue()}
             <details className="playback-diagnostics room-disclosure">
               <summary>
                 <Icon name="activity" size={19} />
@@ -3993,16 +4142,6 @@ function round(value: number, digits: number): number {
   if (!Number.isFinite(value)) return 0;
   const scale = 10 ** digits;
   return Math.round(value * scale) / scale;
-}
-
-function formatMediaTime(value: number): string {
-  const seconds = Math.max(0, Math.floor(Number.isFinite(value) ? value : 0));
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const remainder = seconds % 60;
-  return hours > 0
-    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
-    : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
 function liveLabel(state: LiveStatus["state"] | undefined): string {

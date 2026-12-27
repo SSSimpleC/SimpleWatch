@@ -127,13 +127,20 @@ export function useScreenChrome(options: ChromeOptions) {
     if (!root || !active || !(theater || fullscreen) || !autoHide) return;
     let timer = 0;
     let held = false;
+    let tap: {
+      id: number;
+      x: number;
+      y: number;
+      at: number;
+      canHide: boolean;
+    } | null = null;
     // Mouse movement must not rerender the video tree. Use a single DOM flag
     // and only for the immersive stage, never for inline, inspectable controls.
     const hide = () => {
       if (
         held ||
         root.querySelector(
-          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true]",
+          "dialog[open], :focus-visible, .room-transport:active, .room-volume[data-expanded=true], .dock-control[data-expanded=true], .seat-dock-content, .seat-mixer",
         )
       ) {
         timer = window.setTimeout(hide, 1000);
@@ -146,12 +153,41 @@ export function useScreenChrome(options: ChromeOptions) {
       window.clearTimeout(timer);
       timer = window.setTimeout(hide, 3100);
     };
-    const down = () => {
+    const down = (event: PointerEvent) => {
+      tap =
+        event.isPrimary &&
+        event.button === 0 &&
+        event.target instanceof Element &&
+        event.target.matches(
+          ".room-picture, .room-picture > video:not([controls])",
+        )
+          ? {
+              id: event.pointerId,
+              x: event.clientX,
+              y: event.clientY,
+              at: event.timeStamp,
+              canHide: !root.dataset.controls,
+            }
+          : null;
       held = true;
       show();
     };
-    const up = () => {
+    const up = (event: Event) => {
       held = false;
+      const start = tap;
+      tap = null;
+      if (
+        event.type === "pointerup" &&
+        event instanceof PointerEvent &&
+        start?.canHide &&
+        start.id === event.pointerId &&
+        event.timeStamp - start.at < 360 &&
+        Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8
+      ) {
+        window.clearTimeout(timer);
+        hide();
+        return;
+      }
       show();
     };
     show();

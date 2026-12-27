@@ -1,6 +1,14 @@
+import type { ConnectionQuality } from "livekit-client";
 import type { VoiceSinkState } from "./audio-graph.js";
 
 export type VoiceMode = "dialogue" | "original";
+export type NoiseLevel = 0 | 1 | 2 | 3 | 4;
+export type NoiseState = "off" | "system" | "loading" | "active" | "fallback";
+export const isNoiseLevel = (level: unknown): level is NoiseLevel =>
+  typeof level === "number" &&
+  Number.isInteger(level) &&
+  level >= 0 &&
+  level <= 4;
 
 export interface VoiceSettings {
   masterVolume: number;
@@ -9,6 +17,7 @@ export interface VoiceSettings {
   inputDeviceId: string;
   outputDeviceId?: string;
   mode: VoiceMode;
+  noiseLevel?: NoiseLevel;
 }
 
 export interface VoiceMember {
@@ -43,6 +52,8 @@ export interface VoiceParticipantState {
   accountId: string | null;
   nickname: string;
   connected: boolean;
+  connectionQuality: ConnectionQuality | null;
+  microphoneEnabled: boolean;
   subscribed: boolean;
   muted: boolean;
   speaking: boolean;
@@ -50,7 +61,11 @@ export interface VoiceParticipantState {
 }
 
 export interface VoiceSessionState {
+  noiseState?: NoiseState;
+  temporaryMicGain?: number;
   connection: VoiceConnectionState;
+  localConnectionQuality: ConnectionQuality | null;
+  localMicrophoneEnabled: boolean;
   sink?: VoiceSinkState;
   output: VoiceOutputState;
   microphone: VoiceMicrophoneState;
@@ -96,6 +111,8 @@ export interface VoiceDiagnostics {
 
 export const initialVoiceState: VoiceSessionState = {
   connection: "idle",
+  localConnectionQuality: null,
+  localMicrophoneEnabled: false,
   output: "awaiting-gesture",
   microphone: "off",
   participants: [],

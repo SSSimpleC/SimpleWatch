@@ -1,0 +1,226 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VoiceAudioGraph } from "../src/voice/audio-graph.js";
+import { VoiceSession } from "../src/voice/session.js";
+import { RoomEntryCues } from "../src/voice/sound-cues.js";
+import {
+  FakeAudioContext,
+  FakeAudioNode,
+  FakeAudioParam,
+  FakeRoom,
+  installVoiceBrowser,
+} from "./voice-fakes.js";
+
+vi.mock("livekit-client", async () => {
+  const fake = await import("./voice-fakes.js");
+  return {
+    Room: fake.FakeRoom,
+    LocalAudioTrack: fake.FakeLocalAudioTrack,
+    RoomEvent: fake.fakeRoomEvents,
+    Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
+  };
+});
+
+const seat = (id: string) => ({ id, accountId: id, nickname: id });
+const members = [seat("already-here"), seat("self")];
+let browser: ReturnType<typeof installVoiceBrowser>;
+let owner: VoiceSession | undefined;
+beforeEach(() => {
+  browser = installVoiceBrowser();
+});
+afterEach(async () => {
+  await owner?.disconnect();
+  owner = undefined;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("room entry notifications", () => {
+  it("announces only self on first snapshot, then each new seat exactly once", () => {
+    const entries = new RoomEntryCues();
+    entries.observe("room", "self", members, true);
+    entries.observe("room", "self", members, true);
+    expect(entries.drain()).toBe(1);
+    const next = [...members, seat("a"), seat("b")];
+    entries.observe("room", "self", next, true);
+    expect(entries.drain()).toBe(2);
+    entries.observe("room", "self", members, true);
+    entries.observe(
+      "room",
+      "self",
+      next.map((m) => ({ ...m, online: true })),
+      true,
+    );
+    expect(entries.drain()).toBe(0);
+    entries.observe("room", "new-seat", [...next, seat("new-seat")], true);
+    expect(entries.drain()).toBe(1);
+  });
+
+  it("drops expired, departed and muted notifications before unlocking audio", () => {
+    const entries = new RoomEntryCues();
+    entries.observe("room", "self", members, true, 100);
+    entries.observe("room", "self", [...members, seat("gone")], true, 4800);
+    entries.observe("room", "self", members, true, 4900);
+    expect(entries.drain(5100)).toBe(0);
+    const next = [...members, seat("silent")];
+    entries.observe("room", "self", next, false);
+    entries.observe("room", "self", next, true);
+    expect(entries.drain()).toBe(0);
+  });
+});
+
+class Pulse extends FakeAudioNode {
+  frequency = new FakeAudioParam();
+  start = vi.fn<(at: number) => void>();
+  stop = vi.fn<(at: number) => void>();
+  onended: (() => void) | null = null;
+}
+
+class CueContext extends FakeAudioContext {
+  readonly tones: Pulse[] = [];
+  createOscillator() {
+    const tone = new Pulse();
+    this.tones.push(tone);
+    return tone;
+  }
+}
+
+it("uses separated short blips routed only to the local voice master", async () => {
+  const ctx = new CueContext();
+  const graph = new VoiceAudioGraph(ctx as unknown as AudioContext, 50);
+  graph.playCue("entry");
+  expect(ctx.tones).toHaveLength(0);
+  await ctx.resume();
+  graph.playCue("entry");
+  graph.playCue("open");
+  graph.playCue("close");
+  expect(ctx.tones).toHaveLength(3);
+  expect(new Set(ctx.tones.map((tone) => tone.frequency.value)).size).toBe(3);
+  let end = 0;
+  for (const [index, tone] of ctx.tones.entries()) {
+    const start = tone.start.mock.calls[0]![0];
+    expect(start).toBeGreaterThan(end);
+    end = tone.stop.mock.calls[0]![0];
+    expect(end - start).toBeLessThan(0.15);
+    const envelope = ctx.gains[index + 2]!;
+    expect(tone.connections).toEqual([envelope]);
+    expect(envelope.connections).toEqual([ctx.gains[0]]);
+    expect(envelope.gain.writes.at(-1)?.value).toBe(0);
+  }
+  expect(ctx.destinations).toHaveLength(0);
+  ctx.tones[0]!.onended?.();
+  expect(ctx.tones[0]!.connections).toHaveLength(0);
+  graph.setMasterVolume(0);
+  graph.playCue("entry");
+  expect(ctx.tones.every((tone) => !tone.connections.length)).toBe(true);
+  graph.setMasterVolume(50);
+  await graph.setOutputDevice("unavailable");
+  graph.playCue("entry");
+  expect(ctx.tones).toHaveLength(3);
+  await graph.destroy();
+});
+
+async function join(enabled = () => true) {
+  const entryCues = new RoomEntryCues();
+  entryCues.observe("room", "self", members, true);
+  owner = new VoiceSession({
+    accountId: "self",
+    roomId: "room",
+    members,
+    entryCues,
+    cuesEnabled: enabled,
+    settings: {
+      masterVolume: 50,
+      participantVolumes: {},
+      inputDeviceId: "",
+      microphoneGain: 100,
+      mode: "dialogue",
+    },
+    onState: vi.fn(),
+    getCredentials: () =>
+      Promise.resolve({ url: "wss://voice.invalid", token: "fake" }),
+  });
+  const play = vi.spyOn(VoiceAudioGraph.prototype, "playCue");
+  await owner.connect();
+  return { session: owner, play, entryCues };
+}
+
+describe("voice notifications", () => {
+  it("announces actual room increments, not retries or RTC reconnections", async () => {
+    const { session, play, entryCues } = await join();
+    expect(play.mock.calls).toEqual([["entry"]]);
+    FakeRoom.instances[0]!.emit("reconnecting");
+    FakeRoom.instances[0]!.emit("reconnected");
+    await session.enableAudio();
+    session.updateMembers(members);
+    expect(play).toHaveBeenCalledOnce();
+    const next = [...members, seat("late")];
+    entryCues.observe("room", "self", next, true);
+    session.updateMembers(next);
+    expect(play.mock.calls).toEqual([["entry"], ["entry"]]);
+  });
+
+  it.each([false, true])(
+    "announces successful local open/close only once (PTT %s)",
+    async (ptt) => {
+      const { session, play } = await join();
+      play.mockClear();
+      await session.openMicrophone(ptt, true);
+      await session.openMicrophone(ptt, true);
+      session.setPushToTalkPressed(true);
+      session.setPushToTalkPressed(false);
+      await session.closeMicrophone(true);
+      await session.closeMicrophone(true);
+      expect(play.mock.calls).toEqual([["open"], ["close"]]);
+    },
+  );
+
+  it("does not replay notifications after enabling them", async () => {
+    let enabled = false;
+    const { session, play } = await join(() => enabled);
+    await session.openMicrophone(false, true);
+    await session.closeMicrophone(true);
+    enabled = true;
+    session.updateMembers(members);
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("does not announce a cancelled publication", async () => {
+    const { session, play } = await join();
+    play.mockClear();
+    let publish!: () => void;
+    FakeRoom.publishGate = new Promise((resolve) => {
+      publish = resolve;
+    });
+    const opening = session.openMicrophone(false, true);
+    for (let i = 0; i < 24; i++) await Promise.resolve();
+    expect(
+      FakeRoom.instances[0]!.localParticipant.publishTrack,
+    ).toHaveBeenCalledOnce();
+    const closing = session.closeMicrophone(true);
+    publish();
+    await Promise.all([opening, closing]);
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it("stays silent on permission failure, automatic restore, device change and teardown", async () => {
+    const { session, play } = await join();
+    play.mockClear();
+    browser.mediaDevices.getUserMedia.mockRejectedValueOnce(
+      new DOMException("blocked", "NotAllowedError"),
+    );
+    await session.openMicrophone(false, true);
+    await session.closeMicrophone(true);
+    await session.openMicrophone();
+    session.updateSettings({
+      masterVolume: 50,
+      participantVolumes: {},
+      inputDeviceId: "other",
+      microphoneGain: 100,
+      mode: "dialogue",
+    });
+    await session.closeMicrophone();
+    await session.openMicrophone();
+    await session.disconnect();
+    expect(play).not.toHaveBeenCalled();
+  });
+});

@@ -1,7 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import type { RoomCommandRequest } from "@simplewatch/contracts";
+import {
+  programQueueSchema,
+  roomCommandRequestSchema,
+  type ActivateProgramQueueItemCommand,
+  type RoomCommandRequest,
+} from "@simplewatch/contracts";
 import { v7 as uuidv7 } from "uuid";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -40,7 +45,304 @@ afterEach(async () => {
 });
 
 describe("program queue watch coverage", () => {
-  it.each(["resume", "detached", "departed", "leave"] as const)(
+  it("resumes in a new activation without bridging samples or losing a checkpoint on immediate close", async () => {
+    const { first, second, open, coverage } = await setupEpisodes();
+    const room = open();
+    room.activate(first);
+    room.record(first, 0, 0);
+    room.record(first, 1, 20.125);
+    expect(coverage().resumePositionSec).toBeNull();
+    const keep = { departureDecision: "continue-incomplete" } as const;
+    room.activate(second, keep);
+    const source = coverage();
+    expect(source.resumePositionSec).toBe(20.125);
+    const resume = { resumeHistoryId: source.historyId };
+    expect(() => room.activate(first, resume)).toThrow("当前影片观看不足");
+    expect(
+      room.activate(first, { ...resume, ...keep }).transport,
+    ).toMatchObject({ state: "paused", positionSec: 20.125 });
+    built.roomService.closeByHost(room.identity);
+    const nextSource = coverage();
+    expect(nextSource.historyId).not.toBe(source.historyId);
+    expect(nextSource).toEqual({ ...source, historyId: nextSource.historyId });
+
+    const next = open();
+    expect(() => next.activate(first, resume)).toThrow("续播记录已变化");
+    expect(
+      next.activate(first, {
+        resumeHistoryId: nextSource.historyId,
+        playNow: true,
+      }).transport,
+    ).toMatchObject({ state: "playing", positionSec: 20.125 });
+    expect(coverage().historyId).not.toBe(nextSource.historyId);
+    next.record(first, 0, 30);
+    expect(coverage().coveredMs).toBe(20_125);
+    next.record(first, 1, 10);
+    next.record(first, 2, 35);
+    expect(coverage()).toMatchObject({
+      coveredMs: 35_000,
+      ranges: [{ startMs: 0, endMs: 35_000 }],
+    });
+    expect(
+      built.database
+        .prepare(
+          `SELECT room_id, covered_ms, range_end_ms FROM program_play_history h
+           JOIN program_watch_ranges r ON r.play_history_id = h.id
+           WHERE h.program_item_id = ? ORDER BY h.activation_sequence`,
+        )
+        .all(first.programItemId),
+    ).toEqual([
+      { room_id: room.roomId, covered_ms: 20_125, range_end_ms: 20_125 },
+      { room_id: room.roomId, covered_ms: 20_125, range_end_ms: 20_125 },
+      { room_id: next.roomId, covered_ms: 35_000, range_end_ms: 35_000 },
+    ]);
+  });
+
+  it("rejects stale checkpoints without departing and honors explicit replay", async () => {
+    const { first, second, open, coverage } = await setupEpisodes();
+    const room = open();
+    const keep = { departureDecision: "continue-incomplete" } as const;
+    room.activate(first);
+    room.record(first, 0, 0);
+    room.record(first, 1, 10);
+    const current = room.activate(second, keep);
+    const source = coverage();
+    const resume = { ...keep, resumeHistoryId: source.historyId };
+    const conflict = "续播记录已变化";
+    expect(() =>
+      room.activate(first, { ...keep, resumeHistoryId: coverage(1).historyId }),
+    ).toThrow(conflict);
+    const duration = built.database.prepare(
+      "UPDATE media SET duration_ms = ? WHERE id = ?",
+    );
+    duration.run(99_000, first.mediaId);
+    expect(coverage().resumePositionSec).toBeNull();
+    expect(() => room.activate(first, resume)).toThrow(conflict);
+    duration.run(100_000, first.mediaId);
+    const replace = built.database.prepare(
+      "UPDATE program_queue_items SET media_id = ? WHERE id = ?",
+    );
+    replace.run(second.mediaId, first.programItemId);
+    expect(coverage().resumePositionSec).toBeNull();
+    expect(() => room.activate(first, resume)).toThrow(conflict);
+    replace.run(first.mediaId, first.programItemId);
+    const prepare = built.database.prepare(
+      "UPDATE program_queue_items SET preparation_state = ? WHERE id = ?",
+    );
+    prepare.run("evicted", first.programItemId);
+    expect(coverage().resumePositionSec).toBeNull();
+    expect(() => room.activate(first, resume)).toThrow(conflict);
+    prepare.run("ready", first.programItemId);
+    expect(coverage()).toEqual(source);
+    expect(built.roomService.getSnapshot(room.roomId).revision).toBe(
+      current.revision,
+    );
+    expect(built.programService.getActiveQueue()?.currentItemId).toBe(
+      second.programItemId,
+    );
+    expect(() => room.activate(first, keep)).toThrow(conflict);
+    expect(() =>
+      room.activate(first, { ...resume, restartHistoryId: source.historyId }),
+    ).toThrow(conflict);
+    expect(() =>
+      room.activate(first, {
+        ...keep,
+        restartHistoryId: coverage(1).historyId,
+      }),
+    ).toThrow(conflict);
+    expect(
+      room.activate(first, { ...keep, restartHistoryId: source.historyId })
+        .transport?.positionSec,
+    ).toBe(0);
+    expect(coverage()).toMatchObject({ coveredMs: 0, ranges: [] });
+    room.record(first, 0, 100);
+    room.activate(second, keep);
+    expect(coverage().resumePositionSec).toBeNull();
+    expect(() => room.activate(first, resume)).toThrow(conflict);
+    expect(() =>
+      room.activate(first, { ...keep, resumeHistoryId: coverage().historyId }),
+    ).toThrow(conflict);
+    room.record(second, 0, 17);
+    room.activate(first, { departureDecision: "confirm-complete" });
+    expect(coverage(1)).toMatchObject({
+      completionKind: "manual",
+      resumePositionSec: null,
+    });
+  });
+
+  it("starts a fresh viewing only when play restarts from the end", async () => {
+    const { first, open, coverage } = await setupEpisodes();
+    const room = open();
+    const apply = (command: RoomCommandRequest["command"]) =>
+      built.roomService.applyCommand(room.identity, {
+        commandId: uuidv7(),
+        expectedRevision: built.roomService.getSnapshot(room.roomId).revision,
+        effectiveAtServerMs: currentNow,
+        command,
+      });
+    room.activate(first);
+    const original = coverage().historyId;
+    for (const [seq, sec] of [0, 30, 60, 90, 100].entries())
+      room.record(first, seq, sec);
+    apply({ kind: "set-rate", rate: 1.25 });
+    apply({ kind: "seek", positionSec: 100 });
+    apply({ kind: "seek", positionSec: 0 });
+    expect(coverage().historyId).toBe(original);
+    apply({ kind: "seek", positionSec: 100 });
+    const play = apply({ kind: "play" });
+    expect(play.transport).toMatchObject({
+      positionSec: 0,
+      rate: 1.25,
+      state: "playing",
+    });
+    expect(coverage().historyId).not.toBe(original);
+    expect(coverage().coveredMs).toBe(0);
+    room.record(first, 5, 0);
+    built.roomService.closeByHost(room.identity, room.sample(first, 6, 13));
+    expect(coverage()).toMatchObject({
+      resumePositionSec: 13,
+      coveredMs: 13000,
+    });
+    expect(
+      built.database
+        .prepare(
+          "SELECT covered_ms,completion_kind FROM program_play_history WHERE id = ?",
+        )
+        .get(original),
+    ).toEqual({ covered_ms: 100000, completion_kind: "automatic" });
+  });
+
+  it("settles final progress on close but discards a stale revision after reactivation", async () => {
+    const { first, second, open, coverage } = await setupEpisodes();
+    const room = open();
+    room.activate(first);
+    room.record(first, 0, 0);
+    const finalProgress = room.sample(first, 1, 12);
+    built.roomService.closeByHost(room.identity, finalProgress);
+    expect(coverage()).toMatchObject({
+      coveredMs: 12_000,
+      resumePositionSec: 12,
+    });
+
+    const next = open();
+    next.activate(first, { resumeHistoryId: coverage().historyId });
+    const stale = next.sample(first, 2, 24);
+    const keep = { departureDecision: "continue-incomplete" } as const;
+    next.activate(second, keep);
+    next.activate(first, { ...keep, restartHistoryId: coverage().historyId });
+    next.record(first, 0, 0);
+    next.record(first, 1, 8);
+    built.roomService.closeByHost(next.identity, stale);
+    expect(coverage()).toMatchObject({
+      completionKind: "incomplete",
+      coveredMs: 8000,
+      resumePositionSec: 8,
+    });
+  });
+
+  it("replays a legacy orphan in the next room without detaching that new activation", async () => {
+    const { sessionToken } = await built.authService.login(
+      "Host",
+      "host-test-password-24-characters",
+      "127.0.0.1",
+    );
+    const account = built.authService.authenticate(sessionToken);
+    const queue = built.programService.getOrCreateActiveQueue(
+      account.account_id,
+    );
+    const media = seedMedia("Episode 01", 100_000);
+    const item = seedQueueItem(queue.id, media, "Episode 01", 0);
+    const open = () => {
+      const { roomId } = built.roomService.createAccountRoom(account);
+      const identity = built.roomService.authenticate(sessionToken, roomId);
+      const activate = (playNow = false) =>
+        built.roomService.applyCommand(identity, {
+          commandId: uuidv7(),
+          expectedRevision: built.roomService.getSnapshot(roomId).revision,
+          effectiveAtServerMs: currentNow,
+          command: {
+            kind: "activate-queue-item",
+            programQueueId: queue.id,
+            programItemId: item,
+            playNow,
+          },
+        });
+      return { roomId, identity, activate };
+    };
+    const old = open();
+    const snapshot = old.activate();
+    expect(snapshot.transport?.state).toBe("paused");
+    record(old.roomId, snapshot.revision, queue.id, item, media, 1, 0, true, 0);
+    record(
+      old.roomId,
+      snapshot.revision,
+      queue.id,
+      item,
+      media,
+      2,
+      90,
+      true,
+      90_000,
+    );
+    built.roomService.closeByHost(old.identity);
+    expect(built.programService.getActiveQueue()?.items[0]).toMatchObject({
+      playbackState: "completed",
+      watchCoverage: { completionKind: "automatic" },
+    });
+
+    // Recreate the old release's orphan: a closed room and a dangling history.
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state = 'current' WHERE id = ?",
+      )
+      .run(item);
+    built.database
+      .prepare(
+        "UPDATE program_play_history SET departed_at = NULL, completed_at = NULL, completion_kind = NULL WHERE room_id = ?",
+      )
+      .run(old.roomId);
+    const next = open();
+    expect(next.activate(true).transport?.state).toBe("playing");
+    expect(() => next.activate()).toThrow("已经是当前节目");
+    built.database
+      .prepare(
+        "UPDATE room_state SET current_program_item_id = ?, program_queue_id = ? WHERE room_id = ?",
+      )
+      .run(item, queue.id, old.roomId);
+    expect(built.programService.reconcileRoomBindings()).toBe(1);
+    expect(built.programService.reconcileRoomBindings()).toBe(0);
+    expect(
+      built.database
+        .prepare(
+          "SELECT room_id, completion_kind FROM program_play_history ORDER BY activation_sequence",
+        )
+        .all(),
+    ).toEqual([
+      { room_id: old.roomId, completion_kind: "automatic" },
+      { room_id: next.roomId, completion_kind: null },
+    ]);
+    expect(built.programService.getActiveQueue()?.currentItemId).toBe(item);
+    built.roomService.closeByHost(next.identity);
+    expect(built.programService.getActiveQueue()?.items[0]?.playbackState).toBe(
+      "incomplete",
+    );
+    const last = open();
+    built.database
+      .prepare("UPDATE media SET trashed_at = ? WHERE id = ?")
+      .run(currentNow, media);
+    expect(() => last.activate()).toThrow("尚未准备完成");
+    built.database
+      .prepare("UPDATE media SET trashed_at = NULL WHERE id = ?")
+      .run(media);
+    built.database
+      .prepare(
+        "UPDATE program_queue_items SET playback_state = 'removed' WHERE id = ?",
+      )
+      .run(item);
+    expect(() => last.activate()).toThrow("节目单项目不存在");
+  });
+
+  it.each(["resume", "detached", "departed", "leave", "logout"] as const)(
     "protects the original activation when switching through live (%s)",
     async (scenario) => {
       const login = await built.authService.login(
@@ -89,8 +391,12 @@ describe("program queue watch coverage", () => {
       expect(live.transport).not.toHaveProperty("resumeHistoryId");
       expect(binding()).toEqual(detached);
       expect(built.programService.reconcileRoomBindings()).toBe(0);
-      if (scenario === "leave") {
-        const idle = apply({ kind: "leave-live" });
+      if (scenario === "leave" || scenario === "logout") {
+        if (scenario === "logout") {
+          built.roomService.releaseAccountSession(account);
+          built.roomService.getAccountRoomState(account);
+        } else apply({ kind: "leave-live" });
+        const idle = built.roomService.getSnapshot(roomId);
         expect(idle).toMatchObject({
           mode: "idle",
           media: null,
@@ -99,9 +405,19 @@ describe("program queue watch coverage", () => {
         expect(binding()).toEqual(detached);
         expect(() => apply({ kind: "restore-vod" })).toThrow("没有可恢复");
         expect(built.programService.getActiveQueue()?.items[0]).toMatchObject({
-          playbackState: "current",
+          playbackState: "incomplete",
           watchCoverage: { coveredMs: 5000 },
         });
+        expect(
+          apply({
+            kind: "activate-queue-item",
+            programQueueId: queue.id,
+            programItemId: item,
+            restartHistoryId:
+              built.programService.getActiveQueue()?.items[0]?.watchCoverage
+                ?.historyId,
+          }).transport?.state,
+        ).toBe("paused");
         return;
       }
       if (scenario === "detached")
@@ -293,12 +609,19 @@ describe("program queue watch coverage", () => {
         kind: "activate-queue-item",
         programQueueId: queue.id,
         programItemId: firstItem,
+        restartHistoryId:
+          built.programService.getActiveQueue()?.items[0]?.watchCoverage
+            ?.historyId,
       },
     });
     expect(snapshot.media?.id).toBe(firstMedia);
     expect(built.programService.getActiveQueue()?.items[1]).toMatchObject({
       playbackState: "completed",
-      watchCoverage: { coveredRatio: 0.95, completionKind: "automatic" },
+      watchCoverage: {
+        coveredRatio: 0.95,
+        completionKind: "automatic",
+        resumePositionSec: null,
+      },
     });
   });
 
@@ -354,6 +677,72 @@ describe("program queue watch coverage", () => {
     });
   });
 });
+
+async function setupEpisodes() {
+  const { sessionToken } = await built.authService.login(
+    "Host",
+    "host-test-password-24-characters",
+    "127.0.0.1",
+  );
+  const account = built.authService.authenticate(sessionToken);
+  const queue = built.programService.getOrCreateActiveQueue(account.account_id);
+  const episode = (position: number) => {
+    const title = `Episode ${position + 1}`;
+    const mediaId = seedMedia(title, 100_000);
+    const programItemId = seedQueueItem(queue.id, mediaId, title, position);
+    return { programQueueId: queue.id, programItemId, mediaId };
+  };
+  const first = episode(0);
+  const second = episode(1);
+  const open = () => {
+    const { roomId } = built.roomService.createAccountRoom(account);
+    const identity = built.roomService.authenticate(sessionToken, roomId);
+    const activate = (
+      { programItemId }: typeof first,
+      options: Pick<
+        ActivateProgramQueueItemCommand,
+        "resumeHistoryId" | "restartHistoryId" | "departureDecision" | "playNow"
+      > = {},
+    ) =>
+      built.roomService.applyCommand(
+        identity,
+        roomCommandRequestSchema.parse({
+          commandId: uuidv7(),
+          expectedRevision: built.roomService.getSnapshot(roomId).revision,
+          effectiveAtServerMs: currentNow,
+          command: {
+            kind: "activate-queue-item",
+            programQueueId: queue.id,
+            programItemId,
+            ...options,
+          },
+        }),
+      );
+    const sample = (
+      item: typeof first,
+      sequence: number,
+      positionSec: number,
+    ) => ({
+      ...item,
+      roomRevision: built.roomService.getSnapshot(roomId).revision,
+      sequence,
+      positionSec,
+      playing: true,
+      rate: 1,
+      sampledAtClientMs: sequence * 30_000,
+    });
+    const record = (...args: Parameters<typeof sample>) =>
+      built.programService.recordProgress(roomId, sample(...args));
+    return { roomId, identity, activate, sample, record };
+  };
+  const coverage = (index = 0) => {
+    const active = programQueueSchema.parse(
+      built.programService.getActiveQueue(),
+    );
+    return active.items[index]!.watchCoverage!;
+  };
+  return { first, second, open, coverage };
+}
 
 function seedMedia(displayName: string, durationMs: number): string {
   const id = uuidv7();

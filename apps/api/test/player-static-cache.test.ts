@@ -10,6 +10,12 @@ beforeEach(async () => {
   root = mkdtempSync(join(resolve("tmp"), "player-static-"));
   const webRoot = join(root, "web");
   mkdirSync(webRoot);
+  mkdirSync(join(webRoot, "voice", "rnnoise-0.8.3"), { recursive: true });
+  writeFileSync(
+    join(webRoot, "voice", "rnnoise-0.8.3", "rnnoise.bin"),
+    "model",
+  );
+  writeFileSync(join(webRoot, "voice", "focus-v1.js"), "// processor");
   writeFileSync(
     join(webRoot, "index.html"),
     "<!doctype html><title>player</title>",
@@ -47,6 +53,21 @@ describe("player entry and build cache boundaries", () => {
     const response = await built.app.inject({ method: "GET", url });
     expect(response.statusCode).toBe(200);
     expect(response.headers["cache-control"]).toBe("no-store");
+  });
+  it("caches only the pinned noise model, not the application processor", async () => {
+    const model = await built.app.inject({
+      method: "GET",
+      url: "/voice/rnnoise-0.8.3/rnnoise.bin",
+    });
+    expect(model.body).toBe("model");
+    expect(model.headers["cache-control"]).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    const focus = await built.app.inject({
+      method: "GET",
+      url: "/voice/focus-v1.js",
+    });
+    expect(focus.headers["cache-control"]).toBe("no-cache");
   });
   it("keeps media authorization in place", async () => {
     const response = await built.app.inject({

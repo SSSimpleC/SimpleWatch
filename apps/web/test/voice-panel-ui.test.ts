@@ -16,17 +16,6 @@ const noop = () => undefined;
 const baseline: VoicePanelProps = {
   preferences: createDefaultAudioPreferences(),
   selfName: "Host",
-  participants: [
-    {
-      id: "member-a",
-      accountId: null,
-      nickname: "Simple",
-      volume: 175,
-      connected: true,
-      speaking: false,
-      muted: false,
-    },
-  ],
   connection: "connected",
   output: "awaiting-gesture",
   microphone: "off",
@@ -41,7 +30,6 @@ const baseline: VoicePanelProps = {
   onToggleMicrophone: noop,
   onRetry: noop,
   onPushToTalk: noop,
-  onParticipantVolumeChange: noop,
 };
 
 function render(overrides: Partial<VoicePanelProps> = {}) {
@@ -107,14 +95,14 @@ describe("voice mixer UI contract", () => {
     expect(html).not.toContain("麦克风已接通");
   });
 
-  it("exposes accessible individual 500% and local sending 200% controls", () => {
+  it("keeps one personal mixer and puts individual gain in the seats instead", () => {
     const html = render();
-    expect(html).toMatch(/type="range" min="0" max="500"/);
+    expect(html).not.toMatch(/type="range" min="0" max="500"/);
     expect(html).toMatch(/type="range" min="0" max="200"/);
-    expect(html).toContain("Simple 收听音量");
+    expect(html).not.toContain("voice-panel__others");
     expect(html).toContain("我的麦克风发送增益");
-    expect(html).toContain("175%，增益区");
-    expect(html).toContain('aria-description="此成员的音量仅保留在本次房间"');
+    expect(html).toContain('aria-label="降噪强度"');
+    expect(html).toContain('aria-label="降噪：强力"');
     expect(html).not.toContain(">此成员的音量仅保留在本次房间");
     expect(html).not.toContain("本机收听 ·");
     expect(html).not.toContain("仅影响你的收听");
@@ -239,14 +227,10 @@ describe("voice mixer UI contract", () => {
       ...html.matchAll(/(?:for|aria-labelledby)="([^"]+)"/g),
     ].map((match) => match[1]);
     for (const reference of referenced) expect(ids).toContain(reference);
-    expect(html).toContain('aria-label="Simple 收听音量"');
+    expect(html).toContain('aria-label="语音总音量"');
     expect(html).toContain('aria-label="我的麦克风发送增益"');
     expect(html.match(/>语音总音量<\/label>/g)).toHaveLength(1);
-    for (const name of [
-      "语音总音量",
-      "我的麦克风发送增益",
-      "Simple 收听音量",
-    ]) {
+    for (const name of ["语音总音量", "我的麦克风发送增益"]) {
       const slider = html.indexOf(`aria-label="${name}"`);
       const readout = html.indexOf(`aria-label="精确设置${name}百分比"`);
       expect(slider).toBeGreaterThan(-1);
@@ -272,10 +256,8 @@ describe("voice mixer UI contract", () => {
       /\.settings-panel\.voice-settings > \.voice-panel__check\s*\{\s*display: flex;/,
     );
     expect(css).toContain("body:has(.voice-panel__drawer[open])");
-    expect(css).toContain("max-height: calc(100dvh - 9rem)");
+    expect(css).toContain("voice-option-scroll");
     expect(css).toContain("scrollbar-gutter: stable");
-    expect(css).toMatch(
-      /\.voice-panel__desktop \.voice-panel__microphone-quick\s*\{\s*position: sticky;/,
-    );
+    expect(css).toMatch(/\.voice-panel\s*\{\s*position:\s*fixed/);
   });
 });

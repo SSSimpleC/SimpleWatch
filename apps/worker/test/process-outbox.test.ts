@@ -119,6 +119,197 @@ describe("processOutboxItem", () => {
     expect(removeParticipant).not.toHaveBeenCalled();
   });
 
+  it("sweeps unrecorded OBS publishers across pages without kicking the next broadcast", async () => {
+    const cutoff = "2026-12-27T11:00:00.001Z";
+    const old = {
+      state: "publish",
+      path: "obs",
+      created: "2026-12-27T19:00:00.000999999+08:00",
+    };
+    const pages = [
+      [
+        { ...old, id: "reader", state: "read" },
+        { ...old, id: "other", path: "other" },
+      ],
+      [
+        { ...old, id: "equal", created: cutoff },
+        { ...old, id: "new", path: "new" },
+      ],
+      [{ ...old, id: "missing" }],
+    ];
+    const kicked: string[] = [];
+    const fetchImpl = vi.fn((url: URL) => {
+      if (url.pathname.endsWith("/list")) {
+        if (kicked.length)
+          return Promise.resolve(
+            Response.json({ itemCount: 0, pageCount: 0, items: [] }),
+          );
+        return Promise.resolve(
+          Response.json({
+            itemCount: 5,
+            pageCount: pages.length,
+            items: pages[Number(url.searchParams.get("page"))],
+          }),
+        );
+      }
+      kicked.push(url.pathname);
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }) as unknown as typeof fetch;
+    await processOutboxItem(
+      {
+        id: "cut",
+        kind: "mediamtx.drain-path",
+        leaseToken: "lease",
+        payload: {
+          roomId,
+          memberId,
+          sessionIds: [],
+          drainPath: "obs",
+          claimedAtMs: Date.parse(cutoff),
+        },
+      },
+      {
+        livekit: { removeParticipant: vi.fn() },
+        mediamtxControlUrl: "http://localhost:9997",
+        fetchImpl,
+      },
+    );
+    expect(kicked).toEqual(
+      ["reader", "equal", "missing"].map(
+        (id) => "/v3/webrtcsessions/kick/" + id,
+      ),
+    );
+  });
+
+  it.each(["newer", "lingering"] as const)(
+    "keeps the path fenced on a %s session",
+    async (scenario) => {
+      const created = "2026-12-27T11:00:00.001Z";
+      const requests: string[] = [];
+      const fetchImpl = vi.fn((url: URL) => {
+        requests.push(url.pathname);
+        return Promise.resolve(
+          url.pathname.endsWith("/list")
+            ? Response.json({
+                itemCount: 1,
+                pageCount: 1,
+                items: [
+                  { id: "publisher", state: "publish", path: "obs", created },
+                ],
+              })
+            : new Response(null, { status: 204 }),
+        );
+      }) as unknown as typeof fetch;
+      await expect(
+        processOutboxItem(
+          {
+            kind: "mediamtx.drain-path",
+            id: "cut",
+            leaseToken: "lease",
+            payload: {
+              roomId,
+              memberId,
+              sessionIds: [],
+              drainPath: "obs",
+              claimedAtMs: Date.parse(created) - (scenario === "newer" ? 1 : 0),
+            },
+          },
+          {
+            livekit: { removeParticipant: vi.fn() },
+            mediamtxControlUrl: "http://localhost:9997",
+            fetchImpl,
+          },
+        ),
+      ).rejects.toThrow();
+      expect(requests.filter((path) => path.includes("kick"))).toHaveLength(
+        scenario === "newer" ? 0 : 1,
+      );
+    },
+  );
+
+  it("revokes known IDs even when discovery fails and keeps the sweep retryable", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(
+      processOutboxItem(
+        {
+          id: "cut",
+          kind: "mediamtx.drain-path",
+          leaseToken: "lease",
+          payload: {
+            roomId,
+            memberId,
+            sessionIds: ["known"],
+            drainPath: "obs",
+            claimedAtMs: Date.now(),
+          },
+        },
+        {
+          livekit: { removeParticipant: vi.fn() },
+          mediamtxControlUrl: "http://localhost:9997",
+          fetchImpl,
+        },
+      ),
+    ).rejects.toThrow("HTTP 503");
+    expect(fetchImpl.mock.calls[0]?.[0]).toHaveProperty(
+      "pathname",
+      "/v3/webrtcsessions/kick/known",
+    );
+  });
+
+  it.each([204, 503])(
+    "still sweeps the exact path after a recorded kick fails (sweep kick: %i)",
+    async (sweepStatus) => {
+      const created = "2026-12-27T11:00:00.001Z";
+      const requests: string[] = [];
+      const fetchImpl = vi.fn((url: URL) => {
+        requests.push(url.pathname);
+        if (url.pathname.endsWith("/list")) {
+          return Promise.resolve(
+            Response.json({
+              itemCount: 2,
+              pageCount: 1,
+              items: [
+                { id: "unrecorded", path: "obs", state: "publish", created },
+                { id: "unrelated", path: "other", state: "publish", created },
+              ],
+            }),
+          );
+        }
+        const status = url.pathname.endsWith("/known") ? 500 : sweepStatus;
+        return Promise.resolve(new Response(null, { status }));
+      }) as unknown as typeof fetch;
+      const result = processOutboxItem(
+        {
+          id: "cut",
+          kind: "mediamtx.drain-path",
+          leaseToken: "lease",
+          payload: {
+            roomId,
+            memberId,
+            sessionIds: ["known"],
+            drainPath: "obs",
+            claimedAtMs: Date.parse(created),
+          },
+        },
+        {
+          livekit: { removeParticipant: vi.fn() },
+          mediamtxControlUrl: "http://localhost:9997",
+          fetchImpl,
+        },
+      );
+      await expect(result).rejects.toThrow("HTTP 500");
+      if (sweepStatus === 503) await expect(result).rejects.toThrow("HTTP 503");
+      expect(requests).toEqual([
+        "/v3/webrtcsessions/kick/known",
+        "/v3/webrtcsessions/list",
+        "/v3/webrtcsessions/kick/unrecorded",
+      ]);
+    },
+  );
+
   it("kicks every recorded MediaMTX session and accepts an already-gone session", async () => {
     // Arrange
     const requests: string[] = [];

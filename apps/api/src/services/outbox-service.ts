@@ -10,7 +10,10 @@ import {
 } from "./media-session-outbox.js";
 import { isRtcIdentityActive, parseRtcIdentity } from "./rtc-identity.js";
 
-export type OutboxKind = "rtc.remove-participant" | "mediamtx.kick-sessions";
+export type OutboxKind =
+  | "rtc.remove-participant"
+  | "mediamtx.kick-sessions"
+  | "mediamtx.drain-path";
 export const MAX_OUTBOX_ATTEMPTS = 5;
 
 interface OutboxRow {
@@ -50,6 +53,14 @@ export class OutboxService {
              )`,
           )
           .run(MAX_OUTBOX_ATTEMPTS, timestamp);
+        // A drain is also an admission fence. Retry even after an extended
+        // control-plane outage or a rollback to a pre-drain worker.
+        this.database
+          .prepare(
+            `UPDATE service_outbox SET state = 'pending', attempts = 0, not_before = ?
+           WHERE state = 'failed' AND kind = 'mediamtx.drain-path'`,
+          )
+          .run(timestamp + 30_000);
         const row = this.database
           .prepare(
             `SELECT id, kind, payload_json, attempts, lease_token_hash
@@ -85,10 +96,14 @@ export class OutboxService {
             timestamp,
           );
         if (changed.changes !== 1) return null;
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
         return {
           id: row.id,
           kind: row.kind,
-          payload: JSON.parse(row.payload_json) as unknown,
+          payload:
+            row.kind === "mediamtx.drain-path"
+              ? { ...payload, claimedAtMs: timestamp }
+              : payload,
           attempts: row.attempts + 1,
           leaseToken,
         };
@@ -100,7 +115,10 @@ export class OutboxService {
     const timestamp = this.now();
     this.database.transaction(() => {
       const row = this.requireLease(id, leaseToken);
-      if (row.kind === "mediamtx.kick-sessions") {
+      if (
+        row.kind === "mediamtx.kick-sessions" ||
+        row.kind === "mediamtx.drain-path"
+      ) {
         const payload = JSON.parse(row.payload_json) as {
           sessionIds?: unknown;
         };

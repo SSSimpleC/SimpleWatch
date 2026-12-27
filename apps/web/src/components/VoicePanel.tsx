@@ -5,30 +5,23 @@ import {
   getMicrophoneGain,
   isRememberableMicrophoneDevice,
   withMicrophoneGain,
+  type AudioPreferenceEdit,
   type AudioPreferences,
 } from "../preferences.js";
 import {
   supportsVoiceOutputSelection,
   type VoiceSinkState,
 } from "../voice/output-device.js";
+import type { NoiseState, NoiseLevel } from "../voice/types.js";
 import "./voice-panel.css";
-
-export interface VoicePanelParticipant {
-  id: string;
-  accountId: string | null;
-  nickname: string;
-  volume: number;
-  connected: boolean;
-  speaking: boolean;
-  muted: boolean;
-  level?: number;
-}
 
 export interface VoicePanelProps {
   preferences: AudioPreferences;
-  onPreferencesChange(next: AudioPreferences): void;
+  onPreferencesChange(edit: AudioPreferenceEdit): void;
   selfName: string;
-  participants: readonly VoicePanelParticipant[];
+  noiseState?: NoiseState;
+  temporaryGain?: number;
+  onTemporaryGain?(this: void, value: number): void;
   connection:
     | "idle"
     | "connecting"
@@ -57,8 +50,7 @@ export interface VoicePanelProps {
   onToggleMicrophone(this: void): void;
   onRetry(this: void): void;
   onTakeover?(this: void): void;
-  onPushToTalk(this: void, pressed: boolean): void;
-  onParticipantVolumeChange(memberId: string, volume: number): void;
+  onPushToTalk(this: void, pressed: boolean, regularRelease?: boolean): void;
 }
 
 const connectionText: Record<VoicePanelProps["connection"], string> = {
@@ -130,692 +122,589 @@ export function VoiceAvatar({
   );
 }
 
+export function NoiseDial({
+  preferences,
+  onChange,
+  state,
+}: {
+  preferences: AudioPreferences;
+  onChange(this: void, level: NoiseLevel): void;
+  state?: NoiseState | undefined;
+}) {
+  const labels = ["关闭", "系统", "轻度", "均衡", "强力"] as const;
+  const value =
+    preferences.mode === "original" ? 0 : (preferences.noiseLevel ?? 2);
+  const id = useId();
+  return (
+    <div className="voice-depth" data-level={value}>
+      <div>
+        <label htmlFor={id}>降噪强度</label>
+        <output htmlFor={id}>
+          {state === "loading"
+            ? "正在准备"
+            : state === "fallback" && value > 1
+              ? "已回退到系统"
+              : labels[value]}
+        </output>
+      </div>
+      <div
+        className="voice-depth-switch"
+        style={{ "--level": value } as CSSProperties}
+      >
+        <input
+          id={id}
+          type="range"
+          min={0}
+          max={4}
+          step={1}
+          value={value}
+          aria-label="降噪强度"
+          aria-valuetext={labels[value]}
+          onChange={(e) => onChange(Number(e.target.value) as NoiseLevel)}
+        />
+        <div className="voice-depth-stops">
+          {labels.map((text, index) => (
+            <button
+              key={text}
+              type="button"
+              tabIndex={-1}
+              aria-label={"降噪：" + text}
+              aria-pressed={index === value}
+              onClick={() => onChange(index as NoiseLevel)}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type StripKey = "mic" | "listen";
 export function VoicePanel(props: VoicePanelProps) {
   const id = useId();
-  const [expanded, setExpanded] = useState(false);
   const drawer = useRef<HTMLDialogElement>(null);
-  const dismiss = useRef<HTMLButtonElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
-  const drag = useRef<{ y: number; pointerId: number } | null>(null);
-  const lastVolumes = useRef(new Map<string, number>());
-  const { preferences, microphone, connection } = props;
+  const [expanded, setExpanded] = useState(false);
+  const [active, setActive] = useState<StripKey | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const dismissTimer = useRef(0);
+  useEffect(() => {
+    const dock = root.current;
+    const shell = dock?.closest<HTMLElement>(".room-shell");
+    if (!dock || !shell || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      shell.style.setProperty("--listening-height", dock.offsetHeight + "px");
+    });
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+      shell.style.removeProperty("--listening-height");
+    };
+  }, []);
+  const { preferences: p, microphone, connection } = props;
   const capturing = microphone === "armed" || microphone === "transmitting";
-  const microphoneDisabled =
-    !capturing && connection !== "connected" && microphone !== "requesting";
-  // If a concrete device is explicitly selected and still enumerated we can
-  // restore its fader before capture. Never apply it to a different live mic.
-  const gainDeviceId =
+  const pending = microphone === "requesting";
+  const disabled = !capturing && !pending && connection !== "connected";
+  const device =
     props.effectiveInputDeviceId ||
     (!capturing &&
-    props.inputDevices.some(
-      (device) => device.deviceId === preferences.inputDeviceId,
-    )
-      ? preferences.inputDeviceId
+    props.inputDevices.some((d) => d.deviceId === p.inputDeviceId)
+      ? p.inputDeviceId
       : "");
-  const gainDeviceKnown = isRememberableMicrophoneDevice(gainDeviceId);
-  const microphoneAction = capturing
+  const known = isRememberableMicrophoneDevice(device);
+  const temporary = !known && capturing && Boolean(props.onTemporaryGain);
+  const gain = temporary
+    ? (props.temporaryGain ?? 100)
+    : getMicrophoneGain(p, device);
+  const update = (change: Partial<AudioPreferences>) =>
+    props.onPreferencesChange((current) => ({ ...current, ...change }));
+  const gainChange = (value: number) =>
+    temporary
+      ? props.onTemporaryGain?.(value)
+      : props.onPreferencesChange((current) =>
+          withMicrophoneGain(current, value, device),
+        );
+  const volumeChange = (value: number) => update({ callVolume: value });
+  const needsOutput = connection === "connected" && props.output !== "running";
+  const warning = sinkWarning[props.sink];
+  const listenLabel = p.callVolume === 0 ? "恢复语音总音量" : "静音所有语音";
+  const micLabel = capturing
     ? "关闭麦克风"
-    : preferences.pushToTalk
-      ? "启用按键说话"
-      : "打开麦克风";
-
+    : pending
+      ? "取消开麦"
+      : p.pushToTalk
+        ? "启用按键说话"
+        : "打开麦克风";
+  const localState =
+    capturing && gain === 0
+      ? "增益为零"
+      : (
+          {
+            off: "麦克风关闭",
+            requesting: "等待授权",
+            armed: "按键待命",
+            transmitting: "麦克风开启",
+            error: "开麦失败",
+          } as const
+        )[microphone];
+  const summary =
+    connection === "connected" ? localState : connectionText[connection];
+  const show = (key: StripKey | null) => {
+    window.clearTimeout(dismissTimer.current);
+    setActive(key);
+  };
+  const hide = () => {
+    window.clearTimeout(dismissTimer.current);
+    dismissTimer.current = window.setTimeout(() => {
+      if (
+        !root.current?.querySelector(
+          ".dock-gain:active, .dock-gain:focus-visible, .dock-control:hover",
+        )
+      )
+        setActive(null);
+    }, 175);
+  };
+  useEffect(
+    () => () => {
+      window.clearTimeout(dismissTimer.current);
+    },
+    [],
+  );
   useEffect(() => {
-    for (const participant of props.participants) {
-      if (participant.volume > 0)
-        lastVolumes.current.set(participant.id, participant.volume);
-    }
-    const currentIds = new Set(
-      props.participants.map((participant) => participant.id),
-    );
-    for (const memberId of lastVolumes.current.keys()) {
-      if (!currentIds.has(memberId)) lastVolumes.current.delete(memberId);
-    }
-  }, [props.participants]);
-
-  useEffect(() => {
-    const element = drawer.current;
-    if (!element || !expanded) return;
-    if (!element.open) {
-      element.showModal();
-      // The first action is now the microphone switch. The safe default
-      // for Enter/Space when the drawer opens is always dismissal.
-      dismiss.current?.focus({ preventScroll: true });
-    }
-    const button = opener.current;
-    // Theater/fullscreen and narrow viewports share one drawer. Closing the
-    // compact surface while it is open must not leave an invisible modal.
-    const observer =
-      typeof ResizeObserver !== "undefined" && button
-        ? new ResizeObserver(() => {
-            if (button.getClientRects().length === 0) setExpanded(false);
-          })
-        : null;
-    if (button) observer?.observe(button);
-    return () => {
-      observer?.disconnect();
-      element.close();
-      element.style.removeProperty("--sheet-drag");
-      drag.current = null;
+    if (!active) return;
+    const close = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) show(null);
     };
-  }, [expanded]);
-
-  function toggleParticipant(participant: VoicePanelParticipant) {
-    const previous = participant.accountId
-      ? preferences.participantPreviousVolumes[participant.accountId]
-      : undefined;
-    const restore = previous ?? lastVolumes.current.get(participant.id) ?? 100;
-    props.onParticipantVolumeChange(
-      participant.id,
-      participant.volume > 0 ? 0 : restore > 0 ? restore : 100,
-    );
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [active]);
+  function open() {
+    show(null);
+    opener.current?.focus({ preventScroll: true });
+    if (!drawer.current?.open) drawer.current?.showModal();
+    setExpanded(true);
   }
-
-  const channelLabel =
-    props.channels === 2
-      ? "当前采集：双声道"
-      : props.channels === 1
-        ? "当前采集：单声道"
-        : "采集声道尚未确认";
-  const needsAudioGesture =
-    props.output !== "running" && connection === "connected";
-  const listenLabel =
-    props.output === "awaiting-gesture" ? "启用语音收听" : "恢复语音收听";
-  const micLabel = microphone === "requesting" ? "取消开麦" : microphoneAction;
-  const outputWarning = sinkWarning[props.sink];
-  const micIcon = capturing ? "mic" : "mic-off";
-
-  function compactMic() {
+  function control(key: StripKey) {
+    const mic = key === "mic";
+    const action = mic ? micLabel : listenLabel;
+    const label = mic ? "麦克风增益" : "语音总音量";
+    const value = mic ? gain : p.callVolume;
+    const maximum = mic ? 200 : 100;
+    const off = mic ? !capturing : value === 0;
+    const change = mic ? gainChange : volumeChange;
+    const blocked = mic && !known && !temporary;
     return (
-      <button
-        type="button"
-        className="voice-panel__compact-mic"
-        onClick={props.onToggleMicrophone}
-        disabled={microphoneDisabled}
-        aria-label={micLabel}
-        title={micLabel}
-        aria-description={
-          capturing
-            ? "手动关麦也会取消下次进房自动开启"
-            : "此浏览器会记住开关状态，下次进房时恢复"
-        }
-        aria-pressed={capturing}
+      <div
+        className="dock-control"
+        data-expanded={active === key}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse") show(key);
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === "mouse") hide();
+        }}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) hide();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            e.currentTarget
+              .querySelector("button")
+              ?.focus({ preventScroll: true });
+            show(null);
+          }
+        }}
       >
-        <Icon name={micIcon} size={19} />
-        <span>
-          {capturing
-            ? "关麦"
-            : microphone === "requesting"
-              ? "取消"
-              : preferences.pushToTalk
-                ? "待命"
-                : "开麦"}
-        </span>
-      </button>
-    );
-  }
-
-  function mixerHeader(location: "desktop" | "mobile") {
-    return (
-      <header className="voice-panel__header">
-        <h2 id={`${id}-${location}-title`}>
-          <Icon name="waveform" size={21} />
-          同场声音
-        </h2>
-        <div
-          className="voice-panel__connection"
-          role="status"
-          data-state={connection}
+        <button
+          className="dock-orb"
+          type="button"
+          aria-label={action}
+          aria-description={label + "，" + value + "%。三点菜单可精确调节。"}
+          data-off={off}
+          data-mic={mic}
+          aria-pressed={mic ? capturing : off}
+          disabled={mic && disabled}
+          onFocus={(e) => {
+            if (e.currentTarget.matches(":focus-visible")) show(key);
+          }}
+          onClick={() =>
+            mic
+              ? props.onToggleMicrophone()
+              : volumeChange(off ? p.previousCallVolume || 50 : 0)
+          }
+          onKeyDown={(e) => {
+            if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !blocked) {
+              e.preventDefault();
+              show(key);
+              e.currentTarget.parentElement
+                ?.querySelector("input")
+                ?.focus({ preventScroll: true });
+            }
+          }}
         >
-          <i aria-hidden="true" />
-          <span>
-            {location === "mobile" && capturing && connection === "connected"
-              ? microphone === "transmitting"
-                ? "正在发送"
-                : "麦克风待命"
-              : connectionText[connection]}
-          </span>
+          <Icon
+            name={
+              mic
+                ? off
+                  ? "mic-off"
+                  : "mic"
+                : off
+                  ? "headphones-off"
+                  : "headphones"
+            }
+            size={21}
+          />
+        </button>
+        <div className="fader-bubble" hidden={active !== key}>
+          <strong>{label}</strong>
+          {blocked ? (
+            <span>开麦后调节</span>
+          ) : (
+            <>
+              <output>{value}%</output>
+              <input
+                type="range"
+                className="dock-gain"
+                aria-label={label}
+                aria-orientation="vertical"
+                style={
+                  { "--fill": (100 * value) / maximum + "%" } as CSSProperties
+                }
+                min={0}
+                max={maximum}
+                step={1}
+                value={value}
+                aria-valuetext={value + "%"}
+                onChange={(e) => change(Number(e.target.value))}
+                onPointerUp={hide}
+                onPointerCancel={hide}
+              />
+              <button
+                className="dock-reset"
+                aria-label={label + "重置为" + (mic ? "100%" : "50%")}
+                type="button"
+                onClick={() => change(mic ? 100 : 50)}
+              >
+                <Icon name="refresh" size={15} />
+                {mic ? "100%" : "50%"}
+              </button>
+            </>
+          )}
         </div>
-      </header>
+      </div>
     );
   }
-
-  function mixer(location: "desktop" | "mobile") {
-    return (
-      <div className="voice-panel__body">
-        {location === "desktop" && mixerHeader(location)}
-        <section
-          className="voice-panel__microphone-quick"
-          aria-label="我的麦克风"
-        >
-          <div className="voice-panel__identity">
+  return (
+    <div className="voice-panel" ref={root}>
+      <div className="voice-panel__desktop" aria-label="同场声音" role="group">
+        {warning ? (
+          <div className="dock-notice">
+            <span role="alert">
+              {warning} 已暂停收听，
+              {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
+            </span>
+            <button type="button" onClick={props.onRetryOutput}>
+              重试收听
+            </button>
+            <button
+              type="button"
+              onClick={() => update({ outputDeviceId: "" })}
+            >
+              改用系统默认
+            </button>
+          </div>
+        ) : connection === "other-tab" && props.onTakeover ? (
+          <button
+            type="button"
+            className="dock-connect"
+            onClick={props.onTakeover}
+          >
+            在此标签页使用语音
+          </button>
+        ) : connection === "error" || connection === "idle" ? (
+          <button
+            type="button"
+            className="dock-connect"
+            onClick={props.onRetry}
+          >
+            重新连接语音
+          </button>
+        ) : needsOutput ? (
+          <button
+            type="button"
+            className="dock-connect"
+            onClick={props.onEnableAudio}
+          >
+            <Icon name="headphones" size={18} />
+            {props.output === "awaiting-gesture"
+              ? "启用语音收听"
+              : "恢复语音收听"}
+          </button>
+        ) : null}
+        {props.restoreBlocked &&
+          !capturing &&
+          connection === "connected" &&
+          p.microphoneOnEntry && (
+            <p className="dock-tip" role="status">
+              暂未恢复麦克风，请手动开启。
+            </p>
+          )}
+        {props.microphoneError && (
+          <p className="dock-tip" role="alert">
+            {props.microphoneError}
+            {!props.microphoneError.includes("收听") &&
+              "；收听与影片播放不受影响。"}
+          </p>
+        )}
+        {props.error && connection !== "error" && (
+          <p className="dock-tip" role="alert">
+            {props.error}
+          </p>
+        )}
+        {capturing && gain === 0 && (
+          <p className="dock-tip" role="status">
+            当前增益为 0%，麦克风仍在采集。
+          </p>
+        )}
+        <div className="dock-main">
+          <button
+            type="button"
+            className="dock-person"
+            onClick={open}
+            aria-label="我的声音设置"
+            aria-haspopup="dialog"
+            title={
+              connectionText[connection] + " · " + microphoneText[microphone]
+            }
+          >
             <VoiceAvatar
+              size={36}
               name={props.selfName}
-              size={38}
               speaking={
                 microphone === "transmitting" &&
                 (props.microphoneLevel ?? 0) > 0.015
               }
               level={props.microphoneLevel ?? 0}
             />
-            <div className="voice-panel__identity-copy">
-              <h3>
-                {props.selfName} <span>我</span>
-              </h3>
-              <p className="voice-panel__mic-state" role="status">
-                {microphoneText[microphone]}
-              </p>
-            </div>
-            <AudioMeter
-              level={props.microphoneLevel ?? 0}
-              label="麦克风发送电平"
-              overloaded={props.microphoneOverloaded ?? false}
-            />
-          </div>
-          {location === "desktop" && (
-            <button
-              type="button"
-              className="voice-panel__mic-switch"
-              disabled={microphoneDisabled}
-              aria-pressed={capturing}
-              aria-description={
-                capturing
-                  ? "手动关麦也会取消下次进房自动开启"
-                  : "此浏览器会记住开关状态，下次进房时恢复"
-              }
-              onClick={props.onToggleMicrophone}
-            >
-              <Icon name={micIcon} size={20} />
-              <span>{micLabel}</span>
-            </button>
-          )}
-        </section>
-        {(capturing || preferences.microphoneOnEntry) && (
-          <div className="voice-panel__entry-policy">
-            <VoiceSwitch
-              label={
-                preferences.pushToTalk ? "下次进房自动待命" : "下次进房自动开麦"
-              }
-              checked={preferences.microphoneOnEntry}
-              onChange={props.onEntryChange}
-            />
-          </div>
-        )}
-        {props.restoreBlocked &&
-          !capturing &&
-          connection === "connected" &&
-          preferences.microphoneOnEntry && (
-            <p className="voice-panel__hint" role="status">
-              暂未恢复麦克风，请手动开启。
-            </p>
-          )}
-        {outputWarning && (
-          <div className="voice-panel__output-warning">
-            <p role="alert">
-              {outputWarning} 已暂停收听，
-              {capturing ? "麦克风仍在使用。" : "节目不受影响。"}
-            </p>
-            <button
-              type="button"
-              className="voice-panel__resolve"
-              onClick={props.onRetryOutput}
-            >
-              重试收听
-            </button>
-            <button
-              type="button"
-              className="voice-panel__resolve"
-              onClick={() =>
-                props.onPreferencesChange({
-                  ...preferences,
-                  outputDeviceId: "",
-                })
-              }
-            >
-              改用系统默认
-            </button>
-          </div>
-        )}
-        {props.error && (
-          <p className="voice-panel__error" role="alert">
-            {props.error}
-          </p>
-        )}
-        {connection === "other-tab" && props.onTakeover && (
-          <button
-            type="button"
-            className="voice-panel__resolve"
-            onClick={props.onTakeover}
-          >
-            <Icon name="headphones" size={18} />
-            在此标签页使用语音
-          </button>
-        )}
-        {(connection === "error" || connection === "idle") && (
-          <button
-            type="button"
-            className="voice-panel__resolve"
-            onClick={props.onRetry}
-          >
-            <Icon name="refresh" size={18} />
-            重新连接语音
-          </button>
-        )}
-        {needsAudioGesture && (
-          <button
-            type="button"
-            className="voice-panel__resolve"
-            onClick={props.onEnableAudio}
-          >
-            <Icon name="headphones" size={19} />
-            {listenLabel}
-          </button>
-        )}
-        <section className="voice-panel__master" aria-label="语音总音量">
-          <label htmlFor={`${id}-${location}-master`}>语音总音量</label>
-          <button
-            type="button"
-            className="voice-panel__round"
-            aria-label={
-              preferences.callVolume === 0 ? "恢复语音总音量" : "静音所有语音"
-            }
-            title={
-              preferences.callVolume === 0 ? "恢复语音总音量" : "静音所有语音"
-            }
-            aria-pressed={preferences.callVolume === 0}
-            onClick={() =>
-              props.onPreferencesChange({
-                ...preferences,
-                callVolume:
-                  preferences.callVolume > 0
-                    ? 0
-                    : preferences.previousCallVolume,
-              })
-            }
-          >
-            <Icon
-              name={preferences.callVolume === 0 ? "volume-off" : "volume"}
-              size={20}
-            />
-          </button>
-          <AudioLevelControl
-            id={`${id}-${location}-master`}
-            label="语音总音量"
-            inline
-            value={preferences.callVolume}
-            maximum={100}
-            onChange={(callVolume) =>
-              props.onPreferencesChange({ ...preferences, callVolume })
-            }
-          />
-          {props.outputOverloaded && (
-            <p className="voice-panel__warning" role="status">
-              混音声音过强，请降低总音量或个别成员音量。
-            </p>
-          )}
-        </section>
-        <section className="voice-panel__self" aria-label="自己的麦克风">
-          {props.microphoneError && (
-            <p className="voice-panel__error" role="alert">
-              {props.microphoneError}
-              {!props.microphoneError.includes("收听") &&
-                "；收听与影片播放不受影响。"}
-            </p>
-          )}
-          {preferences.pushToTalk && capturing && (
-            <PushToTalkButton
-              transmitting={microphone === "transmitting"}
-              onPress={props.onPushToTalk}
-            />
-          )}
-          <AudioLevelControl
-            key={gainDeviceId}
-            id={`${id}-${location}-microphone`}
-            label="我的麦克风发送增益"
-            displayLabel="麦克风增益"
-            value={getMicrophoneGain(preferences, gainDeviceId)}
-            maximum={200}
-            disabled={!gainDeviceKnown}
-            hint={gainDeviceKnown ? undefined : "识别到具体麦克风后可调节增益"}
-            onChange={(gain) =>
-              props.onPreferencesChange(
-                withMicrophoneGain(preferences, gain, gainDeviceId),
-              )
-            }
-          />
-          {props.microphoneOverloaded && (
-            <p className="voice-panel__warning" role="status">
-              声音过强，请降低发送增益。
-            </p>
-          )}
-          {capturing && getMicrophoneGain(preferences, gainDeviceId) === 0 && (
-            <p className="voice-panel__warning" role="status">
-              当前增益为 0%，麦克风仍在采集。
-            </p>
-          )}
-          <VoiceDeviceSelect
-            id={`${id}-${location}-input`}
-            value={preferences.inputDeviceId}
-            devices={props.inputDevices}
-            onChange={(inputDeviceId) =>
-              props.onPreferencesChange({ ...preferences, inputDeviceId })
-            }
-          />
-          {props.channels && (
-            <p className="voice-panel__hint">{channelLabel}</p>
-          )}
-        </section>
-        <section
-          className="voice-panel__others"
-          aria-label="其他成员的收听音量"
-        >
-          <div className="voice-panel__section-heading">
-            <h3>成员音量</h3>
-          </div>
-          {props.participants.length === 0 && (
-            <p className="voice-panel__empty">
-              <Icon name="headphones" size={20} />
-              等待其他成员加入
-            </p>
-          )}
-          {props.participants.map((participant) => {
-            const muted = participant.volume === 0;
-            const active =
-              participant.connected &&
-              participant.speaking &&
-              !participant.muted;
-            const muteLabel = muted
-              ? `恢复 ${participant.nickname} 声音`
-              : `静音 ${participant.nickname}`;
-            const resetLabel = `重置 ${participant.nickname} 收听音量为 100%`;
-            return (
-              <article
-                className="voice-panel__channel"
-                key={participant.id}
-                data-speaking={active}
-              >
-                <header className="voice-panel__identity">
-                  <VoiceAvatar
-                    name={participant.nickname}
-                    size={36}
-                    speaking={active}
-                    level={participant.level ?? 0}
-                  />
-                  <div className="voice-panel__identity-copy">
-                    <h3>{participant.nickname}</h3>
-                    <span className="voice-panel__participant-state">
-                      {muted
-                        ? "已静音"
-                        : !participant.connected
-                          ? "未连语音"
-                          : participant.muted
-                            ? "对方麦克风关闭"
-                            : active
-                              ? "正在说话"
-                              : "等待发言"}
-                    </span>
-                  </div>
-                  <AudioMeter
-                    level={participant.level ?? 0}
-                    label={`${participant.nickname} 收听电平`}
-                  />
-                  <div className="voice-panel__actions">
-                    <button
-                      type="button"
-                      className="voice-panel__round"
-                      onClick={() => toggleParticipant(participant)}
-                      aria-label={muteLabel}
-                      title={muteLabel}
-                      aria-pressed={muted}
-                    >
-                      <Icon name={muted ? "volume-off" : "volume"} size={18} />
-                    </button>
-                    <button
-                      type="button"
-                      className="voice-panel__round"
-                      onClick={() =>
-                        props.onParticipantVolumeChange(participant.id, 100)
-                      }
-                      aria-label={resetLabel}
-                      title={resetLabel}
-                    >
-                      <Icon name="refresh" size={17} />
-                    </button>
-                  </div>
-                </header>
-                <AudioLevelControl
-                  id={`${id}-${location}-${participant.id}`}
-                  label={`${participant.nickname} 收听音量`}
-                  inline
-                  value={participant.volume}
-                  maximum={500}
-                  hint={
-                    participant.accountId
-                      ? undefined
-                      : "此成员的音量仅保留在本次房间"
-                  }
-                  onChange={(volume) =>
-                    props.onParticipantVolumeChange(participant.id, volume)
-                  }
-                />
-              </article>
-            );
-          })}
-        </section>
-        <details className="voice-panel__advanced">
-          <summary>
-            <Icon name="sliders" size={18} />
-            <span>声音与设备选项</span>
-            <Icon name="chevron-down" size={17} />
-          </summary>
-          <div className="voice-panel__fold">
-            <VoiceOutputSelect
-              id={`${id}-${location}-output`}
-              value={preferences.outputDeviceId}
-              devices={props.outputDevices}
-              onChange={(outputDeviceId) =>
-                props.onPreferencesChange({ ...preferences, outputDeviceId })
-              }
-            />
-            <VoiceModeSelect
-              id={`${id}-${location}-mode`}
-              value={preferences.mode}
-              onChange={(mode) =>
-                props.onPreferencesChange({ ...preferences, mode })
-              }
-            />
-            {preferences.mode === "original" && (
-              <p className="voice-panel__hint">
-                原声模式会请求关闭降噪、回声消除和自动增益，系统处理不一定关闭。
-              </p>
-            )}
-            <VoiceSwitch
-              label="使用按键说话"
-              checked={preferences.pushToTalk}
-              onChange={(pushToTalk) =>
-                props.onPreferencesChange({ ...preferences, pushToTalk })
-              }
-            />
-            {preferences.pushToTalk && (
-              <p className="voice-panel__hint">
-                启用后按住空格或说话按钮发言。待命时麦克风仍在使用。
-              </p>
-            )}
-            <ProgramDucking
-              id={`${id}-${location}-duck`}
-              preferences={preferences}
-              onChange={(update) =>
-                props.onPreferencesChange({ ...preferences, ...update })
-              }
-            />
-            <AudioLevelControl
-              id={`${id}-${location}-program`}
-              label="节目音量"
-              value={preferences.programVolume}
-              maximum={100}
-              onChange={(programVolume) =>
-                props.onPreferencesChange({ ...preferences, programVolume })
-              }
-            />
-            <SystemAudioHelp />
-          </div>
-        </details>
-        <details className="voice-panel__advanced">
-          <summary>
-            <Icon name="activity" size={18} />
-            <span>语音诊断</span>
-            <Icon name="chevron-down" size={17} />
-          </summary>
-          <div className="voice-panel__fold">
-            <p className="voice-panel__hint">
-              Opus · 96 kbps 目标，实际码率随内容和网络变化。
-              {!props.channels ? channelLabel : ""}
-            </p>
-            {props.diagnostics?.length ? (
-              <dl className="voice-panel__diagnostics">
-                {props.diagnostics.map((item) => (
-                  <div key={item.label}>
-                    <dt>{item.label}</dt>
-                    <dd>{item.value}</dd>
-                  </div>
-                ))}
-              </dl>
-            ) : (
-              <p className="voice-panel__hint">尚未收到语音统计。</p>
-            )}
-          </div>
-        </details>
-      </div>
-    );
-  }
-
-  return (
-    <div className="voice-panel">
-      <section
-        className="voice-panel__desktop"
-        aria-labelledby={`${id}-desktop-title`}
-      >
-        {mixer("desktop")}
-      </section>
-      <div
-        className="voice-panel__compact"
-        role="group"
-        aria-label="语音快捷操作"
-      >
-        <button
-          ref={opener}
-          className="voice-panel__open"
-          type="button"
-          onClick={(event) => {
-            // WebKit doesn't focus a button on pointer activation. Give
-            // showModal a visible return target for all dismissal paths.
-            event.currentTarget.focus({ preventScroll: true });
-            setExpanded(true);
-          }}
-          aria-haspopup="dialog"
-          aria-expanded={expanded}
-          aria-controls={`${id}-sheet`}
-        >
-          <Icon name="waveform" size={21} />
-          <span>
-            <strong>同场声音</strong>
-            <span data-state={connection}>
-              {props.microphoneError
-                ? "麦克风不可用"
-                : outputWarning
-                  ? capturing
-                    ? "收听中断 · 麦开"
-                    : "收听中断"
-                  : capturing
-                    ? microphone === "transmitting"
-                      ? "正在发送"
-                      : "按键待命"
-                    : connection === "connected"
-                      ? `语音 ${preferences.callVolume}%`
-                      : connectionText[connection]}
+            <span className="dock-person-text">
+              <strong>{props.selfName}</strong>
+              <span>{summary}</span>
+              <span className="sr-only">
+                {connectionText[connection]}，{microphoneText[microphone]}
+              </span>
             </span>
-          </span>
-          <Icon
-            name="chevron-down"
-            size={16}
-            className="voice-panel__expand-icon"
-          />
-        </button>
-        {needsAudioGesture && (
-          <button
-            type="button"
-            className="voice-panel__compact-enable"
-            aria-label={listenLabel}
-            title={listenLabel}
-            onClick={props.onEnableAudio}
-          >
-            <Icon name="headphones" size={18} />
-            <span>听语音</span>
           </button>
-        )}
-        {preferences.pushToTalk && capturing && (
+          {control("listen")}
+          {control("mic")}
+          <button
+            ref={opener}
+            className="dock-more"
+            type="button"
+            onClick={open}
+            aria-label="语音设置"
+            title="语音设置"
+            aria-haspopup="dialog"
+            aria-expanded={expanded}
+            aria-controls={id + "-sheet"}
+          >
+            <Icon name="dots" size={22} />
+          </button>
+        </div>
+        {p.pushToTalk && capturing && (
           <PushToTalkButton
-            transmitting={microphone === "transmitting"}
             onPress={props.onPushToTalk}
-            compact
+            transmitting={microphone === "transmitting"}
           />
         )}
-        {compactMic()}
       </div>
       <dialog
+        className="voice-panel__drawer voice-options"
         ref={drawer}
-        id={`${id}-sheet`}
-        className="voice-panel__drawer"
-        aria-labelledby={`${id}-mobile-title`}
-        onClose={(event) => {
-          if (!event.currentTarget.open) setExpanded(false);
+        id={id + "-sheet"}
+        aria-labelledby={id + "-heading"}
+        onClose={() => {
+          setExpanded(false);
+          opener.current?.focus({ preventScroll: true });
         }}
-        onCancel={() => setExpanded(false)}
-        onClick={(event) => {
-          if (event.target === drawer.current) setExpanded(false);
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            const r = e.currentTarget.getBoundingClientRect();
+            if (
+              e.clientX < r.left ||
+              e.clientX > r.right ||
+              e.clientY < r.top ||
+              e.clientY > r.bottom
+            )
+              drawer.current?.close();
+          }
         }}
       >
-        <div className="voice-panel__drawer-inner">
-          <div className="voice-panel__sheet-bar">
-            {mixerHeader("mobile")}
-            <div
-              aria-hidden="true"
-              className="voice-panel__grab"
-              onPointerDown={(event) => {
-                if (!event.isPrimary || event.button !== 0) return;
-                drag.current = { y: event.clientY, pointerId: event.pointerId };
-                event.currentTarget.setPointerCapture(event.pointerId);
-              }}
-              onPointerMove={(event) => {
-                if (drag.current?.pointerId !== event.pointerId) return;
-                const offset = Math.max(0, event.clientY - drag.current.y);
-                drawer.current?.style.setProperty(
-                  "--sheet-drag",
-                  `${offset * 0.78}px`,
-                );
-              }}
-              onPointerUp={(event) => {
-                if (event.pointerId !== drag.current?.pointerId) return;
-                if (event.clientY - drag.current.y > 72) setExpanded(false);
-              }}
-              onLostPointerCapture={() => {
-                drag.current = null;
-                drawer.current?.style.removeProperty("--sheet-drag");
-              }}
+        <header>
+          <h2 id={id + "-heading"}>
+            <Icon name="waveform" size={21} />
+            同场声音
+          </h2>
+          <button
+            className="dock-more"
+            type="button"
+            onClick={() => drawer.current?.close()}
+            aria-label="收起语音设置"
+          >
+            <Icon name="x" size={20} />
+          </button>
+        </header>
+        <div className="voice-input-row">
+          <strong>{microphoneText[microphone]}</strong>
+          {capturing && (
+            <AudioMeter
+              label="我的麦克风输入电平"
+              level={props.microphoneLevel ?? 0}
+              overloaded={props.microphoneOverloaded ?? false}
             />
-            {expanded && compactMic()}
-            <button
-              ref={dismiss}
-              type="button"
-              className="voice-panel__close voice-panel__round"
-              aria-label="收起语音设置"
-              onClick={() => setExpanded(false)}
-            >
-              <Icon name="x" size={20} />
-            </button>
-          </div>
-          {expanded && (
-            <div className="voice-panel__sheet-scroll">{mixer("mobile")}</div>
           )}
+          <button
+            type="button"
+            className="room-light-action"
+            disabled={disabled}
+            onClick={props.onToggleMicrophone}
+          >
+            {micLabel}
+          </button>
+        </div>
+        <div className="voice-option-scroll">
+          {props.error && connection === "error" && (
+            <p className="dock-tip" role="alert">
+              {props.error}
+            </p>
+          )}
+          <section className="voice-option-group">
+            <VoiceModeSelect
+              id={id + "-mode"}
+              value={p.mode}
+              onChange={(mode) => update({ mode })}
+            />
+            <NoiseDial
+              preferences={p}
+              state={props.noiseState}
+              onChange={(noiseLevel) =>
+                update({
+                  noiseLevel,
+                  ...(noiseLevel > 0 ? { mode: "dialogue" } : {}),
+                })
+              }
+            />
+            {p.mode === "original" && (
+              <p>原声不请求回声消除，请戴耳机。系统处理不一定关闭。</p>
+            )}
+            <VoiceDeviceSelect
+              id={id + "-input"}
+              value={p.inputDeviceId}
+              devices={props.inputDevices}
+              onChange={(inputDeviceId) => update({ inputDeviceId })}
+            />
+            <AudioLevelControl
+              label="我的麦克风发送增益"
+              displayLabel="麦克风增益"
+              id={id + "-gain"}
+              value={gain}
+              maximum={200}
+              disabled={!known && !temporary}
+              hint={
+                temporary
+                  ? "当前设备未提供标识，增益仅在本次采集有效"
+                  : known
+                    ? undefined
+                    : "识别到具体麦克风后可调节增益"
+              }
+              onChange={gainChange}
+            />
+            {props.microphoneOverloaded && (
+              <p role="status">输入过强，建议降低增益。</p>
+            )}
+          </section>
+          <section className="voice-option-group">
+            <VoiceOutputSelect
+              id={id + "-output"}
+              value={p.outputDeviceId}
+              devices={props.outputDevices}
+              onChange={(outputDeviceId) => update({ outputDeviceId })}
+            />
+            <AudioLevelControl
+              label="语音总音量"
+              id={id + "-volume"}
+              value={p.callVolume}
+              maximum={100}
+              onChange={volumeChange}
+            />
+            {props.outputOverloaded && (
+              <p>混音声音过强，请降低语音总音量或成员音量。</p>
+            )}
+            <AudioLevelControl
+              label="节目音量"
+              id={id + "-program"}
+              value={p.programVolume}
+              maximum={100}
+              onChange={(programVolume) => update({ programVolume })}
+            />
+          </section>
+          <section className="voice-option-group">
+            <VoiceSwitch
+              label="进房和开关麦提示音"
+              checked={p.soundCues !== false}
+              onChange={(soundCues) => update({ soundCues })}
+            />
+            <VoiceSwitch
+              label="下次进房自动开麦"
+              checked={p.microphoneOnEntry}
+              onChange={props.onEntryChange}
+            />
+            <VoiceSwitch
+              label="使用按键说话"
+              checked={p.pushToTalk}
+              onChange={(pushToTalk) => update({ pushToTalk })}
+            />
+            {p.pushToTalk && (
+              <p>开麦待命后，按住空格或发言按钮说话。切换窗口会松开发言键。</p>
+            )}
+            <ProgramDucking
+              id={id + "-duck"}
+              preferences={p}
+              onChange={update}
+            />
+          </section>
+          <details className="voice-panel__advanced">
+            <summary>
+              <Icon name="waveform" size={17} />
+              语音诊断
+              <Icon name="chevron-down" size={17} />
+            </summary>
+            <div className="voice-panel__fold">
+              <p>{connectionText[connection]} · Opus 96 kbps 目标</p>
+              <p>
+                {props.channels === 2
+                  ? "当前采集：双声道"
+                  : props.channels === 1
+                    ? "当前采集：单声道"
+                    : "采集声道尚未确认"}
+              </p>
+              <p>不在本机回放自己的麦克风</p>
+              {!!props.diagnostics?.length && (
+                <dl className="voice-panel__diagnostics">
+                  {props.diagnostics.map((item) => (
+                    <div key={item.label}>
+                      <dt>{item.label}</dt>
+                      <dd>{item.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </div>
+          </details>
+          <SystemAudioHelp />
         </div>
       </dialog>
     </div>
@@ -828,17 +717,17 @@ function PushToTalkButton({
   compact = false,
 }: {
   transmitting: boolean;
-  onPress(this: void, pressed: boolean): void;
+  onPress(this: void, pressed: boolean, regularRelease?: boolean): void;
   compact?: boolean;
 }) {
   const held = useRef(false);
   const currentPress = useRef(onPress);
   currentPress.current = onPress;
 
-  function update(pressed: boolean) {
+  function update(pressed: boolean, regularRelease = false) {
     if (held.current === pressed) return;
     held.current = pressed;
-    currentPress.current(pressed);
+    currentPress.current(pressed, regularRelease);
   }
   // Enter can remain held when Escape closes the drawer, or the layout
   // switches to desktop. Don't rely solely on keyup reaching the old button.
@@ -859,7 +748,7 @@ function PushToTalkButton({
         event.currentTarget.setPointerCapture(event.pointerId);
         update(true);
       }}
-      onPointerUp={() => update(false)}
+      onPointerUp={() => update(false, true)}
       onPointerCancel={() => update(false)}
       onLostPointerCapture={() => update(false)}
       onKeyDown={(event) => {
@@ -871,7 +760,7 @@ function PushToTalkButton({
       onKeyUp={(event) => {
         if (event.key === " " || event.key === "Enter") {
           event.preventDefault();
-          update(false);
+          update(false, true);
         }
       }}
       onBlur={() => update(false)}
@@ -991,7 +880,7 @@ export function VoiceModeSelect({
             )
           }
         >
-          <option value="dialogue">对话优先（降噪）</option>
+          <option value="dialogue">对话优先</option>
           <option value="original">原声（建议佩戴耳机）</option>
         </select>
         <Icon name="chevron-down" size={17} />
@@ -1201,7 +1090,7 @@ export function SystemAudioHelp() {
       </summary>
       <div className="voice-panel__fold">
         <p>
-          <strong>收听</strong> 在「同场声音」调节成员音量，最高
+          <strong>收听</strong> 点成员头像可单独调节音量，最高
           500%。此浏览器按账户记忆声音设置。首次进房关麦，之后跟随手动开关的状态。
         </p>
         <p>
@@ -1211,12 +1100,16 @@ export function SystemAudioHelp() {
         </p>
         <p>
           <strong>音质</strong>{" "}
-          对话模式优先降低回声和噪声，原声模式保留峰值保护。两种模式都以 Opus 96
-          kbps 为目标，设备不支持双声道时使用单声道。
+          对话模式优先控制回声，原声模式保留峰值保护。两种模式都以 Opus 96 kbps
+          为目标，设备不支持双声道时使用单声道。
         </p>
         <p>
           <strong>Apple</strong>{" "}
           开麦后，可在控制中心查看“自动”“宽谱”或“语音突显”。可用选项取决于设备和浏览器，网页不能替你选择或确认这些模式。
+        </p>
+        <p>
+          <strong>降噪</strong>{" "}
+          轻度更保留音色，均衡和强力更适合嘈杂环境。设备处理不及时时，自动退回系统降噪。
         </p>
         <p>
           <strong>Android</strong>{" "}

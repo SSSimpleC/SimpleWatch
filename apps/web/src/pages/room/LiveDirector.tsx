@@ -40,7 +40,11 @@ export function sourceIssue(status: LiveStatus | undefined) {
 export function LiveDirector({ status, state, onSetup }: DirectorProps) {
   const issue = sourceIssue(status);
   const live = state === "online" && status?.state === "online" && !issue;
-  const title = issue ? "推流设置需要调整" : liveMessages[state ?? "checking"];
+  const title = status?.draining
+    ? "正在断开上一场推流"
+    : issue
+      ? "推流设置需要调整"
+      : liveMessages[state ?? "checking"];
   return (
     <div className="live-director-view" data-on-air={live}>
       <div className="director-beacon" aria-hidden="true">

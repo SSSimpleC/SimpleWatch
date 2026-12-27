@@ -361,6 +361,7 @@ describe("SimpleWatch API", () => {
 
   it("issues scoped RTC credentials and validates the actual MediaMTX action/path", async () => {
     const room = await createRoom();
+    startLive(room);
     const roomLivePath = (
       built.database
         .prepare("SELECT live_path FROM room_state WHERE room_id = ?")
@@ -502,6 +503,8 @@ describe("SimpleWatch API", () => {
       id: "test-tab",
     };
     await built.transportService.authorizeMedia(tab);
+    const obsPublisher = { ...obs, action: "publish", id: "test-obs" };
+    await built.transportService.authorizeMedia(obsPublisher);
     const mediaId = insertPublishedMedia("switch-from-tab", 90_000);
     const selected = built.roomService.applyCommand(identity, {
       commandId: uuidv7(),
@@ -510,6 +513,16 @@ describe("SimpleWatch API", () => {
       command: { kind: "select-vod", mediaId },
     });
     expect(selected.mode).toBe("vod");
+    await expect(
+      built.transportService.authorizeMedia(obsPublisher),
+    ).rejects.toThrow();
+    expect(
+      built.database
+        .prepare(
+          "SELECT 1 FROM service_outbox WHERE kind = 'mediamtx.drain-path' AND payload_json LIKE '%test-obs%'",
+        )
+        .get(),
+    ).toBeTruthy();
     await expect(built.transportService.authorizeMedia(tab)).rejects.toThrow();
     expect((await grant(selected.revision, csrf)).statusCode).toBe(403);
     expect(built.transportService.getStablePublishCredential(identity)).toEqual(
@@ -519,6 +532,7 @@ describe("SimpleWatch API", () => {
 
   it("reports OBS live state from the MediaMTX control API and fails closed", async () => {
     const room = await createRoom();
+    startLive(room);
     const livePath = (
       built.database
         .prepare("SELECT live_path FROM room_state WHERE room_id = ?")
@@ -576,6 +590,7 @@ describe("SimpleWatch API", () => {
     expect(liveStatus.headers["cache-control"]).toBe("private, no-store");
     expect(liveStatus.json()).toEqual({
       state: "online",
+      sourceType: "obs",
       hasVideo: true,
       hasAudio: true,
       videoTrackCount: 1,
@@ -644,6 +659,7 @@ describe("SimpleWatch API", () => {
 
   it("computes OBS source bitrate and interval packet loss from internal metrics", async () => {
     const room = await createRoom();
+    startLive(room);
     const livePath = (
       built.database
         .prepare("SELECT live_path FROM room_state WHERE room_id = ?")
@@ -1226,6 +1242,43 @@ describe("SimpleWatch API", () => {
     ).toBe(false);
   });
 
+  it("accepts a bodyless takeover and close from existing pages, including live rooms", async () => {
+    const host = await loginAdmin();
+    const headers = {
+      cookie: host.cookie,
+      origin,
+      "x-csrf-token": host.csrfToken,
+    };
+    const created = await built.app.inject({
+      method: "POST",
+      url: "/api/v1/rooms",
+      headers,
+      payload: {},
+    });
+    const {
+      room: { id: roomId },
+    } = created.json<{ room: { id: string } }>();
+    headers["x-csrf-token"] = created.json<{ csrfToken: string }>().csrfToken;
+    const takeover = await built.app.inject({
+      method: "POST",
+      url: "/api/v1/room/takeover",
+      headers,
+    });
+    expect(takeover.statusCode).toBe(200);
+    startLive({ roomId, roomCookie: host.cookie });
+    const url = "/api/v1/rooms/" + roomId;
+    const malformed = await built.app.inject({
+      method: "DELETE",
+      url,
+      headers,
+      payload: { finalProgress: {} },
+    });
+    expect(malformed.statusCode).toBe(400);
+    const closed = await built.app.inject({ method: "DELETE", url, headers });
+    expect(closed.statusCode).toBe(200);
+    expect(closed.json()).toEqual({ id: roomId, status: "closed" });
+  });
+
   it("blocks deleting media referenced by an active room", async () => {
     const room = await createRoom();
     const admin = await loginAdmin();
@@ -1318,6 +1371,7 @@ describe("SimpleWatch API", () => {
 
   it("immediately revokes a member kicked by the host", async () => {
     const room = await createRoom();
+    startLive(room);
     const hostBootstrap = await built.app.inject({
       method: "GET",
       url: `/api/v1/rooms/${room.roomId}/bootstrap`,
@@ -1523,6 +1577,42 @@ describe("SimpleWatch API", () => {
       headers: { cookie: roomCookie },
     });
     expect(bootstrap.statusCode).toBe(401);
+  });
+
+  it("rejects a late takeover before touching a successor's host lease", async () => {
+    const first = await createRoom();
+    const stale = await loginAdmin();
+    built.roomService.closeByHost(
+      built.roomService.authenticate(cookieValue(first.roomCookie)),
+    );
+    const next = await createRoom();
+    startLive(next);
+    const takeover = (expectedRoomId: string) =>
+      built.app.inject({
+        method: "POST",
+        url: "/api/v1/room/takeover",
+        headers: { cookie: stale.cookie, origin },
+        payload: { expectedRoomId },
+      });
+    const tasks = () =>
+      built.database
+        .prepare("SELECT COUNT(*) AS total FROM service_outbox")
+        .get();
+    const before = tasks();
+    const rejected = await takeover(first.roomId);
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json()).toMatchObject({ error: { code: "ROOM_CHANGED" } });
+    expect(tasks()).toEqual(before);
+    expect(
+      built.roomService.authenticate(cookieValue(next.roomCookie)).roomId,
+    ).toBe(next.roomId);
+    // Presence may be stale while the browser session is still valid.
+    currentNow += 120_000;
+    expect((await takeover(next.roomId)).json()).toMatchObject({
+      roomId: next.roomId,
+      tookOver: true,
+    });
+    expect(built.roomService.getSnapshot(next.roomId).mode).toBe("live");
   });
 
   it("monitors the one active room, re-enters as host, and force-closes everyone", async () => {
@@ -2004,6 +2094,19 @@ async function loginAdmin(): Promise<{ cookie: string; csrfToken: string }> {
     cookie: readCookie(response, "__Host-sw_session"),
     csrfToken: response.json<{ csrfToken: string }>().csrfToken,
   };
+}
+
+function startLive(room: { roomId: string; roomCookie: string }) {
+  const identity = built.roomService.authenticate(
+    cookieValue(room.roomCookie),
+    room.roomId,
+  );
+  return built.roomService.applyCommand(identity, {
+    commandId: uuidv7(),
+    expectedRevision: 0,
+    effectiveAtServerMs: currentNow,
+    command: { kind: "select-live" },
+  });
 }
 
 async function createRoom(): Promise<{ roomId: string; roomCookie: string }> {

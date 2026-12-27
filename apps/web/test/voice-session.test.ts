@@ -10,6 +10,7 @@ import {
 } from "./voice-fakes.js";
 import { VoiceSession } from "../src/voice/session.js";
 import { VoiceAudioGraph } from "../src/voice/audio-graph.js";
+import { SpeechLine } from "../src/voice/speech-line.js";
 import type { VoiceSessionOptions } from "../src/voice/session.js";
 import type { VoiceSettings } from "../src/voice/types.js";
 
@@ -261,6 +262,15 @@ describe("voice session privacy and lifetime", () => {
     expect(FakeAudioContext.instances[0]?.gains[2]?.gain.value).toBe(1);
     session.updateSettings({ ...settings, microphoneGain: 150 });
     expect(FakeAudioContext.instances[0]?.gains[2]?.gain.value).toBe(1);
+    session.setTemporaryGain(140);
+    expect(session.isInputSilenced()).toBe(false);
+    session.updateSettings({ ...settings, masterVolume: 30 });
+    expect(FakeAudioContext.instances[0]?.gains[2]?.gain.value).toBe(1.4);
+    session.setTemporaryGain(0);
+    expect(session.isInputSilenced()).toBe(true);
+    expect(FakeAudioContext.instances[0]?.gains[3]?.gain.value).toBe(0);
+    await session.closeMicrophone();
+    expect(session.getState().temporaryMicGain).toBe(100);
   });
 
   it("closes a switched default route even if the former physical microphone remains connected", async () => {
@@ -1142,6 +1152,68 @@ describe("voice session privacy and lifetime", () => {
 });
 
 describe("push-to-talk", () => {
+  it.each(["release", "blur", "hide", "suspend", "repress", "mute"] as const)(
+    "gates new samples immediately and never revives a buffered turn after %s",
+    async (action) => {
+      const buffered = vi
+        .spyOn(SpeechLine.prototype, "hasBufferedSpeech", "get")
+        .mockReturnValue(true);
+      try {
+        const session = createSession();
+        await session.connect();
+        await session.openMicrophone(true);
+        const track = FakeLocalAudioTrack.instances[0]!;
+        const ctx = FakeAudioContext.instances[0]!;
+        ctx.state = "running";
+        const input = ctx.gains[4]!.gain;
+        const output = ctx.gains[3]!.gain;
+        session.setPushToTalkPressed(true);
+        await flush();
+        expect(input.value).toBe(1);
+        session.setPushToTalkPressed(false, true);
+        session.setPushToTalkPressed(false, true);
+        expect(input.writes.at(-1)).toEqual({
+          kind: "set",
+          value: 0,
+          at: ctx.currentTime,
+        });
+        expect(output.writes.at(-1)).toEqual({
+          kind: "set",
+          value: 0,
+          at: ctx.currentTime + 0.065,
+        });
+        expect(session.getState().microphone).toBe("armed");
+        expect(track.isMuted).toBe(false);
+        await vi.advanceTimersByTimeAsync(20);
+        if (action === "blur") browser.window.dispatchEvent(new Event("blur"));
+        if (action === "hide") visibility("hidden");
+        if (action === "suspend") {
+          ctx.state = "suspended";
+          ctx.dispatchEvent(new Event("statechange"));
+        }
+        if (action === "mute")
+          session.updateSettings({ ...settings, microphoneGain: 0 });
+        if (action === "repress") session.setPushToTalkPressed(true);
+        await flush();
+        if (action !== "repress" && action !== "release")
+          expect(output.writes.at(-1)).toEqual({
+            kind: "set",
+            value: 0,
+            at: ctx.currentTime,
+          });
+        if (action === "mute") session.updateSettings(settings);
+        if (action === "suspend" || action === "blur" || action === "hide")
+          expect(track.isMuted).toBe(true);
+        if (action === "release") expect(track.isMuted).toBe(false);
+        await vi.advanceTimersByTimeAsync(70);
+        expect(track.isMuted).toBe(action !== "repress");
+        expect(input.value).toBe(action === "repress" ? 1 : 0);
+        expect(output.value).toBe(action === "repress" ? 1 : 0);
+      } finally {
+        buffered.mockRestore();
+      }
+    },
+  );
   it("always releases Space even when a different control already consumed keyup", async () => {
     const session = createSession();
     await session.connect();

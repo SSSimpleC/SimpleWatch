@@ -16,6 +16,9 @@ export interface PendingProgramActivation {
   readonly mediaId: string;
   readonly displayName: string;
   readonly expectedRoomRevision: number;
+  readonly playNow?: boolean;
+  readonly resumeHistoryId?: string;
+  readonly restartHistoryId?: string;
 }
 
 export interface ProgramRelayStatus {
@@ -27,6 +30,16 @@ export interface ProgramRelayStatus {
 interface SequenceStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+}
+
+export function formatMediaTime(value: number): string {
+  const seconds = Math.max(0, Math.floor(Number.isFinite(value) ? value : 0));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
 export function shouldLoadHostProgram(
@@ -199,10 +212,12 @@ export class PendingProgramCommands {
   public resolveSnapshot(snapshot: {
     readonly revision: number;
     readonly media: { readonly id: string } | null;
+    readonly cause?: { readonly commandId: string } | undefined;
   }): boolean {
     let resolved = false;
     for (const [commandId, activation] of this.activations) {
       if (
+        (!snapshot.cause || snapshot.cause.commandId === commandId) &&
         snapshot.revision > activation.expectedRoomRevision &&
         snapshot.media?.id === activation.mediaId
       ) {

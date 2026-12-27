@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 
 const repository = resolve(import.meta.dirname, "../..");
-const browserRoot = resolve(repository, ".cache/playwright");
+// Firefox's macOS media subprocesses must resolve paths relative to the
+// physical app bundle even when a sibling worktree shares the browser cache.
+const browserRoot = realpathSync(resolve(repository, ".cache/playwright"));
 const caddy =
   process.env.PLAYER_CADDY_BIN ??
   resolve(repository, ".cache/caddy-2.11.4/caddy");

@@ -13,8 +13,27 @@ import type { EdgeTaskService } from "./edge-task-service.js";
 
 const COMPLETION_RATIO = 0.9;
 
+// Select the latest activation first: an older incomplete history must never
+// become resumable again after replay, completion or media replacement.
+const ITEM_HISTORY_JOIN = `
+  LEFT JOIN media m ON m.id = i.media_id
+    AND m.trashed_at IS NULL AND m.state IN ('compatible', 'published')
+  LEFT JOIN program_play_history h ON h.id = (
+    SELECT id FROM program_play_history
+    WHERE queue_id = i.queue_id AND program_item_id = i.id
+    ORDER BY activation_sequence DESC LIMIT 1
+  )`;
+
+const RESUME_POSITION_MS = `CASE
+  WHEN i.playback_state = 'incomplete' AND i.preparation_state = 'ready'
+    AND h.completion_kind = 'incomplete' AND h.departed_at IS NOT NULL
+    AND h.completed_at IS NULL AND h.media_id = m.id AND h.duration_ms = m.duration_ms
+    AND h.last_position_ms > 0 AND h.last_position_ms < h.duration_ms
+  THEN h.last_position_ms END`;
+
 interface QueueRow {
   readonly id: string;
+  readonly owner_account_id: string | null;
   readonly display_name: string;
   readonly state: "active" | "completed" | "cleared";
   readonly revision: number;
@@ -136,6 +155,7 @@ export class ProgramService {
           );
         nextPosition += 1;
       }
+      this.renumberItems(queue.id, timestamp);
       this.bumpQueue(queue.id, timestamp);
     })();
     this.reconcilePrefetch(queue.id, ownerAccountId);
@@ -170,25 +190,44 @@ export class ProgramService {
     }
     const timestamp = this.now();
     this.database.transaction(() => {
-      const temporaryOffset = itemIds.length + 1000;
-      this.database
-        .prepare(
-          `UPDATE program_queue_items SET position = position + ?, updated_at = ?
-           WHERE queue_id = ?`,
-        )
-        .run(temporaryOffset, timestamp, queueId);
-      const update = this.database.prepare(
-        "UPDATE program_queue_items SET position = ?, updated_at = ? WHERE id = ? AND queue_id = ?",
-      );
-      itemIds.forEach((id, index) => update.run(index, timestamp, id, queueId));
+      this.renumberItems(queueId, timestamp, itemIds);
       this.bumpQueue(queueId, timestamp);
     })();
-    const owner = this.database
-      .prepare("SELECT owner_account_id FROM program_queues WHERE id = ?")
-      .get(queueId) as { readonly owner_account_id: string | null };
-    if (owner.owner_account_id)
-      this.reconcilePrefetch(queueId, owner.owner_account_id);
+    if (queue.owner_account_id)
+      this.reconcilePrefetch(queueId, queue.owner_account_id);
     return this.serializeQueue(this.requireQueue(queueId));
+  }
+
+  // Removed rows retain history and still participate in UNIQUE(queue_id, position).
+  // Park changed rows above the old maximum before assigning contiguous positions.
+  private renumberItems(
+    queueId: string,
+    timestamp: number,
+    activeOrder?: readonly string[],
+  ): void {
+    const rows = this.database
+      .prepare(
+        `SELECT id, position FROM program_queue_items WHERE queue_id = ?
+         ORDER BY playback_state = 'removed', position`,
+      )
+      .all(queueId) as Array<{ id: string; position: number }>;
+    const changed = rows
+      .map((row, index) => ({
+        ...row,
+        index,
+        targetId: activeOrder?.[index] ?? row.id,
+      }))
+      .filter((row) => row.position !== row.index || row.id !== row.targetId);
+    if (!changed.length) return;
+    const max = rows.reduce((value, row) => Math.max(value, row.position), -1);
+    const update = this.database.prepare(
+      "UPDATE program_queue_items SET position = ?, updated_at = ? WHERE id = ? AND queue_id = ?",
+    );
+    changed.forEach(({ id }, i) =>
+      update.run(max + 1 + i, timestamp, id, queueId),
+    );
+    for (const { targetId, index } of changed)
+      update.run(index, timestamp, targetId, queueId);
   }
 
   public removeItem(
@@ -225,18 +264,7 @@ export class ProgramService {
                   finished_at = ?, updated_at = ? WHERE id = ?`,
         )
         .run(timestamp, timestamp, itemId);
-      const remaining = this.database
-        .prepare(
-          `SELECT id FROM program_queue_items WHERE queue_id = ?
-           AND playback_state != 'removed' ORDER BY position`,
-        )
-        .all(queueId) as Array<{ readonly id: string }>;
-      const update = this.database.prepare(
-        "UPDATE program_queue_items SET position = ?, updated_at = ? WHERE id = ?",
-      );
-      remaining.forEach((entry, index) =>
-        update.run(index, timestamp, entry.id),
-      );
+      this.renumberItems(queueId, timestamp);
       this.bumpQueue(queueId, timestamp);
     })();
     if (item.transfer_job_id) {
@@ -254,7 +282,9 @@ export class ProgramService {
         }
       }
     }
-    this.recomputeCacheProtection(queueId);
+    if (queue.state === "active" && queue.owner_account_id)
+      this.reconcilePrefetch(queueId, queue.owner_account_id);
+    else this.recomputeCacheProtection(queueId);
     return this.serializeQueue(this.requireQueue(queueId));
   }
 
@@ -302,6 +332,7 @@ export class ProgramService {
     roomId: string,
     command: ActivateProgramQueueItemCommand,
     effectiveAt: number,
+    replayAtEnd?: { mediaId: string; rate: number },
   ): {
     readonly mode: "vod";
     readonly mediaId: string;
@@ -310,15 +341,18 @@ export class ProgramService {
     readonly programItemId: string;
   } {
     const timestamp = this.now();
+    // Settle legacy bindings before inspecting the checkpoint, not after:
+    // cleanup can turn an orphaned "current" item into a resumable one.
+    this.reconcileRoomBindings(true);
     const item = this.database
       .prepare(
-        `SELECT i.id, i.queue_id, i.media_id, i.display_name,
-                i.preparation_state, i.playback_state, i.position,
-                m.duration_ms
+        `SELECT i.id, i.queue_id, m.id AS media_id, i.display_name,
+                i.preparation_state, m.duration_ms,
+                h.id AS history_id, h.covered_ms, ${RESUME_POSITION_MS} AS resume_ms
          FROM program_queue_items i
-         LEFT JOIN media m ON m.id = i.media_id
+         ${ITEM_HISTORY_JOIN}
          JOIN program_queues q ON q.id = i.queue_id AND q.state = 'active'
-         WHERE i.id = ? AND i.queue_id = ?`,
+         WHERE i.id = ? AND i.queue_id = ? AND i.playback_state != 'removed'`,
       )
       .get(command.programItemId, command.programQueueId) as
       | {
@@ -327,34 +361,59 @@ export class ProgramService {
           readonly media_id: string | null;
           readonly display_name: string;
           readonly preparation_state: string;
-          readonly playback_state: string;
-          readonly position: number;
           readonly duration_ms: number | null;
+          readonly history_id: string | null;
+          readonly covered_ms: number | null;
+          readonly resume_ms: number | null;
         }
       | undefined;
+    const resumeId = command.resumeHistoryId;
+    const restartId = command.restartHistoryId;
+    const selectedId = resumeId ?? restartId;
+    if (
+      (resumeId !== undefined && restartId !== undefined) ||
+      (selectedId !== undefined
+        ? item?.history_id !== selectedId || item.resume_ms === null
+        : item?.resume_ms != null)
+    ) {
+      throw conflict(
+        "PROGRAM_RESUME_CONFLICT",
+        "续播记录已变化或不可用，请刷新节目单后重试",
+      );
+    }
     if (!item) throw notFound("节目单项目不存在");
     if (item.preparation_state !== "ready" || !item.media_id) {
       throw conflict("PROGRAM_ITEM_NOT_READY", "该影片尚未准备完成");
     }
     const current = this.database
       .prepare(
-        `SELECT i.id, i.position, h.id AS history_id, h.duration_ms,
+        `SELECT i.id, h.id AS history_id, h.duration_ms, s.mode,
                 h.covered_ms
          FROM program_queue_items i
-         LEFT JOIN program_play_history h
-           ON h.program_item_id = i.id AND h.departed_at IS NULL
+         JOIN program_play_history h
+           ON h.program_item_id = i.id AND h.queue_id = i.queue_id
+           AND h.departed_at IS NULL AND h.completion_kind IS NULL
+         JOIN room_state s ON s.room_id = h.room_id AND s.room_id = ?
          WHERE i.queue_id = ? AND i.playback_state = 'current' LIMIT 1`,
       )
-      .get(item.queue_id) as
+      .get(roomId, item.queue_id) as
       | {
           readonly id: string;
-          readonly position: number;
+          readonly mode: string;
           readonly history_id: string | null;
           readonly duration_ms: number | null;
           readonly covered_ms: number | null;
         }
       | undefined;
-    if (current?.id === item.id) {
+    if (
+      replayAtEnd &&
+      (current?.id !== item.id ||
+        current.mode !== "vod" ||
+        item.media_id !== replayAtEnd.mediaId)
+    ) {
+      throw conflict("PROGRAM_RESUME_CONFLICT", "节目单已更新，请重新选择影片");
+    }
+    if (current?.id === item.id && current.mode === "vod" && !replayAtEnd) {
       throw conflict("PROGRAM_ITEM_ALREADY_CURRENT", "该影片已经是当前节目");
     }
     if (current) {
@@ -362,7 +421,12 @@ export class ProgramService {
         current.duration_ms && current.duration_ms > 0
           ? Math.min(1, (current.covered_ms ?? 0) / current.duration_ms)
           : 0;
-      if (coveredRatio < COMPLETION_RATIO && !command.departureDecision) {
+      if (
+        current.mode === "vod" &&
+        !replayAtEnd &&
+        coveredRatio < COMPLETION_RATIO &&
+        !command.departureDecision
+      ) {
         throw conflict(
           "PROGRAM_DEPARTURE_DECISION_REQUIRED",
           "当前影片观看不足 90%，请选择确认看完或继续保留未完成状态",
@@ -404,7 +468,7 @@ export class ProgramService {
     this.database
       .prepare(
         `UPDATE program_queue_items
-         SET playback_state = 'current', activated_at = ?, updated_at = ?
+         SET playback_state = 'current', finished_at = NULL, activated_at = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(timestamp, timestamp, item.id);
@@ -414,6 +478,10 @@ export class ProgramService {
          FROM program_play_history WHERE queue_id = ?`,
       )
       .get(item.queue_id) as { readonly sequence: number };
+    // Keep the checkpoint even if this room closes before the first sample.
+    // Never bridge two activations with a previous sample clock or sequence.
+    const historyId = uuidv7();
+    const positionMs = resumeId ? item.resume_ms : null;
     this.database
       .prepare(
         `INSERT INTO program_play_history(
@@ -422,11 +490,11 @@ export class ProgramService {
            last_progress_sequence, last_position_ms, last_sampled_at_ms,
            last_playing, last_rate, completion_kind, activated_at,
            departed_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, -1, NULL, NULL, NULL, NULL,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, -1, ?, NULL, NULL, NULL,
                    NULL, ?, NULL, NULL)`,
       )
       .run(
-        uuidv7(),
+        historyId,
         item.queue_id,
         item.id,
         roomId,
@@ -434,17 +502,30 @@ export class ProgramService {
         item.display_name,
         sequence.sequence,
         item.duration_ms,
+        resumeId ? item.covered_ms : 0,
+        positionMs,
         timestamp,
       );
+    if (resumeId) {
+      this.database
+        .prepare(
+          `INSERT INTO program_watch_ranges(
+             play_history_id, range_start_ms, range_end_ms, created_at, updated_at
+           )
+           SELECT ?, range_start_ms, range_end_ms, ?, ?
+           FROM program_watch_ranges WHERE play_history_id = ?`,
+        )
+        .run(historyId, timestamp, timestamp, resumeId);
+    }
     this.bumpQueue(item.queue_id, timestamp);
     this.recomputeCacheProtection(item.queue_id);
     return {
       mode: "vod",
       mediaId: item.media_id,
       transport: {
-        state: "paused",
-        positionSec: 0,
-        rate: 1,
+        state: command.playNow === true ? "playing" : "paused",
+        positionSec: (positionMs ?? 0) / 1000,
+        rate: replayAtEnd?.rate ?? 1,
         anchoredAtServerMs: effectiveAt,
       },
       programQueueId: item.queue_id,
@@ -775,61 +856,97 @@ export class ProgramService {
     if (queue) this.recomputeCacheProtection(queue.id);
   }
 
-  public reconcileRoomBindings(): number {
-    const stale = this.database
-      .prepare(
-        `SELECT s.room_id, s.program_queue_id, s.current_program_item_id,
-                i.queue_id AS item_queue_id
-         FROM room_state s
-         LEFT JOIN program_queue_items i ON i.id = s.current_program_item_id
-         WHERE s.current_program_item_id IS NOT NULL AND (
-           s.program_queue_id IS NULL OR i.id IS NULL
-           OR i.queue_id IS NOT s.program_queue_id
-           OR i.media_id IS NULL OR i.media_id IS NOT s.media_id
-           OR i.playback_state != 'current' OR s.mode != 'vod'
-         )`,
-      )
-      .all() as Array<{
-      readonly room_id: string;
-      readonly program_queue_id: string | null;
-      readonly current_program_item_id: string;
-      readonly item_queue_id: string | null;
-    }>;
-    const affectedQueues = new Set<string>();
-    for (const binding of stale) {
-      const timestamp = this.now();
-      this.database.transaction(() => {
-        this.database
-          .prepare(
-            `UPDATE program_queue_items
-             SET playback_state = 'incomplete', finished_at = ?, updated_at = ?
-             WHERE id = ? AND playback_state = 'current'`,
-          )
-          .run(timestamp, timestamp, binding.current_program_item_id);
-        this.database
-          .prepare(
-            `UPDATE program_play_history
-             SET completion_kind = 'incomplete', departed_at = ?
-             WHERE program_item_id = ? AND departed_at IS NULL`,
-          )
-          .run(timestamp, binding.current_program_item_id);
-        this.database
-          .prepare(
-            `UPDATE room_state
-             SET program_queue_id = NULL, current_program_item_id = NULL,
-                 updated_at = ? WHERE room_id = ?`,
-          )
-          .run(timestamp, binding.room_id);
-        const queueId = binding.item_queue_id ?? binding.program_queue_id;
-        if (queueId) {
-          this.bumpQueue(queueId, timestamp);
-          affectedQueues.add(queueId);
+  // Periodic reconciliation only revisits stale bindings. An explicit room
+  // transition can also release old current items that lost their binding.
+  public reconcileRoomBindings(includeOrphans = false): number {
+    return this.database.transaction(() => {
+      const now = this.now();
+      const stale = this.database
+        .prepare(
+          `UPDATE room_state AS s
+         SET program_queue_id = NULL, current_program_item_id = NULL, updated_at = ?
+         WHERE (program_queue_id IS NOT NULL OR current_program_item_id IS NOT NULL)
+           AND NOT EXISTS (
+             SELECT 1 FROM rooms r
+             JOIN program_play_history h ON h.room_id = r.id
+             JOIN program_queue_items i ON i.id = h.program_item_id
+             WHERE r.id = s.room_id AND r.status = 'active' AND s.mode = 'vod'
+               AND i.playback_state = 'current' AND i.queue_id = s.program_queue_id
+               AND i.id = s.current_program_item_id AND i.media_id = s.media_id
+               AND h.queue_id = i.queue_id AND h.media_id = i.media_id
+               AND h.departed_at IS NULL AND h.completion_kind IS NULL
+           )`,
+        )
+        .run(now).changes;
+      if (!stale && !includeOrphans) return 0;
+
+      // A queue outlives a room. Never finish a new activation just because a
+      // closed room references the same item. Live suspension has its own receipt.
+      const rows = this.database
+        .prepare(
+          `SELECT i.id, i.queue_id, h.id AS history_id, h.duration_ms, h.covered_ms,
+                s.mode AS bound_mode
+         FROM program_queue_items i
+         LEFT JOIN program_play_history h ON h.program_item_id = i.id
+           AND h.queue_id = i.queue_id AND h.departed_at IS NULL
+           AND h.completion_kind IS NULL
+         LEFT JOIN rooms r ON r.id = h.room_id AND r.status = 'active'
+         LEFT JOIN room_state s ON s.room_id = r.id
+           AND s.media_id = i.media_id AND h.media_id = i.media_id AND (
+             (s.mode = 'vod' AND s.program_queue_id = i.queue_id
+                AND s.current_program_item_id = i.id)
+             OR (s.mode = 'live' AND json_extract(s.transport_json, '$.resumeHistoryId') = h.id)
+           )
+         WHERE i.playback_state = 'current'
+         ORDER BY s.mode IS NULL, h.activation_sequence DESC`,
+        )
+        .all() as Array<{
+        id: string;
+        queue_id: string;
+        history_id: string | null;
+        duration_ms: number | null;
+        covered_ms: number | null;
+        bound_mode: string | null;
+      }>;
+      const handled = new Set<string>();
+      const queues = new Set<string>();
+      for (const row of rows) {
+        if (row.bound_mode && !handled.has(row.id)) {
+          handled.add(row.id);
+          continue;
         }
-      })();
-    }
-    for (const queueId of affectedQueues)
-      this.recomputeCacheProtection(queueId);
-    return stale.length;
+        const complete =
+          !!row.duration_ms &&
+          (row.covered_ms ?? 0) / row.duration_ms >= COMPLETION_RATIO;
+        if (row.history_id) {
+          this.database
+            .prepare(
+              `UPDATE program_play_history SET last_playing = 0, completion_kind = ?,
+               departed_at = ?, completed_at = ? WHERE id = ? AND departed_at IS NULL`,
+            )
+            .run(
+              complete ? "automatic" : "incomplete",
+              now,
+              complete ? now : null,
+              row.history_id,
+            );
+        }
+        if (handled.has(row.id)) continue;
+        handled.add(row.id);
+        queues.add(row.queue_id);
+        this.database
+          .prepare(
+            `UPDATE program_queue_items SET playback_state = ?, finished_at = ?, updated_at = ?
+           WHERE id = ? AND playback_state = 'current'`,
+          )
+          .run(complete ? "completed" : "incomplete", now, now, row.id);
+      }
+      for (const queueId of queues) {
+        this.bumpQueue(queueId, now);
+        this.recomputeCacheProtection(queueId);
+      }
+      return stale;
+    })();
   }
 
   private mergeWatchRange(
@@ -879,12 +996,9 @@ export class ProgramService {
                 i.display_name, i.position, i.preparation_state,
                 i.playback_state, i.pinned,
                 h.id AS history_id, h.duration_ms, h.covered_ms,
-                h.completion_kind
+                h.completion_kind, ${RESUME_POSITION_MS} AS resume_ms
          FROM program_queue_items i
-         LEFT JOIN program_play_history h ON h.id = (
-           SELECT id FROM program_play_history
-           WHERE program_item_id = i.id ORDER BY activation_sequence DESC LIMIT 1
-         )
+         ${ITEM_HISTORY_JOIN}
          WHERE i.queue_id = ? AND i.playback_state != 'removed'
          ORDER BY i.position`,
       )
@@ -925,6 +1039,10 @@ export class ProgramService {
           watchCoverage: historyId
             ? {
                 historyId,
+                resumePositionSec:
+                  typeof item.resume_ms === "number"
+                    ? item.resume_ms / 1000
+                    : null,
                 durationMs: duration,
                 coveredMs: covered,
                 coveredRatio:

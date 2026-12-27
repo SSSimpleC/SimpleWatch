@@ -1120,7 +1120,9 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
       return (el as HTMLVideoElement).currentTime;
     });
     await host.page.getByRole("button", { name: "选片", exact: true }).click();
-    await expect(host.page.getByText("点播中", { exact: true })).toBeVisible();
+    await expect(
+      host.page.getByText("点播仍在继续", { exact: true }),
+    ).toBeVisible();
     await expect
       .poll(() =>
         hostFilm.evaluate((el) => (el as HTMLVideoElement).currentTime),

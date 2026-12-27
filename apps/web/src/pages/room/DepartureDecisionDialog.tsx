@@ -16,7 +16,7 @@ export function DepartureDecisionDialog({
   readonly currentTitle: string;
   readonly targetTitle: string;
   readonly coveredRatio: number | null;
-  readonly returnFocus: HTMLButtonElement | null;
+  readonly returnFocus: HTMLElement | null;
   readonly onDecision: (decision: DepartureDecision) => void;
   readonly onCancel: () => void;
 }) {

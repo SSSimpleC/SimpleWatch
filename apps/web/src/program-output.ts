@@ -59,6 +59,10 @@ export class ProgramOutput {
     if (this.current) this.apply(this.current, this.mix);
   }
 
+  // A MediaStreamAudioSourceNode keeps playing independently of the video.
+  // Follow local playback without touching the microphone or the voice graph.
+  private readonly followLivePlayback = () => this.restore();
+
   public apply(video: HTMLVideoElement, mix: Mix) {
     this.current = video;
     this.mix = mix;
@@ -107,6 +111,10 @@ export class ProgramOutput {
         }
         source.connect(gain);
         this.path = { video, track, source, gain };
+        if (track) {
+          video.addEventListener("pause", this.followLivePlayback);
+          video.addEventListener("playing", this.followLivePlayback);
+        }
       } catch {
         applyProgramOutput(video, mix);
         this.report(true);
@@ -125,18 +133,25 @@ export class ProgramOutput {
     const param = this.path.gain.gain;
     const time = context.currentTime;
     param.cancelScheduledValues(time);
-    if (mix.priming || mix.level === 0) param.setValueAtTime(0, time);
+    if (this.level(video) === 0) param.setValueAtTime(0, time);
     else param.setTargetAtTime(mix.level, time, 0.012);
     this.report(context.state !== "running");
   }
 
   public level(video: HTMLVideoElement) {
     if (this.path?.video === video)
-      return this.mix.priming ? 0 : this.mix.level;
+      return this.mix.priming || (this.path.track && video.paused)
+        ? 0
+        : this.mix.level;
     return video.muted ? 0 : video.volume;
   }
 
   private detach() {
+    if (this.path?.track) {
+      const { video } = this.path;
+      video.removeEventListener("pause", this.followLivePlayback);
+      video.removeEventListener("playing", this.followLivePlayback);
+    }
     this.path?.source.disconnect();
     this.path?.gain.disconnect();
     this.path = null;

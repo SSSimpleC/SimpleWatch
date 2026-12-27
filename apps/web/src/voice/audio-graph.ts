@@ -4,7 +4,10 @@ import type {
   TrackProcessor,
 } from "livekit-client";
 import { volumeGain } from "./policy.js";
+import { SpeechLine } from "./speech-line.js";
+import type { NoiseLevel, NoiseState } from "./types.js";
 import { VoiceOutputDevice, type VoiceSinkState } from "./output-device.js";
+import { LocalCuePlayer, type SoundCue } from "./sound-cues.js";
 
 export {
   supportsVoiceOutputSelection,
@@ -88,6 +91,7 @@ interface RemotePath {
 export class VoiceAudioGraph {
   readonly context: AudioContext;
   private readonly master: GainNode;
+  private readonly cues: LocalCuePlayer;
   private readonly compressor: DynamicsCompressorNode;
   private readonly outputGate: GainNode;
   private readonly outputAnalyser: AnalyserNode;
@@ -104,6 +108,7 @@ export class VoiceAudioGraph {
   ) {
     this.context = context;
     this.master = context.createGain();
+    this.cues = new LocalCuePlayer(context, this.master);
     this.compressor = context.createDynamicsCompressor();
     configureVoiceCompressor(this.compressor);
     this.outputGate = context.createGain();
@@ -234,12 +239,27 @@ export class VoiceAudioGraph {
   }
 
   private syncOutputGate(immediate = false): void {
+    if (this.masterMuted || !this.outputDevice.audible) this.cues.clear();
     setVoiceGain(
       this.outputGate.gain,
       this.masterMuted || !this.outputDevice.audible ? 0 : 1,
       this.context.currentTime,
       immediate,
     );
+  }
+
+  // Listen-only. There is no connection to any MediaStreamDestination.
+  playCue(kind: SoundCue): void {
+    if (this.disposed || this.masterMuted || !this.outputDevice.audible) return;
+    try {
+      this.cues.play(kind);
+    } catch {
+      // A failed UI sound must never abort microphone publication or cleanup.
+    }
+  }
+
+  clearCues(): void {
+    this.cues.clear();
   }
 
   /** End audible output synchronously, even if RTC cleanup is still pending. */
@@ -297,10 +317,14 @@ export class MicrophoneGainProcessor implements TrackProcessor<
   private destination: MediaStreamAudioDestinationNode | null = null;
   private volume: number;
   private sending = false;
+  private inputGate: GainNode | null = null;
+  private speech: SpeechLine | null = null;
 
   constructor(
     volume: number,
     private readonly channels: 1 | 2,
+    private intensity: NoiseLevel = 0,
+    private readonly onNoise: (state: NoiseState) => void = () => {},
   ) {
     this.volume = volume;
   }
@@ -317,12 +341,14 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     this.compressor = context.createDynamicsCompressor();
     configureVoiceCompressor(this.compressor);
     this.gate = context.createGain();
+    this.inputGate = context.createGain();
     this.destination = context.createMediaStreamDestination();
     for (const node of [
       this.gain,
       this.analyser,
       this.compressor,
       this.gate,
+      this.inputGate,
       this.destination,
     ]) {
       node.channelCount = this.channels;
@@ -341,7 +367,22 @@ export class MicrophoneGainProcessor implements TrackProcessor<
       context.currentTime,
       true,
     );
-    this.source.connect(this.gain);
+    setVoiceGain(
+      this.inputGate.gain,
+      this.sending && this.volume > 0 ? 1 : 0,
+      context.currentTime,
+      true,
+    );
+    this.source.connect(this.inputGate);
+    this.speech = new SpeechLine(
+      context,
+      this.inputGate,
+      this.gain,
+      this.channels,
+      this.onNoise,
+    );
+    this.speech.setLevel(this.intensity);
+    this.speech.setOpen(this.sending && this.volume > 0);
     this.gain.connect(this.analyser);
     this.analyser.connect(this.compressor);
     this.compressor.connect(this.gate);
@@ -362,12 +403,25 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     this.volume = volumeGain(volume, 200) * 100;
     if (this.gain && this.context) {
       setVoiceGain(this.gain.gain, this.volume / 100, this.context.currentTime);
-      this.setSending(this.sending);
+      if (this.sending || this.volume === 0) this.setSending(this.sending);
     }
+  }
+
+  setNoiseLevel(level: NoiseLevel): void {
+    this.intensity = level;
+    this.speech?.setLevel(level);
   }
 
   setSending(sending: boolean): void {
     this.sending = sending;
+    if (this.inputGate && this.context)
+      setVoiceGain(
+        this.inputGate.gain,
+        sending && this.volume > 0 ? 1 : 0,
+        this.context.currentTime,
+        true,
+      );
+    this.speech?.setOpen(sending && this.volume > 0);
     if (this.gate && this.context) {
       setVoiceGain(
         this.gate.gain,
@@ -377,6 +431,30 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     }
   }
 
+  /** Only a deliberate key-up can finish the already captured syllable.
+   * Both gates use the audio clock. No timer, worklet response or SDK lock
+   * can allow new microphone samples across this input after release. */
+  finishPushToTalk(): number {
+    if (
+      !this.sending ||
+      this.volume === 0 ||
+      !this.inputGate ||
+      !this.gate ||
+      this.context?.state !== "running" ||
+      !this.speech?.hasBufferedSpeech
+    ) {
+      this.setSending(false);
+      return 0;
+    }
+    this.sending = false;
+    const now = this.context.currentTime;
+    setVoiceGain(this.inputGate.gain, 0, now, true);
+    // Five 10 ms blocks, compressor look-ahead and an audio render quantum.
+    const tailMs = 65;
+    this.gate.gain.setValueAtTime(0, now + tailMs / 1000);
+    return tailMs;
+  }
+
   readLevel(): { level: number; overloaded: boolean } {
     return this.analyser
       ? readVoiceLevel(this.analyser)
@@ -384,10 +462,13 @@ export class MicrophoneGainProcessor implements TrackProcessor<
   }
 
   destroy(): Promise<void> {
+    this.speech?.dispose();
+    this.speech = null;
     this.processedTrack?.stop();
     delete this.processedTrack;
     for (const node of [
       this.source,
+      this.inputGate,
       this.gain,
       this.analyser,
       this.compressor,
@@ -397,6 +478,7 @@ export class MicrophoneGainProcessor implements TrackProcessor<
       node?.disconnect();
     }
     this.source = null;
+    this.inputGate = null;
     this.gain = null;
     this.analyser = null;
     this.compressor = null;

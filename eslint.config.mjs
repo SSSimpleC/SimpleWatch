@@ -6,11 +6,13 @@ const checkedSources = [
   "**/*.ts",
   "apps/web/src/main.tsx",
   "apps/web/src/components/VoicePanel.tsx",
+  "apps/web/src/components/Prism.tsx",
   "apps/web/src/pages/RoomPage.tsx",
   "apps/web/src/pages/AdminPage.tsx",
   "apps/web/src/pages/SettingsPage.tsx",
   "apps/web/src/pages/room/Live{Director,Sources}.tsx",
   "apps/web/src/pages/room/{SourceSwitch,HostProgramQueue,ObsSetup}.tsx",
+  "apps/web/src/pages/room/{ProgramControls,DepartureDecisionDialog,AudienceSeats,SeatIndicators,ViewerReadiness}.tsx",
 ];
 
 export default tseslint.config(
@@ -22,6 +24,7 @@ export default tseslint.config(
       ".serena/**",
       "artifacts/**",
       "apps/web/src/vendor/mediamtx-reader.js",
+      "apps/web/public/voice/rnnoise-0.8.3/**",
       "coverage/**",
       "dist/**",
       "node_modules/**",
@@ -54,6 +57,17 @@ export default tseslint.config(
     files: ["**/*.{js,mjs,cjs}"],
     languageOptions: {
       globals: globals.node,
+    },
+  },
+  {
+    files: ["apps/web/public/voice/*-v*.js"],
+    languageOptions: {
+      globals: {
+        ...globals.worker,
+        sampleRate: "readonly",
+        AudioWorkletProcessor: "readonly",
+        registerProcessor: "readonly",
+      },
     },
   },
 );

@@ -96,6 +96,13 @@ describe("room program command correlation", () => {
 
     tracker.track("command-two", activation);
     expect(
+      tracker.resolveSnapshot({
+        revision: 5,
+        media: { id: ids.media },
+        cause: { commandId: "another-command" },
+      }),
+    ).toBe(false);
+    expect(
       tracker.resolveSnapshot({ revision: 5, media: { id: ids.media } }),
     ).toBe(true);
     expect(tracker.take("command-two")).toBeNull();

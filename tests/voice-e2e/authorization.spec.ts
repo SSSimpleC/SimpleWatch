@@ -15,6 +15,7 @@ import {
   logoutFixtureSession,
   stopFixturePageActivity,
 } from "./cleanup.js";
+import { expectVoiceJoined as voiceJoined } from "./voice-ui.js";
 
 // These are isolated runner fixtures, never production endpoints or credentials.
 const origin = "https://127.0.0.1:18443";
@@ -56,14 +57,6 @@ async function login(page: Page, username: string) {
     .getByLabel("账户密码")
     .fill(username === "Host" ? hostPassword : viewerPassword);
   await page.getByRole("button", { name: /进入放映室/ }).click();
-}
-
-async function voiceJoined(page: Page) {
-  await expect(
-    page
-      .locator(".voice-panel__desktop")
-      .getByText("已加入语音频道", { exact: true }),
-  ).toBeVisible();
 }
 
 async function createRoom(host: Client): Promise<string> {

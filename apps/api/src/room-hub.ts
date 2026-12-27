@@ -14,7 +14,12 @@ interface RoomConnection {
   readonly memberId: string;
   readonly socket: SocketLike;
   readonly access: PlaybackAccess | undefined;
+  quality?: SignalQuality;
+  candidate?: SignalQuality;
+  sentSignals?: Map<string, SignalQuality>;
 }
+
+type SignalQuality = "good" | "fair" | "poor";
 
 interface PlaybackAccess {
   readonly role: "host" | "member";
@@ -69,6 +74,7 @@ export class RoomHub {
   public dispose(): void {
     clearInterval(this.observationSweep);
     this.observations.clear();
+    this.sockets.clear();
   }
 
   public add(
@@ -78,16 +84,113 @@ export class RoomHub {
     access?: PlaybackAccess,
   ): () => void {
     const roomSockets = this.sockets.get(roomId) ?? new Set<RoomConnection>();
-    const connection = { memberId, socket, access };
+    const connection: RoomConnection = { memberId, socket, access };
     roomSockets.add(connection);
     this.sockets.set(roomId, roomSockets);
 
     return () => {
-      roomSockets.delete(connection);
+      if (!roomSockets.delete(connection)) return;
       if (roomSockets.size === 0) this.sockets.delete(roomId);
+      else if (connection.quality) this.publishSignal(roomId, memberId);
       // Keep the last observation (and its per-seat rate limit) for the bounded
       // TTL, including brief reconnects. Revoked observations are pruned below.
     };
+  }
+
+  public subscribeSignals(roomId: string, socket: SocketLike): void {
+    const peers = [...(this.sockets.get(roomId) ?? [])];
+    const receiver = peers.find((peer) => peer.socket === socket);
+    if (!receiver || !authorizedSignalPeer(receiver)) return;
+    receiver.sentSignals ??= new Map();
+    const members = new Set(peers.map((peer) => peer.memberId));
+    for (const id of receiver.sentSignals.keys()) members.add(id);
+    for (const memberId of members) {
+      this.publishSignal(roomId, memberId, receiver);
+    }
+  }
+
+  // Called only for a freshly authorized, nonce-matched pong, or a missed beat.
+  public recordSignal(
+    roomId: string,
+    socket: SocketLike,
+    rttMs: number | null,
+  ): void {
+    const peer = [...(this.sockets.get(roomId) ?? [])].find(
+      (entry) => entry.socket === socket,
+    );
+    if (!peer?.access || socket.readyState !== OPEN_STATE) return;
+    const next =
+      rttMs === null
+        ? undefined
+        : rttMs < 250
+          ? "good"
+          : rttMs < 400
+            ? "fair"
+            : "poor";
+    if (peer.quality === next) {
+      delete peer.candidate;
+      return;
+    }
+    // Accept the first sample immediately. A single spike should not flip a badge.
+    if (peer.quality && next && peer.candidate !== next) {
+      peer.candidate = next;
+      return;
+    }
+    delete peer.candidate;
+    if (next) peer.quality = next;
+    else delete peer.quality;
+    this.publishSignal(roomId, peer.memberId);
+  }
+
+  private publishSignal(
+    roomId: string,
+    memberId: string,
+    onlyReceiver?: RoomConnection,
+  ): void {
+    const peers = [...(this.sockets.get(roomId) ?? [])];
+    const receivers = onlyReceiver
+      ? [onlyReceiver]
+      : peers.filter((peer) => peer.sentSignals);
+    if (!receivers.length) return;
+    // Prefer the newest sampled tab, not whichever tab happened to pong last.
+    const source = peers.findLast(
+      (peer) =>
+        peer.memberId === memberId &&
+        peer.quality &&
+        authorizedSignalPeer(peer),
+    );
+    const quality = source?.quality;
+    for (const receiver of receivers) {
+      const sent = receiver.sentSignals;
+      if (
+        !sent ||
+        (sent.get(memberId) === quality && !(onlyReceiver && quality))
+      )
+        continue;
+      if (receiver.socket.readyState !== OPEN_STATE) continue;
+      if (
+        !onlyReceiver &&
+        receiver !== source &&
+        !authorizedSignalPeer(receiver)
+      )
+        continue;
+      try {
+        receiver.socket.send(
+          JSON.stringify({
+            v: 1,
+            type: "room.signal",
+            id: uuidv7(),
+            roomId,
+            sentAtMs: this.now(),
+            payload: { memberId, quality: quality ?? "unknown" },
+          }),
+        );
+        if (quality) sent.set(memberId, quality);
+        else sent.delete(memberId);
+      } catch {
+        closeSocketSafely(receiver.socket, 1011, "send failed");
+      }
+    }
   }
 
   public recordPlaybackStatus(
@@ -199,10 +302,16 @@ export class RoomHub {
     code: number,
     reason: string,
   ): void {
+    let hadSignal = false;
     for (const connection of this.sockets.get(roomId) ?? []) {
-      if (connection.memberId === memberId)
-        connection.socket.close(code, reason);
+      if (connection.memberId !== memberId) continue;
+      hadSignal ||= !!connection.quality;
+      delete connection.quality;
+      delete connection.sentSignals;
+      connection.socket.close(code, reason);
     }
+    // A kicked or displaced socket may spend seconds in the closing handshake.
+    if (hadSignal) this.publishSignal(roomId, memberId);
   }
 
   public closeRoom(roomId: string, code: number, reason: string): void {
@@ -210,6 +319,17 @@ export class RoomHub {
       connection.socket.close(code, reason);
     }
   }
+}
+
+function authorizedSignalPeer(peer: RoomConnection): boolean {
+  if (peer.socket.readyState !== OPEN_STATE || !peer.access) return false;
+  try {
+    if (peer.access.authorize()) return true;
+  } catch {
+    // Neither replay a revoked source nor send to a revoked listener.
+  }
+  closeSocketSafely(peer.socket, 4001, "session invalid");
+  return false;
 }
 
 function closeSocketSafely(

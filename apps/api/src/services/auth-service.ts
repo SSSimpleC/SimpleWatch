@@ -249,13 +249,30 @@ export class AuthService {
            )`,
         )
         .run(timestamp);
-      this.database
+      // Provisioning also closes the active room. Fence the reusable path
+      // even for a WHIP auth without an ID; only the worker confirms closure.
+      const activeRooms = this.database
         .prepare(
-          `UPDATE media_transport_sessions SET closed_at = ?
-           WHERE closed_at IS NULL
-             AND room_id IN (SELECT id FROM rooms WHERE status = 'active')`,
+          `SELECT r.id, s.live_path FROM rooms r
+           LEFT JOIN room_state s ON s.room_id = r.id WHERE r.status = 'active'`,
         )
-        .run(timestamp);
+        .all() as Array<{ id: string; live_path: string | null }>;
+      for (const room of activeRooms) {
+        const sessions = this.database
+          .prepare(
+            `SELECT mediamtx_session_id FROM media_transport_sessions
+             WHERE room_id = ? AND closed_at IS NULL AND mediamtx_session_id IS NOT NULL`,
+          )
+          .all(room.id) as Array<{ mediamtx_session_id: string }>;
+        enqueueMediaSessionKicks(this.database, {
+          roomId: room.id,
+          memberId: "all",
+          obsPath: room.live_path,
+          sessionIds: sessions.map((row) => row.mediamtx_session_id),
+          dedupeKey: `mediamtx-reprovision:${room.id}`,
+          timestamp,
+        });
+      }
       this.database
         .prepare(
           `UPDATE room_members SET left_at = COALESCE(left_at, ?), last_seen_at = ?

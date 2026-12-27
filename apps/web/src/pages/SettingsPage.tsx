@@ -12,6 +12,7 @@ import {
   VoiceDeviceSelect,
   VoiceOutputSelect,
   VoiceModeSelect,
+  NoiseDial,
   VoiceSwitch,
 } from "../components/VoicePanel.js";
 import {
@@ -335,7 +336,10 @@ export function SettingsPage() {
               devices={devices.filter((item) => item.kind === "audioinput")}
               onChange={(inputDeviceId) =>
                 call?.mixer.current
-                  ? call.mixer.current({ ...preferences, inputDeviceId })
+                  ? call.mixer.current((current) => ({
+                      ...current,
+                      inputDeviceId,
+                    }))
                   : setPreferences((current) => ({ ...current, inputDeviceId }))
               }
             />
@@ -365,8 +369,27 @@ export function SettingsPage() {
               value={preferences.mode}
               onChange={(mode) =>
                 call?.mixer.current
-                  ? call.mixer.current({ ...preferences, mode })
+                  ? call.mixer.current((current) => ({ ...current, mode }))
                   : setPreferences((current) => ({ ...current, mode }))
+              }
+            />
+            <NoiseDial
+              preferences={preferences}
+              onChange={(noiseLevel) => {
+                const edit = (current: typeof preferences) => ({
+                  ...current,
+                  noiseLevel,
+                  mode: noiseLevel > 0 ? ("dialogue" as const) : current.mode,
+                });
+                if (call?.mixer.current) call.mixer.current(edit);
+                else setPreferences(edit);
+              }}
+            />
+            <VoiceSwitch
+              label="进房和开关麦提示音"
+              checked={preferences.soundCues !== false}
+              onChange={(soundCues) =>
+                setPreferences((current) => ({ ...current, soundCues }))
               }
             />
             <VoiceSwitch

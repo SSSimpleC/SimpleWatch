@@ -11,6 +11,7 @@ interface EnqueueMediaSessionKicksInput {
   readonly sessionIds: readonly string[];
   readonly dedupeKey: string;
   readonly timestamp: number;
+  readonly obsPath?: string | null;
 }
 
 export function uniqueMediaSessionIds(sessionIds: readonly string[]): string[] {
@@ -36,11 +37,13 @@ export function enqueueMediaSessionKicks(
   input: EnqueueMediaSessionKicksInput,
 ): number {
   const chunks = chunkMediaSessionIds(uniqueMediaSessionIds(input.sessionIds));
+  // WHIP can be authenticated before MediaMTX supplies a session ID.
+  if (input.obsPath && !chunks.length) chunks.push([]);
   const insert = database.prepare(
     `INSERT OR IGNORE INTO service_outbox(
       id, kind, dedupe_key, payload_json, state, attempts,
       not_before, lease_until, last_error, created_at, completed_at
-    ) VALUES (?, 'mediamtx.kick-sessions', ?, ?, 'pending', 0,
+    ) VALUES (?, ?, ?, ?, 'pending', 0,
       ?, NULL, NULL, ?, NULL)`,
   );
   let inserted = 0;
@@ -49,11 +52,16 @@ export function enqueueMediaSessionKicks(
       index === 0 ? input.dedupeKey : `${input.dedupeKey}:${index}`;
     inserted += insert.run(
       uuidv7(),
+      // A legacy worker must not acknowledge an unverified drain as a plain kick.
+      index === 0 && input.obsPath
+        ? "mediamtx.drain-path"
+        : "mediamtx.kick-sessions",
       dedupeKey,
       JSON.stringify({
         roomId: input.roomId,
         memberId: input.memberId,
         sessionIds,
+        ...(index === 0 && input.obsPath ? { drainPath: input.obsPath } : {}),
       }),
       input.timestamp,
       input.timestamp,

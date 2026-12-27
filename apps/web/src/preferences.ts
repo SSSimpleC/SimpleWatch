@@ -1,6 +1,11 @@
 import type { VoiceSettings } from "./voice/types.js";
+import { isNoiseLevel, type NoiseLevel } from "./voice/types.js";
 
 export type VoiceMode = "dialogue" | "original";
+/** Mixer controls describe the single edit, never a full rendered snapshot. */
+export type AudioPreferenceEdit = (
+  current: AudioPreferences,
+) => AudioPreferences;
 
 export interface AudioPreferences {
   programVolume: number;
@@ -13,6 +18,8 @@ export interface AudioPreferences {
   microphoneOnEntry: boolean;
   pushToTalk: boolean;
   autoDuck: boolean;
+  soundCues?: boolean;
+  noiseLevel?: NoiseLevel;
   duckPercent: number;
   mode: VoiceMode;
   participantVolumes: Record<string, number>;
@@ -48,6 +55,8 @@ export function createDefaultAudioPreferences(): AudioPreferences {
     autoDuck: false,
     duckPercent: defaultDuckPercent,
     mode: "dialogue",
+    soundCues: true,
+    noiseLevel: 2,
     participantVolumes: {},
     participantPreviousVolumes: {},
     microphoneGains: {},
@@ -137,21 +146,27 @@ export function recheckMicrophoneOnEntry(accountId: string): boolean {
     cached.microphoneOnEntry &&
     fresh?.microphoneOnEntry === true &&
     cached.pushToTalk === fresh.pushToTalk &&
+    cached.noiseLevel === fresh.noiseLevel &&
     cached.inputDeviceId === fresh.inputDeviceId &&
     cached.mode === fresh.mode
   );
 }
 
 export function savePreferences(
-  preferences: AudioPreferences,
+  preferences: AudioPreferences | AudioPreferenceEdit,
   accountId?: string | null,
 ): void {
   const key = accountId ? audioPreferencesKey(accountId) : null;
   if (!key) return;
-  const next = validatePreferences(preferences);
-  if (!next) return;
   const previous = loadPreferences(accountId);
   const fresh = readStored(key);
+  // A storage event is asynchronous: another window may have muted this
+  // input between render and click. Apply the edit to its latest levels.
+  const base = fresh ?? previous;
+  const next = validatePreferences(
+    typeof preferences === "function" ? preferences(base) : preferences,
+  );
+  if (!next) return;
   // Mixer callbacks may hold a snapshot from before a mute, including a
   // different tab's mute. Changing PTT never authorizes always-on capture.
   next.microphoneOnEntry =
@@ -159,9 +174,9 @@ export function savePreferences(
     fresh.pushToTalk === next.pushToTalk &&
     previous.pushToTalk === next.pushToTalk;
   next.previousCallVolume =
-    next.callVolume || previous.callVolume || next.previousCallVolume;
+    next.callVolume || base.callVolume || next.previousCallVolume;
   next.previousProgramVolume =
-    next.programVolume || previous.programVolume || next.previousProgramVolume;
+    next.programVolume || base.programVolume || next.previousProgramVolume;
   persist(key, next);
 }
 
@@ -330,6 +345,8 @@ export function voiceMixSettings(
       ? { outputDeviceId: preferences.outputDeviceId }
       : {}),
     mode: preferences.mode,
+    noiseLevel:
+      preferences.mode === "original" ? 0 : (preferences.noiseLevel ?? 2),
   };
 }
 
@@ -437,6 +454,8 @@ function validatePreferences(value: unknown): AudioPreferences | null {
       "pushToTalk",
       "autoDuck",
       "duckPercent",
+      "soundCues",
+      "noiseLevel",
       "mode",
       "participantVolumes",
       "participantPreviousVolumes",
@@ -457,6 +476,8 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     (value.inputDeviceId !== "" && !validDeviceKey(value.inputDeviceId)) ||
     typeof value.pushToTalk !== "boolean" ||
     typeof value.autoDuck !== "boolean" ||
+    (value.soundCues !== undefined && typeof value.soundCues !== "boolean") ||
+    (value.noiseLevel !== undefined && !isNoiseLevel(value.noiseLevel)) ||
     !isFiniteNumber(value.duckPercent) ||
     (value.mode !== "dialogue" && value.mode !== "original")
   )
@@ -488,6 +509,8 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     microphoneOnEntry: value.microphoneOnEntry,
     pushToTalk: value.pushToTalk,
     autoDuck: value.autoDuck,
+    soundCues: value.soundCues !== false,
+    noiseLevel: isNoiseLevel(value.noiseLevel) ? value.noiseLevel : 2,
     duckPercent: clamp(value.duckPercent, 100),
     mode: value.mode,
     participantVolumes,

@@ -190,6 +190,7 @@ export const roomMemberSchema = z.object({
 
 export const liveStatusSchema = z.object({
   state: z.enum(["offline", "online", "unknown"]),
+  draining: z.boolean().optional(),
   sourceType: z.enum(["obs", "tab"]).optional(),
   hasVideo: z.boolean(),
   hasAudio: z.boolean(),
@@ -348,8 +349,18 @@ export const playbackStatusSummarySchema = z.object({
 });
 export type PlaybackStatusSummary = z.infer<typeof playbackStatusSummarySchema>;
 
+export const roomSignalSchema = z.strictObject({
+  memberId: participantIdSchema,
+  quality: z.enum(["good", "fair", "poor", "unknown"]),
+});
+export type RoomSignal = z.infer<typeof roomSignalSchema>;
+
 export const roomCommandSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("select-vod"), mediaId: z.string().uuid() }),
+  z.object({
+    kind: z.literal("select-vod"),
+    mediaId: z.string().uuid(),
+    playNow: z.boolean().optional(),
+  }),
   z.object({ kind: z.literal("select-live") }),
   z.object({ kind: z.literal("leave-live") }),
   z.object({ kind: z.literal("restore-vod") }),

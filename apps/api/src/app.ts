@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 
 import { v7 as uuidv7 } from "uuid";
@@ -222,6 +222,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       servers: [{ url: options.publicOrigin }],
     },
     transform: jsonSchemaTransform,
+    transformObject(document) {
+      if (!("openapiObject" in document)) return document.swaggerObject;
+      const { openapiObject } = document;
+      // Fastify passes a missing body to custom validators as null. Swagger
+      // otherwise marks every request with a body schema as required.
+      for (const body of [
+        openapiObject.paths?.["/api/v1/room/takeover"]?.post?.requestBody,
+        openapiObject.paths?.["/api/v1/rooms/{roomId}"]?.delete?.requestBody,
+      ]) {
+        if (body && !("$ref" in body)) body.required = false;
+      }
+      return openapiObject;
+    },
   });
   await app.register(websocket, {
     options: { maxPayload: 64 * 1024 },
@@ -370,6 +383,17 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
           /(?:^|[/\\])(?:index\.html|sw\.js|player-version\.json)$/.test(path)
         )
           response.header("Cache-Control", "no-store");
+        else if (
+          /[/\\]voice[/\\]rnnoise-0\.8\.3[/\\](?:fft\.js|rnnoise\.(?:bin|js))$/.test(
+            path,
+          )
+        )
+          response.header(
+            "Cache-Control",
+            "public, max-age=31536000, immutable",
+          );
+        else if (/[/\\]voice[/\\](?:focus|isolate)-v\d+\.js$/.test(path))
+          response.header("Cache-Control", "no-cache");
       },
     });
     app.get("/*", (request, reply) => {
@@ -555,8 +579,20 @@ function registerUnifiedApiRoutes(
       const token = getAccountCookie(request);
       const session = authService.authenticate(token);
       authService.requireCsrf(session, getHeader(request, "x-csrf-token"));
-      roomService.releaseAccountSession(session);
+      const host = roomService.releaseAccountSession(session);
       if (token) authService.logout(token);
+      if (host) {
+        hub.closeMember(host.room_id, host.member_id, 4001, "host logout");
+        hub.broadcast(
+          host.room_id,
+          createEnvelope(
+            host.room_id,
+            "room.snapshot",
+            roomService.getSnapshot(host.room_id),
+            now,
+          ),
+        );
+      }
       reply.clearCookie("__Host-sw_session", {
         secure: true,
         httpOnly: true,
@@ -587,12 +623,33 @@ function registerUnifiedApiRoutes(
 
   app.post(
     "/api/v1/room/takeover",
-    { schema: { response: { 200: accountRoomEntrySchema } } },
+    {
+      schema: {
+        body: z
+          .object({ expectedRoomId: z.string().uuid().optional() })
+          .nullish(),
+        response: { 200: accountRoomEntrySchema },
+      },
+    },
     (request) => {
       const session = authService.authenticate(getAccountCookie(request));
-      const entry = roomService.takeoverAccountRoom(session);
+      const entry = roomService.takeoverAccountRoom(
+        session,
+        request.body?.expectedRoomId,
+      );
       if (entry.state === "room" && entry.tookOverSessionHash) {
         hub.closeMember(entry.roomId, entry.memberId, 4001, "seat taken over");
+      }
+      if (entry.state === "room" && entry.broadcastReset) {
+        hub.broadcast(
+          entry.roomId,
+          createEnvelope(
+            entry.roomId,
+            "room.snapshot",
+            roomService.getSnapshot(entry.roomId),
+            now,
+          ),
+        );
       }
       return toPublicEntry(entry);
     },
@@ -749,6 +806,10 @@ function registerUnifiedApiRoutes(
     {
       schema: {
         params: roomParamsSchema,
+        body: z
+          .object({ finalProgress: playbackProgressSchema.optional() })
+          .strict()
+          .nullish(),
         response: {
           200: z.object({ id: z.string().uuid(), status: z.literal("closed") }),
         },
@@ -760,7 +821,10 @@ function registerUnifiedApiRoutes(
         request.params.roomId,
       );
       roomService.requireCsrf(identity, getHeader(request, "x-csrf-token"));
-      const result = roomService.closeByHost(identity);
+      const result = roomService.closeByHost(
+        identity,
+        request.body?.finalProgress,
+      );
       hub.closeRoom(result.id, 4010, "room closed");
       return result;
     },
@@ -1012,23 +1076,37 @@ function registerWebSocketRoute(
       let windowStartedAt = now();
       let messagesInWindow = 0;
       let lastPongAt = now();
+      let pending: { nonce: Buffer; sentAt: number } | undefined;
+      const ping = () => {
+        if (socket.readyState !== socket.OPEN) return;
+        if (pending) hub.recordSignal(identity.roomId, socket, null);
+        pending = { nonce: randomBytes(8), sentAt: now() };
+        socket.ping(pending.nonce);
+      };
       const heartbeat = setInterval(() => {
         if (now() - lastPongAt >= 60_000) {
           socket.close(4000, "heartbeat timeout");
           return;
         }
-        socket.ping();
+        ping();
       }, 20_000);
       heartbeat.unref();
-      socket.on("pong", () => {
+      socket.on("pong", (data: Buffer) => {
+        if (!pending || !data.equals(pending.nonce)) return;
+        const receivedAt = now();
+        const rttMs = receivedAt - pending.sentAt;
+        pending = undefined;
         if (!authorize()) return;
-        lastPongAt = now();
+        lastPongAt = receivedAt;
         roomService.touch(identity);
+        hub.recordSignal(identity.roomId, socket, rttMs < 0 ? null : rttMs);
       });
       socket.on("close", () => {
         clearInterval(heartbeat);
+        pending = undefined;
         remove();
       });
+      ping();
       socket.on("message", (data: RawData) => {
         let rejectedCommandId: string | undefined;
         let isPlaybackStatus = false;
@@ -1063,11 +1141,17 @@ function registerWebSocketRoute(
             );
             const hello = z
               .object({
-                payload: z.object({ playbackStatus: z.boolean().optional() }),
+                payload: z.object({
+                  playbackStatus: z.boolean().optional(),
+                  roomSignals: z.boolean().optional(),
+                }),
               })
               .safeParse(raw);
             if (hello.success && hello.data.payload.playbackStatus) {
               hub.publishPlaybackSummary(identity.roomId, socket);
+            }
+            if (hello.success && hello.data.payload.roomSignals) {
+              hub.subscribeSignals(identity.roomId, socket);
             }
             return;
           }

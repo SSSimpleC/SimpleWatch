@@ -1236,6 +1236,172 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
   }
 });
 
+test("ready episodes keep their resume action while a slower program refresh and incomplete OBS status arrive", async ({
+  page,
+  browserName,
+}) => {
+  test.skip(
+    browserName !== "chromium",
+    "Single isolated control-channel fixture",
+  );
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 320, height: 760 });
+  let ready = false;
+  let pending = false;
+  let resume!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const title =
+    "夏日特别放映 · The long path home across the mountains and the sea S01E08 [1080p].mp4";
+  const queue = "019f6555-77a3-753c-bbfd-7c27c1d70f50";
+  const episode = "019f6555-77a3-753c-bbfd-7c27c1d70f51";
+  let notify: (() => void) | undefined;
+  try {
+    // Install the websocket proxy before loading the SPA document, not
+    // between in-document transitions from the studio and screening room.
+    await page.routeWebSocket(/\/api\/v1\/rooms\/[^/]+\/ws$/, (socket) => {
+      socket.connectToServer();
+      notify = () =>
+        socket.send(
+          JSON.stringify({
+            type: "library.changed",
+            roomId: new URL(socket.url()).pathname.split("/").at(-2),
+            payload: {},
+          }),
+        );
+    });
+    await login(page, "Host");
+    await closeExistingRoom(page);
+    await page.getByRole("button", { name: "开启放映室" }).click();
+    await page.route("**/api/v1/admin/program", async (route) => {
+      const prepared = ready;
+      if (prepared) {
+        pending = true;
+        await delayed;
+      }
+      await route.fulfill({
+        json: {
+          id: queue,
+          state: "active",
+          currentItemId: null,
+          items: [
+            {
+              id: episode,
+              queueId: queue,
+              position: 0,
+              displayName: title,
+              catalogVersionId: null,
+              transferId: null,
+              pinned: false,
+              mediaId: prepared ? mediaId : null,
+              preparationState: prepared ? "ready" : "pending",
+              playbackState: "incomplete",
+              watchCoverage: {
+                historyId: episode,
+                coveredMs: 16400,
+                coveredRatio: 0.27,
+                resumePositionSec: 16.4,
+              },
+            },
+          ],
+        },
+      });
+    });
+    await page.route("**/api/v1/media", (route) =>
+      route.fulfill({
+        json: [
+          {
+            id: "separate",
+            displayName: ready ? "更新后的花絮" : "花絮",
+            state: "published",
+            inActiveProgram: false,
+          },
+          ...(ready
+            ? [
+                {
+                  id: mediaId,
+                  displayName: title,
+                  state: "published",
+                  inActiveProgram: true,
+                },
+              ]
+            : []),
+        ],
+      }),
+    );
+    await page.getByRole("button", { name: "进入主持房间" }).click();
+    await expect(page.getByText("同步在线", { exact: true })).toBeVisible();
+    const options = page.getByLabel("选择点播影片");
+    await expect(options.locator('option[value="separate"]')).toHaveText(
+      "花絮",
+    );
+    ready = true;
+    expect(notify).toBeDefined();
+    notify!();
+    await expect(options.locator('option[value="separate"]')).toHaveText(
+      "更新后的花絮",
+    );
+    await expect.poll(() => pending).toBe(true);
+    const standalone = options.locator('option[value="' + mediaId + '"]');
+    await expect(standalone).toHaveCount(0);
+    resume();
+    await expect(
+      options.locator('option[value="queue:' + episode + '"]'),
+    ).toContainText("继续 0:16");
+    await expect(standalone).toHaveCount(0);
+    await page.getByRole("button", { name: "选片", exact: true }).click();
+    const search = page.getByLabel("搜索片库");
+    await search.fill("第8集");
+    const fullName = page.locator(".film-picker .room-program-copy > strong");
+    await expect(fullName).toHaveText(title);
+    expect(
+      await fullName.evaluate(
+        (e) =>
+          e.scrollWidth <= e.clientWidth + 1 &&
+          e.scrollHeight <= e.clientHeight + 1,
+      ),
+    ).toBe(true);
+    await search.fill("01");
+    await expect(page.getByText("没有匹配的影片")).toBeVisible();
+    await search.fill("#1");
+    await expect(page.getByRole("button", { name: "继续 0:16" })).toBeEnabled();
+    await page.getByRole("button", { name: "清空搜索" }).click();
+    await expect(search).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByLabel("选片面板")).toHaveCount(0);
+    await page.route("**/api/v1/rooms/*/live/status", (route) =>
+      route.fulfill({
+        json: {
+          sourceType: "obs",
+          state: "offline",
+          hasVideo: true,
+          hasAudio: false,
+          videoCodec: "H264",
+          videoTrackCount: 1,
+          audioTrackCount: 0,
+          sourceHealth: "unknown",
+          sourceBitrateMbps: null,
+          sourcePacketLossPercent: null,
+          checkedAt: new Date().toISOString(),
+        },
+      }),
+    );
+    await page.getByRole("button", { name: "切换直播" }).click();
+    await expect(page.locator(".director-warning").first()).toContainText(
+      "缺少音轨",
+    );
+    await page.getByRole("button", { name: "选片", exact: true }).click();
+    await expect(page.locator(".film-tally")).toContainText("缺少音轨");
+    await expect(page.getByText("直播仍在继续")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  } finally {
+    resume();
+    await closeExistingRoom(page).catch(() => undefined);
+  }
+});
+
 test.describe("room media recovery", () => {
   test.skip(
     ({ browserName }) => browserName !== "chromium",

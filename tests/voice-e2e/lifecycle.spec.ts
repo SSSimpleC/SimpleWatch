@@ -298,6 +298,14 @@ async function receivedAudio(listener: Client, speaker: Client, away = false) {
     await enableVoiceOutput(listener.page);
     await expectRemoteLevel(listener.page, speaker.username);
   }
+  const evidence = await samplePlayout(listener);
+  expect(evidence.rms).toBeGreaterThan(0.001);
+  expect(evidence.receivedBytes).toBeGreaterThan(0);
+  expect(evidence.silentBridge).toBe(true);
+  return evidence;
+}
+
+async function samplePlayout(listener: Client) {
   const bridge = listener.page.locator(
     'audio[data-simplewatch-voice="playout-bridge"]',
   );
@@ -358,9 +366,6 @@ async function receivedAudio(listener: Client, speaker: Client, away = false) {
       silence.disconnect();
     }
   });
-  expect(evidence.rms).toBeGreaterThan(0.001);
-  expect(evidence.receivedBytes).toBeGreaterThan(0);
-  expect(evidence.silentBridge).toBe(true);
   return evidence;
 }
 
@@ -676,6 +681,58 @@ test("room continuity keeps both original microphones across tools, isolates PTT
       const original = await resources(page);
       const initial = await receivedAudio(listener, speaker);
       let bytes = initial.receivedBytes;
+      if (speaker === host) {
+        // A zero fader is not a closed mic. Verify at the far end, not just
+        // the sender's label, and keep the original publication and capture.
+        const options = await openVoiceSettings(page);
+        const fader = options.getByRole("slider", {
+          name: "我的麦克风发送增益",
+          exact: true,
+        });
+        await fader.fill("0");
+        await expect(fader).toHaveValue("0");
+        await closeVoiceSettings(page);
+        await page.getByRole("link", { name: "设置", exact: true }).click();
+        await expect(bar(page)).toContainText("增益 0% · 关麦");
+        await expect
+          .poll(async () => (await samplePlayout(listener)).rms)
+          .toBeLessThan(0.0003);
+        const silent = await samplePlayout(listener);
+        expect(silent.rms).toBeLessThan(0.0003);
+        expect(silent.silentBridge).toBe(true);
+        expect(silent.receivedBytes).toBeGreaterThanOrEqual(bytes);
+        expect(await resources(page)).toMatchObject({
+          calls: 1,
+          liveTracks: 1,
+          sendingTrackId: original.sendingTrackId,
+        });
+        await bar(page).getByRole("button", { name: "回房间" }).click();
+        const again = await openVoiceSettings(page);
+        await again
+          .getByRole("slider", { name: "我的麦克风发送增益", exact: true })
+          .fill("100");
+        await closeVoiceSettings(page);
+        // A pause lets the neural path engage. The isolated 330 Hz sine
+        // is not speech and can be suppressed below the avatar's 1% step.
+        // Require actual decoded samples here, not a speaking animation.
+        await expect
+          .poll(async () => (await samplePlayout(listener)).rms)
+          .toBeGreaterThan(0.001);
+        const processed = await samplePlayout(listener);
+        expect(processed.rms).toBeGreaterThan(0.001);
+        expect(processed.receivedBytes).toBeGreaterThan(silent.receivedBytes);
+        const control = await openVoiceSettings(page);
+        await control
+          .getByRole("button", { name: "降噪：系统", exact: true })
+          .click();
+        await closeVoiceSettings(page);
+        const restored = await receivedAudio(listener, speaker);
+        expect(restored.rms).toBeGreaterThan(initial.rms * 0.7);
+        evidence.push({
+          zeroGain: { before: initial, silent, processed, restored },
+        });
+        bytes = restored.receivedBytes;
+      }
       const verify = async (path: string) => {
         await expect(page).toHaveURL(origin + path);
         if (path.startsWith("/room/")) {

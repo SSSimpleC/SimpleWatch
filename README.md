@@ -53,6 +53,8 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 
 ## 文档
 
+- [一起看：入房、选集、调音与直播收场](docs/ROOM-QUICKSTART.md)
+- [本轮改进与验收范围](docs/gates/SALON-ROOM-20261228.md) · [传输加密评估（未更改协议）](docs/gates/SALON-TRANSPORT-20261228.md)
 - [实施计划](IMPLEMENTATION_PLAN.md)
 - [OpenAPI](docs/openapi.yaml)
 - [部署运行手册](docs/operations/DEPLOYMENT-RUNBOOK.md)
@@ -71,11 +73,15 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 
 ## 当前状态
 
+2026-12-28 04:48（北京时间）发布 `5c82c61`，播放器版本 `b8b157184281`。支持系统画中画、按集号选片和断点续播、贴底语音控制、进房与本机开关麦提示音、分档本地降噪。打开选片只浏览；切离直播或关闭房间会撤销本场发布并清理推流。OBS 仍需在本机停止，避免其自动重连。
+
+只更新 App / Worker。已核对公网三种浏览器的入口版本、资源与鉴权，保留成对回滚。同步、推流、降噪和关房清场数据来自隔离环境，不代替实际 OBS、真机或多地公网的实测。见[验收记录](docs/gates/SALON-ROOM-20261228.md)。
+
+## 之前的里程碑
+
 2026-12-27 15:54（北京时间）上线 [Host 节目切换与 OBS 推流助手](docs/gates/OBS-CONSOLE-20261227.md)，播放器版本 `be34bdf58f49`。Host 顶部固定「选片｜直播」，浏览片库不打断当前节目。进入直播后可按硬件和档位下载无密钥的 OBS 配置包，逐步设置或在本机核对差异。独立 OBS 推流仍需在 OBS 中停止。
 
 2026-12-27 12:16（北京时间）上线 [通话保持和直播防回声](docs/gates/VOICE-RELAY-20261227.md)，播放器版本 `dd1333493b77`。Host 和观众常开麦切窗口不再被应用关掉。同一浏览器按账户保存开关和混音。直播只分享节目的声音：优先在房间选择「共享节目标签页」，或在 OBS 单独采集播放器音频。**OBS 采集整个系统的声音时，通话仍然会被一起录进去。**
-
-## 之前的里程碑
 
 2026-12-27 已上线[新版放映室与直播控制](docs/gates/PRISM-LIVE-20261227.md)，播放器版本 `44f0bae6811d`，只更新 App / Worker。新版修复了连续开房时空席误报满员的问题，提供分端混音与可调自动压低、OBS 设置建议、上行与观众接收监测、同帧时差估计和有限重连。直播不转码。公网静态文件、登录页和鉴权边界已核对。本地五席模拟通话与点播持续 30 分钟通过，真实 OBS、跨设备公网时差、原生单声道麦克风采集与真机通话仍须实测。
 

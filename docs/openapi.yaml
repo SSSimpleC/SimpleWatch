@@ -3430,6 +3430,11 @@ paths:
                     type: string
                     format: uuid
                     pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  seatStamp:
+                    nullable: true
+                    type: string
+                    minLength: 64
+                    maxLength: 64
                   createdAt:
                     type: string
                     format: date-time
@@ -4166,6 +4171,10 @@ paths:
                     type: string
                     format: uuid
                     pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  seatStamp:
+                    type: string
+                    minLength: 64
+                    maxLength: 64
                   csrfToken:
                     type: string
                   serverNow:
@@ -4194,6 +4203,7 @@ paths:
                 required:
                   - snapshot
                   - memberId
+                  - seatStamp
                   - csrfToken
                   - serverNow
                   - account
@@ -4481,6 +4491,8 @@ paths:
                           - label
                           - format
                         additionalProperties: false
+                    inActiveProgram:
+                      type: boolean
                   required:
                     - id
                     - displayName
@@ -4493,6 +4505,7 @@ paths:
                     - audio
                     - createdAt
                     - subtitles
+                    - inActiveProgram
                   additionalProperties: false
   /api/v1/media/{mediaId}:
     get:

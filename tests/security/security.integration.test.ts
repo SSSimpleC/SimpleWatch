@@ -1,9 +1,15 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { join, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { buildApp, type BuiltApp } from "../../apps/api/src/app.js";
+import {
+  LoginAdmission,
+  clientAddress,
+} from "../../apps/api/src/login-admission.js";
 
 const origin = "https://watch.example.test";
 const internalToken = "security-internal-token-at-least-32-bytes";
@@ -28,6 +34,7 @@ beforeEach(async () => {
     internalHookToken: internalToken,
     now: () => currentNow,
     authFailureDelay: () => Promise.resolve(),
+    trustedProxy: () => "192.0.2.9",
   });
   await built.authService.provisionAccounts([
     { username: "Host", role: "host", password: hostPassword },
@@ -41,6 +48,64 @@ afterEach(async () => {
 });
 
 describe("OWASP security regression", () => {
+  it("separates real verification starts without delaying the first by a full window", async () => {
+    const gate = new LoginAdmission((ms) => delay(ms));
+    const begin = performance.now();
+    const starts = await Promise.all(
+      ["a", "b"].map((pair) =>
+        gate.run(
+          pair,
+          () => undefined,
+          () => Promise.resolve(performance.now()),
+        ),
+      ),
+    );
+    expect(starts[0]! - begin).toBeLessThan(900);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(995);
+  });
+  it("admits a bounded FIFO one check per second, releases errors and rechecks spent budgets", async () => {
+    let clock = 0;
+    let spent = false;
+    const starts: number[] = [];
+    const gate = new LoginAdmission(
+      (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      () => clock,
+    );
+    const run = (i: number) =>
+      gate.run(
+        String(i),
+        () => {
+          if (i === 2 && spent) throw new Error("spent");
+        },
+        () => {
+          starts.push(clock);
+          spent = true;
+          return i === 0
+            ? Promise.reject(new Error("failed"))
+            : Promise.resolve(i);
+        },
+      );
+    const pending = [0, 1, 2, 3, 4, 5].map(run);
+    const results = await Promise.allSettled([...pending, run(6), run(0)]);
+    expect(results.map((r) => r.status)).toEqual([
+      "rejected",
+      "fulfilled",
+      "rejected",
+      "fulfilled",
+      "fulfilled",
+      "fulfilled",
+      "rejected",
+      "rejected",
+    ]);
+    expect(starts).toEqual([0, 1000, 2000, 3000, 4000]);
+    await expect(run(0)).rejects.toThrow("failed");
+    const duplicate = run(3);
+    await expect(run(3)).rejects.toMatchObject({ statusCode: 429 });
+    await duplicate;
+  });
   it("A07 uses strong fixed accounts, generic failures and revocable sessions", async () => {
     await expect(
       built.authService.provisionAccounts([
@@ -217,6 +282,77 @@ describe("OWASP security regression", () => {
           .get() as { attempts: number }
       ).attempts,
     ).toBeGreaterThanOrEqual(10);
+  });
+
+  it("separates real sources only behind the designated proxy and cools a targeted account", async () => {
+    const proxy = "192.0.2.9";
+    expect(clientAddress(proxy, "198.51.100.1, 198.51.100.2", proxy)).toBe(
+      proxy,
+    );
+    expect(clientAddress(proxy, "2001:db8::1", proxy)).toBe("2001:db8::1");
+    expect(clientAddress(proxy, "invalid", proxy)).toBe(proxy);
+    const attempt = (i: number) =>
+      built.app.inject({
+        method: "POST",
+        url: "/api/v1/auth/login",
+        remoteAddress: proxy,
+        headers: { origin, "x-forwarded-for": `198.51.100.${i}` },
+        payload: { username: i % 2 ? "Host" : "HOST", password: "wrong" },
+      });
+    for (let i = 1; i <= 8; i++)
+      expect((await attempt(i)).statusCode).toBe(401);
+    currentNow += 29000;
+    expect((await attempt(9)).statusCode).toBe(429);
+    await built.authService.login("Simple", viewerPassword, "198.51.100.9");
+    currentNow += 1000;
+    await built.authService.login("Host", hostPassword, "198.51.100.9");
+    expect((await attempt(10)).statusCode).toBe(401);
+    expect((await attempt(11)).statusCode).toBe(401);
+  });
+
+  it("keeps IP history after success, expires spent windows and ignores cancelled logins", async () => {
+    const service = built.authService;
+    const ip = "192.0.2.100";
+    await expect(
+      service.login("Host", hostPassword, ip, () => true),
+    ).rejects.toMatchObject({ statusCode: 429 });
+    await expect(service.login("Host", "wrong", ip)).rejects.toMatchObject({
+      statusCode: 401,
+    });
+    await service.login("Host", hostPassword, ip);
+    const count = () =>
+      built.database
+        .prepare("SELECT COUNT(*) AS n FROM auth_rate_limits")
+        .get();
+    expect(count()).toEqual({ n: 1 });
+    currentNow += 3600001;
+    await expect(
+      service.login("Simple", "wrong", "192.0.2.101"),
+    ).rejects.toMatchObject({ statusCode: 401 });
+    expect(count()).toEqual({ n: 3 });
+  });
+
+  it("caps oversized and malformed bodies before password verification, separately from session recovery", async () => {
+    const submit = (payload: object) =>
+      built.app.inject({
+        method: "POST",
+        url: "/api/v1/auth/login",
+        headers: { origin },
+        payload,
+      });
+    expect((await submit({ padding: "x".repeat(4096) })).statusCode).toBe(413);
+    for (let i = 1; i < 12; i++)
+      expect((await submit({})).statusCode).toBe(400);
+    const busy = await submit({});
+    expect(busy.statusCode).toBe(429);
+    expect(busy.headers["retry-after"]).toBe("10");
+    expect(
+      (await built.app.inject("/api/v1/auth/session")).statusCode,
+    ).not.toBe(429);
+    currentNow += 10000;
+    expect(
+      (await submit({ username: "Host", password: hostPassword })).statusCode,
+    ).toBe(200);
   });
 
   it("A01/A03 enforces origin, CSRF and host role", async () => {

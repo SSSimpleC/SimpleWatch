@@ -40,6 +40,7 @@ import { openDatabase, type AppDatabase } from "./database.js";
 import { AdminEventHub } from "./admin-event-hub.js";
 import { registerEdgeAdminRoutes } from "./edge-admin-routes.js";
 import { AppError, forbidden } from "./errors.js";
+import { clientAddress, loginBusy } from "./login-admission.js";
 import { registerEdgeAgentRoutes } from "./edge-agent-routes.js";
 import { registerEdgeInternalRoutes } from "./edge-internal-routes.js";
 import { registerMediaRoutes } from "./media-routes.js";
@@ -118,6 +119,7 @@ export interface BuildAppOptions {
   readonly now?: () => number;
   readonly logger?: boolean;
   readonly authFailureDelay?: (milliseconds: number) => Promise<void>;
+  readonly trustedProxy?: () => string | undefined;
   readonly passwordPepper?: string;
 }
 
@@ -208,6 +210,13 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     requestIdHeader: false,
   });
   const publicRateLimiter = new PublicRateLimiter(now);
+  const entryLimiter = new PublicRateLimiter(now);
+  const sourceIp = (request: FastifyRequest) =>
+    clientAddress(
+      request.ip,
+      request.headers["x-forwarded-for"],
+      options.trustedProxy?.(),
+    );
 
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
@@ -241,7 +250,37 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     options: { maxPayload: 64 * 1024 },
   });
 
-  app.addHook("onRequest", (request, _reply, done) => {
+  app.addHook("onRequest", (request, reply, done) => {
+    const route = request.routeOptions.url;
+    const login = route === "/api/v1/auth/login";
+    if (
+      login ||
+      route === "/api/v1/auth/session" ||
+      route === "/*" ||
+      route === "/" ||
+      route === "/index.html"
+    ) {
+      const group = login
+        ? "login"
+        : route === "/api/v1/auth/session"
+          ? "session"
+          : "entry";
+      const source = `${group}:${sourceIp(request)}`;
+      if (
+        !entryLimiter.isAllowed(source, login ? 12 : 240) ||
+        !entryLimiter.isAllowed(group, login ? 48 : 1000)
+      ) {
+        reply.header("Retry-After", "10");
+        done(
+          login
+            ? loginBusy()
+            : new AppError(429, "RATE_LIMITED", "请求过于频繁，请稍后重试"),
+        );
+        return;
+      }
+      entryLimiter.record(group, 10_000);
+      entryLimiter.record(source, 10_000);
+    }
     if (
       ["POST", "PATCH", "PUT", "DELETE"].includes(request.method) &&
       request.url.startsWith("/api/v1/") &&
@@ -262,7 +301,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const roomSession = getAccountCookie(request);
     const credentialKey = roomSession
       ? createHash("sha256").update(roomSession).digest("hex")
-      : request.ip;
+      : sourceIp(request);
     if (
       isCredentialRequest &&
       !publicRateLimiter.isAllowed(`credential:${credentialKey}`, 20)
@@ -351,6 +390,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     hub,
     options.publicOrigin,
     now,
+    sourceIp,
   );
   registerMediaRoutes(
     app,
@@ -534,6 +574,7 @@ function registerUnifiedApiRoutes(
   hub: RoomHub,
   publicOrigin: string,
   now: () => number,
+  sourceIp: (request: FastifyRequest) => string,
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
 
@@ -551,6 +592,7 @@ function registerUnifiedApiRoutes(
   app.post(
     "/api/v1/auth/login",
     {
+      bodyLimit: 4096,
       schema: {
         body: authLoginRequestSchema,
         response: { 200: authSessionResponseSchema },
@@ -560,7 +602,8 @@ function registerUnifiedApiRoutes(
       const result = await authService.login(
         request.body.username,
         request.body.password,
-        request.ip,
+        sourceIp(request),
+        () => reply.raw.destroyed,
       );
       const session = authService.authenticate(result.sessionToken);
       setAccountCookie(reply, result.sessionToken, result.absoluteExpiresAt);

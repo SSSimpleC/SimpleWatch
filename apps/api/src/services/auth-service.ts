@@ -4,6 +4,7 @@ import { v7 as uuidv7 } from "uuid";
 
 import type { AppDatabase } from "../database.js";
 import { AppError, conflict, forbidden, unauthorized } from "../errors.js";
+import { LoginAdmission, loginBusy } from "../login-admission.js";
 import {
   createOpaqueToken,
   createSessionCredential,
@@ -80,6 +81,8 @@ export interface ProvisionedAccount {
 }
 
 export class AuthService {
+  private readonly admission: LoginAdmission;
+  private nextPrune = 0;
   private dummyPasswordHash: Promise<string> | undefined;
   private readonly sleep: (milliseconds: number) => Promise<void>;
 
@@ -93,6 +96,7 @@ export class AuthService {
       sleep ??
       ((milliseconds) =>
         new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.admission = new LoginAdmission(this.sleep);
   }
 
   /** 测试夹具兼容入口；生产部署只允许使用 accounts:provision。 */
@@ -405,9 +409,25 @@ export class AuthService {
     usernameInput: string,
     password: string,
     requestIp: string,
+    disconnected?: () => boolean,
   ): Promise<LoginResult> {
     const usernameFolded = foldUsername(usernameInput);
-    this.requireLoginAllowed(usernameFolded, requestIp);
+    return this.admission.run(
+      `${usernameFolded}|${requestIp}`,
+      () => {
+        if (disconnected?.()) throw loginBusy();
+        this.requireLoginAllowed(usernameFolded, requestIp);
+      },
+      () => this.verifyLogin(usernameFolded, password, requestIp, disconnected),
+    );
+  }
+
+  private async verifyLogin(
+    usernameFolded: string,
+    password: string,
+    requestIp: string,
+    disconnected?: () => boolean,
+  ): Promise<LoginResult> {
     const row = this.database
       .prepare(
         `SELECT id, username, role, password_hash, enabled
@@ -419,11 +439,14 @@ export class AuthService {
       row?.password_hash ?? (await this.getDummyPasswordHash());
     const valid = await verifyPassword(candidateHash, this.pepper(password));
     if (!row || row.enabled !== 1 || !valid) {
-      this.recordLoginFailure(usernameFolded, requestIp);
+      this.database.transaction(() =>
+        this.recordLoginFailure(usernameFolded, requestIp),
+      )();
       await this.sleep(250 + Math.floor(Math.random() * 1751));
       throw unauthorized(GENERIC_LOGIN_ERROR);
     }
 
+    if (disconnected?.()) throw loginBusy();
     this.clearLoginFailures(usernameFolded, requestIp);
     const credential = createSessionCredential();
     const createdAt = this.now();
@@ -622,6 +645,7 @@ export class AuthService {
     const checks = [
       { key: `${username}|${requestIp}`, seconds: 15 * 60, limit: 5 },
       { key: requestIp, seconds: 60 * 60, limit: 20 },
+      { key: `cooldown:${username}`, seconds: 30, limit: 1 },
     ];
     for (const check of checks) {
       const row = this.database
@@ -644,9 +668,19 @@ export class AuthService {
 
   private recordLoginFailure(username: string, requestIp: string): void {
     const timestamp = this.now();
+    if (timestamp >= this.nextPrune) {
+      this.database
+        .prepare(
+          "DELETE FROM auth_rate_limits WHERE window_started_at + window_seconds * 1000 <= ?",
+        )
+        .run(timestamp);
+      this.nextPrune = timestamp + 60_000;
+    }
+    const accountKey = `account:${username}`;
     for (const item of [
       { key: `${username}|${requestIp}`, seconds: 15 * 60 },
       { key: requestIp, seconds: 60 * 60 },
+      { key: accountKey, seconds: 15 * 60 },
     ]) {
       const keyHash = rateKey(item.key);
       this.database
@@ -665,12 +699,28 @@ export class AuthService {
         )
         .run(keyHash, item.seconds, timestamp, timestamp, timestamp, timestamp);
     }
+    // Only a real failed verification starts the cooldown; rejected requests cannot extend it.
+    const hot = this.database
+      .prepare(
+        "SELECT 1 FROM auth_rate_limits WHERE key_hash = ? AND window_seconds = 900 AND attempts >= 8",
+      )
+      .get(rateKey(accountKey));
+    if (hot)
+      this.database
+        .prepare(
+          "INSERT OR REPLACE INTO auth_rate_limits(key_hash, window_seconds, window_started_at, attempts) VALUES (?, 30, ?, 1)",
+        )
+        .run(rateKey(`cooldown:${username}`), timestamp);
   }
 
   private clearLoginFailures(username: string, requestIp: string): void {
     this.database
-      .prepare(`DELETE FROM auth_rate_limits WHERE key_hash IN (?, ?)`)
-      .run(rateKey(`${username}|${requestIp}`), rateKey(requestIp));
+      .prepare(`DELETE FROM auth_rate_limits WHERE key_hash IN (?, ?, ?)`)
+      .run(
+        rateKey(`${username}|${requestIp}`),
+        rateKey(`account:${username}`),
+        rateKey(`cooldown:${username}`),
+      );
   }
 
   private getDummyPasswordHash(): Promise<string> {

@@ -29,8 +29,9 @@ SALON_STUDIO_PAIR = Path("/opt/simplewatch/releases/20261228-prism-6d1f9009c325/
 SALON_SIGNALS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-ed31c6822194/ops/compose.player.json")
 SALON_STATUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-b8b157184281/ops/compose.player.json")
 SALON_RAIL_PAIR = Path("/opt/simplewatch/releases/20261228-prism-1a648cfa36b1/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-6a465601516d/ops/compose.player.json")
-OLD_IMAGE = "sha256:3ddd4780d4817dc41cde7df697990f89108e39c58f80236ac8dd11d52fed9779"
+SALON_LOGOUT_PAIR = Path("/opt/simplewatch/releases/20261228-prism-6a465601516d/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-f4341b5d4189/ops/compose.player.json")
+OLD_IMAGE = "sha256:880f43d6e73ff0841f71a1ee3eb07022ab0d545e0f2d1f4ea947f52ce7b3bbba"
 release = Path(sys.argv[1]).resolve()
 if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261228-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
@@ -129,7 +130,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, PREVIOUS_PAIR]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, PREVIOUS_PAIR]
 compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
 for layer in layers:
     compose.extend(["-f", str(layer)])

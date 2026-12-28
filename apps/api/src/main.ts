@@ -1,9 +1,26 @@
+import { lookup } from "node:dns/promises";
+
 import { parseAppConfig } from "@simplewatch/config";
 
 import { buildApp } from "./app.js";
 
 const config = parseAppConfig(process.env);
+let caddyAddress: string | undefined;
+async function refreshProxy(): Promise<void> {
+  try {
+    const { address } = await lookup("caddy", { family: 4 });
+    caddyAddress = address;
+  } catch {
+    // Fail closed during proxy recreation; never trust an arbitrary caller.
+    caddyAddress = undefined;
+  }
+}
+if (process.env.NODE_ENV === "production") {
+  await refreshProxy();
+  setInterval(() => void refreshProxy(), 30_000).unref();
+}
 const { app } = await buildApp({
+  trustedProxy: () => caddyAddress,
   databasePath: config.databasePath,
   publicOrigin: config.publicOrigin,
   mediaRoot: config.mediaRoot,

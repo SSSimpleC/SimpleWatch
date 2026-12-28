@@ -28,7 +28,7 @@ export function clearLocalSession(queryClient: QueryClient): void {
   releaseSessionMedia();
   void queryClient.cancelQueries().catch(() => undefined);
   queryClient.clear();
-  useSession.getState().clear();
+  useSession.getState().clear(true);
   purgeNonAudioStorage();
 }
 
@@ -75,10 +75,13 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
   const finish = () => {
     assertCurrent();
     clearLocalSession(queryClient);
-    if (typeof BroadcastChannel !== "undefined") {
+    try {
+      if (typeof BroadcastChannel === "undefined") return;
       const channel = new BroadcastChannel(SESSION_CHANNEL);
       channel.postMessage({ type: "logout", version: 1 });
       channel.close();
+    } catch {
+      // Cross-tab messaging is optional; the server already revoked this session.
     }
   };
 

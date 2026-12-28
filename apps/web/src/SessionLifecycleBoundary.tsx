@@ -1,15 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
-import { useNavigate } from "react-router";
 
 import { clearLocalSession, SESSION_CHANNEL } from "./session-lifecycle.js";
 
 export function SessionLifecycleBoundary() {
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
-    const channel = new BroadcastChannel(SESSION_CHANNEL);
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(SESSION_CHANNEL);
+    } catch {
+      return;
+    }
     channel.onmessage = (event: MessageEvent<unknown>) => {
       const value = event.data;
       if (
@@ -22,9 +25,8 @@ export function SessionLifecycleBoundary() {
       )
         return;
       clearLocalSession(queryClient);
-      void navigate("/", { replace: true });
     };
     return () => channel.close();
-  }, [queryClient, navigate]);
+  }, [queryClient]);
   return null;
 }

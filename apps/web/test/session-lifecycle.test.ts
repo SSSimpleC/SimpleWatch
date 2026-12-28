@@ -51,6 +51,27 @@ afterEach(() => {
 });
 
 describe("logout privacy and preference boundary", () => {
+  it("keeps the login form available when the browser blocks logout broadcasts", async () => {
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        constructor() {
+          throw new Error("storage disabled");
+        }
+      },
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
+    );
+    await logoutAccount(new QueryClient());
+    expect(useSession.getState().signedOut).toBe(true);
+    expect(useSession.getState().account).toBeNull();
+    useSession
+      .getState()
+      .setAccount({ id: "b", username: "Guest", role: "viewer" });
+    expect(useSession.getState().signedOut).toBe(false);
+  });
   it("shares repeated clicks and accepts explicit already-revoked sessions", async () => {
     const fetch = vi
       .fn()

@@ -34,7 +34,9 @@ export function HomePage() {
   const [destination, setDestination] = useState<AccountDestination | null>(
     null,
   );
-  const [checking, setChecking] = useState(true);
+  const [checking, setChecking] = useState(
+    () => !useSession.getState().signedOut,
+  );
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -97,6 +99,10 @@ export function HomePage() {
   }
 
   useEffect(() => {
+    if (useSession.getState().signedOut) {
+      document.getElementById("sw-account")?.focus({ preventScroll: true });
+      return;
+    }
     let active = true;
     const generation = currentSessionGeneration();
     const request = openScreenRequest<AccountSession>("/api/v1/auth/session");
@@ -282,8 +288,6 @@ export function HomePage() {
     setMessage("");
     try {
       await logoutAccount(queryClient);
-      setDestination(null);
-      setLobbyState("listening");
     } catch (error) {
       setMessage(
         error instanceof Error
@@ -414,7 +418,7 @@ export function HomePage() {
                 onClick={() => void logout()}
               >
                 <Icon name="logout" size={18} />
-                退出账户
+                {submitting ? "正在退出…" : "退出账户"}
               </button>
             </div>
             {message && <output className="entry-error">{message}</output>}
@@ -617,7 +621,7 @@ function AdmissionHelp({ onClose }: { onClose: () => void }) {
             <p>首次进房默认关麦。此浏览器会记住你手动开关麦克风的选择。</p>
           </section>
         </div>
-        <Link className="button-quiet" to="/diagnostics">
+        <Link className="button-quiet" to="/diagnostics" state="login-help">
           <Icon name="activity" size={19} />
           连接诊断
           <Icon name="chevron-right" size={16} />

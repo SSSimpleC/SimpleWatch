@@ -12,7 +12,13 @@ import {
   useRef,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter, Route, Routes, useLocation } from "react-router";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router";
 
 import {
   RoomContinuityContext,
@@ -99,6 +105,8 @@ function ScenePosition() {
 
 function Screens() {
   const location = useLocation();
+  const signedOut = useSession((state) => state.signedOut);
+  const logoutRevision = useSession((state) => state.logoutRevision);
   const accountId = useSession((state) => state.account?.id);
   const isHost = useSession((state) => state.account?.role === "host");
   const memberId = useSession((state) => state.memberId);
@@ -165,6 +173,14 @@ function Screens() {
           : { location, accountId, memberId },
       );
   }, [accountId, memberId, location]);
+  // A confirmed logout wins over a pinned room, late route transitions and
+  // history navigation. Mount a fresh form, without another session restore.
+  if (
+    signedOut &&
+    (location.pathname !== "/" || location.search || location.hash) &&
+    !(location.pathname === "/diagnostics" && location.state === "login-help")
+  )
+    return <Navigate to="/" replace />;
   const tools = (
     <>
       <Route path="/admin" element={<AdminPage />} />
@@ -189,7 +205,7 @@ function Screens() {
     >
       {(!toolPage || away) && (
         <Routes location={away ? pinned.location : location}>
-          <Route path="/" element={<HomePage />} />
+          <Route path="/" element={<HomePage key={logoutRevision} />} />
           <Route path="/join/:inviteToken" element={<HomePage />} />
           <Route path="/room/:roomId" element={<RoomPage />} />
         </Routes>

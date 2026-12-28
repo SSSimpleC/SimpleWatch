@@ -851,21 +851,6 @@
   border: 0;
   background: transparent;
 }
-.room-shell[data-immersive="true"] .fader-bubble {
-  top: calc(100% + 10px);
-  bottom: auto;
-  transform-origin: center top;
-}
-.room-shell[data-immersive="true"] .fader-bubble::after {
-  bottom: auto;
-  top: -14px;
-}
-.room-shell[data-immersive="true"] .voice-panel__desktop {
-  padding: 6px 9px;
-  background: var(--room-frost);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
-}
 .room-shell:is(.room-compact, [data-immersive="true"]) .voice-panel {
   position: relative;
   z-index: 5;

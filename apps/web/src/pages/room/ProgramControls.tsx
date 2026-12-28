@@ -23,11 +23,13 @@ import "./picture-in-picture.css";
 import "./subtitle-notice.css";
 
 interface ControlsProps {
+  readonly title: string;
+  readonly signalTone: string;
   readonly videoRef: RefObject<HTMLVideoElement | null>;
   readonly live: boolean;
   readonly native: boolean;
   readonly playing: boolean;
-  readonly localPause?: boolean;
+  readonly liveReady: boolean;
   readonly reconnecting?: boolean;
   readonly host: boolean;
   readonly canControl: boolean;
@@ -38,7 +40,6 @@ interface ControlsProps {
   readonly subtitles: MediaItem["subtitles"] | undefined;
   readonly captionSeat: string;
   readonly captionChoice: RefObject<RoomCaptionChoice | undefined>;
-  readonly soundButtonLabel: string;
   readonly restoreSoundOnly: boolean;
   readonly soundUnlocked: boolean;
   readonly canRestore: boolean;
@@ -70,7 +71,6 @@ export function ProgramControls(props: ControlsProps) {
     fullscreen,
     theater,
     soundUnlocked,
-    soundButtonLabel,
     canRestore,
   } = props;
   const [caption, setCaption] = useState({ selected: "", failed: "" });
@@ -80,9 +80,36 @@ export function ProgramControls(props: ControlsProps) {
   const [audioOpen, setAudioOpen] = useState(false);
   const audioRef = useRef<HTMLDivElement>(null);
   const audioToggleRef = useRef<HTMLButtonElement>(null);
-  const soundButton = !soundUnlocked || canRestore;
-  const startMuted = !volume && !soundUnlocked && !canRestore;
-  const unlockLabel = startMuted ? "静音看节目" : soundButtonLabel;
+  const needsGesture = !soundUnlocked || canRestore;
+  const joinViewer = !live && !native && !props.host;
+  const waiting = joinViewer && (!playing || props.reconnecting);
+  const audioOnly = props.restoreSoundOnly;
+  const hostJoin = props.host && playing && needsGesture && !audioOnly;
+  const joinButton = (
+    <button
+      type="button"
+      className="room-join"
+      disabled={waiting || (live && !props.liveReady && !soundUnlocked)}
+      onClick={props.onSound}
+    >
+      <Icon name={audioOnly ? "volume" : "play"} size={17} />
+      {native
+        ? "本机播放"
+        : waiting
+          ? props.reconnecting
+            ? "同步重连中"
+            : "等待主持人"
+          : audioOnly
+            ? "恢复声音"
+            : live
+              ? !props.liveReady && !soundUnlocked
+                ? "等待开播"
+                : "观看直播"
+              : hostJoin
+                ? "本机播放"
+                : "跟随播放"}
+    </button>
+  );
 
   useEffect(() => {
     if (!audioOpen) return;
@@ -206,26 +233,18 @@ export function ProgramControls(props: ControlsProps) {
               <output aria-live="off">{volume}%</output>
             </div>
           </div>
-          {soundButton && (
-            <button
-              type="button"
-              className="room-unlock"
-              aria-label={unlockLabel}
-              title={unlockLabel}
-              onClick={props.onSound}
-            >
-              <Icon name={volume ? "volume" : "volume-off"} size={18} />
-              <span>
-                {canRestore
-                  ? props.restoreSoundOnly
-                    ? "恢复声音"
-                    : "恢复节目"
-                  : startMuted
-                    ? "静音看"
-                    : "启用声音"}
-              </span>
-            </button>
-          )}
+          {!native && props.host && (audioOnly || hostJoin)
+            ? joinButton
+            : (theater || fullscreen) && (
+                <span
+                  className="screen-caption"
+                  data-signal={live ? props.signalTone : undefined}
+                  title={props.title}
+                >
+                  {live ? "LIVE · " : ""}
+                  {props.title}
+                </span>
+              )}
         </div>
         {!live && !native ? (
           <div className="room-control-group room-play-group">
@@ -262,20 +281,17 @@ export function ProgramControls(props: ControlsProps) {
                   <TenSeconds forward />
                 </button>
               </>
+            ) : needsGesture || waiting ? (
+              joinButton
             ) : (
               <span className="room-follows">
-                <Icon name={playing ? "play" : "pause"} size={17} />
-                <span className="sr-only">
-                  {playing ? "播放中，" : "已暂停，"}
-                </span>
-                {props.localPause
-                  ? "本机暂停"
-                  : props.reconnecting
-                    ? "同步重连中"
-                    : "跟随主持人"}
+                <Icon name="play" size={15} />
+                跟随中
               </span>
             )}
           </div>
+        ) : needsGesture ? (
+          <div className="room-control-group room-play-group">{joinButton}</div>
         ) : live ? (
           <button
             type="button"
@@ -291,91 +307,93 @@ export function ProgramControls(props: ControlsProps) {
           <span className="room-native-note">原生对照</span>
         )}
         <div className="room-control-group room-view-tools">
-          {!live && !native && (
-            <label
-              className="room-speed"
-              title={canControl ? "播放速度" : "跟随主持人的速度"}
-            >
-              <select
-                disabled={!canControl || !props.allowRate}
-                aria-label="播放速度"
-                value={props.rate}
-                onChange={(event) => props.onRate(Number(event.target.value))}
+          <div className="room-aux-tools">
+            {!live && !native && (
+              <label
+                className="room-speed"
+                title={canControl ? "播放速度" : "跟随主持人的速度"}
               >
-                {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
-                  <option key={rate} value={rate}>
-                    {rate}×
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {!live && Boolean(subtitles?.length) && (
-            <label
-              className="room-tool room-subtitle"
-              title="字幕"
-              data-active={Boolean(caption.selected)}
-            >
-              <Icon name="subtitles" size={21} />
-              <select
-                aria-label="字幕"
-                ref={subtitleSelect}
-                value={caption.selected}
-                onChange={(event) => {
-                  const id = event.currentTarget.value;
-                  if (
-                    !native &&
-                    subtitles &&
-                    captionSeat &&
-                    subtitleControl.current
-                  )
-                    captionChoice.current = rememberSubtitle(
-                      captionSeat,
-                      subtitles,
-                      id,
-                    );
-                  subtitleControl.current?.select(id);
-                }}
+                <select
+                  disabled={!canControl || !props.allowRate}
+                  aria-label="播放速度"
+                  value={props.rate}
+                  onChange={(event) => props.onRate(Number(event.target.value))}
+                >
+                  {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                    <option key={rate} value={rate}>
+                      {rate}×
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {!live && Boolean(subtitles?.length) && (
+              <label
+                className="room-tool room-subtitle"
+                title="字幕"
+                data-active={Boolean(caption.selected)}
               >
-                <option value="">关闭字幕</option>
-                {subtitles?.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label || item.language}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {caption.failed && (
-            <div className="room-subtitle-notice">
-              <span role="status">字幕加载失败</span>
-              <button
-                type="button"
-                className="room-light-action"
-                onClick={() => {
-                  subtitleControl.current?.select(caption.failed);
-                  subtitleSelect.current?.focus({ preventScroll: true });
-                }}
-              >
-                重试字幕
-              </button>
-              <button
-                type="button"
-                className="room-tool"
-                aria-label="关闭字幕提示"
-                onClick={() => {
-                  subtitleControl.current?.select("");
-                  subtitleSelect.current?.focus({ preventScroll: true });
-                }}
-              >
-                <Icon name="x" size={18} />
-              </button>
-            </div>
-          )}
-          <PictureInPictureButton
-            videoRef={videoRef}
-            soundUnlocked={soundUnlocked}
-          />
+                <Icon name="subtitles" size={21} />
+                <select
+                  aria-label="字幕"
+                  ref={subtitleSelect}
+                  value={caption.selected}
+                  onChange={(event) => {
+                    const id = event.currentTarget.value;
+                    if (
+                      !native &&
+                      subtitles &&
+                      captionSeat &&
+                      subtitleControl.current
+                    )
+                      captionChoice.current = rememberSubtitle(
+                        captionSeat,
+                        subtitles,
+                        id,
+                      );
+                    subtitleControl.current?.select(id);
+                  }}
+                >
+                  <option value="">关闭字幕</option>
+                  {subtitles?.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label || item.language}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {caption.failed && (
+              <div className="room-subtitle-notice">
+                <span role="status">字幕加载失败</span>
+                <button
+                  type="button"
+                  className="room-light-action"
+                  onClick={() => {
+                    subtitleControl.current?.select(caption.failed);
+                    subtitleSelect.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  重试字幕
+                </button>
+                <button
+                  type="button"
+                  className="room-tool"
+                  aria-label="关闭字幕提示"
+                  onClick={() => {
+                    subtitleControl.current?.select("");
+                    subtitleSelect.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <Icon name="x" size={18} />
+                </button>
+              </div>
+            )}
+            <PictureInPictureButton
+              videoRef={videoRef}
+              soundUnlocked={soundUnlocked}
+            />
+          </div>
           <button
             type="button"
             className="room-tool room-web-fullscreen"

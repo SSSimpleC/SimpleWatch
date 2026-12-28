@@ -85,7 +85,14 @@ it("does not let a delayed receipt hide a blocked player", () => {
       },
       10000,
     )[0],
-  ).toMatchObject({ tone: "help", label: "等待点击播放" });
+  ).toMatchObject({ tone: "help", label: "等待跟随播放" });
+  expect(
+    viewerReadiness(
+      { ...snapshot, transport: { ...snapshot.transport, state: "paused" } },
+      { serverNowMs: 10000, reports: [current] },
+      10000,
+    )[0],
+  ).toMatchObject({ tone: "wait", label: "等待开播" });
   expect(read({ state: "buffering" })[0]?.label).toBe("缓冲中");
   expect(read({ state: "error" })[0]?.tone).toBe("help");
 });

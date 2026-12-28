@@ -1,4 +1,49 @@
+import type { LiveStatus } from "./api.js";
+import type { LiveViewerStats } from "./live-stats.js";
 import type { VodPhase } from "./vod-controller.js";
+
+export function liveBadge(
+  source: LiveStatus | undefined,
+  state: LiveStatus["state"] | undefined,
+  issue: boolean,
+  viewer: Pick<
+    LiveViewerStats,
+    "health" | "packetLossPercent" | "freezes"
+  > | null,
+  interrupted: boolean,
+) {
+  if (source?.draining) return { label: "正在切换", tone: "idle" };
+  if (issue) return { label: "检查信号", tone: "poor" };
+  if (state !== "online")
+    return {
+      label:
+        state === "offline"
+          ? "等待推流"
+          : state === "unknown"
+            ? "状态未知"
+            : "正在检查",
+      tone: "idle",
+    };
+  if (interrupted) return { label: "接收中断", tone: "poor" };
+  const upstream = source?.sourceHealth;
+  if (upstream === "poor") return { label: "上行较差", tone: "poor" };
+  if (viewer?.health === "poor") return { label: "接收较差", tone: "poor" };
+  if (upstream === "degraded" || (source?.sourcePacketLossPercent ?? 0) > 0)
+    return { label: "上行波动", tone: "degraded" };
+  if (
+    viewer &&
+    (viewer.health === "degraded" ||
+      (viewer.packetLossPercent ?? 0) > 0 ||
+      (viewer.freezes ?? 0) > 0)
+  )
+    return { label: "接收波动", tone: "degraded" };
+  const healthy =
+    upstream === "good" &&
+    (source?.sourceBitrateMbps ?? 0) > 0 &&
+    source?.sourcePacketLossPercent === 0 &&
+    (!viewer || viewer.health === "good");
+  return { label: "信号在线", tone: healthy ? "good" : "idle" };
+}
 
 export function mediaErrorMessage(
   code: number | null,
@@ -17,7 +62,7 @@ export function mediaErrorMessage(
 export function vodPhaseLabel(phase: VodPhase | undefined): string {
   switch (phase) {
     case "disabled":
-      return "请点击启用节目声音";
+      return "等待播放";
     case "preparing":
       return "正在等待影片信息与同步时刻";
     case "seeking":

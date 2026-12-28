@@ -71,10 +71,9 @@ test("clock-skewed viewers converge after play, seek and a locally ignored seek"
   await joinViewer(early, "Simple", "range-viewer-password-24-chars");
   await joinViewer(late, "FJ233", "range-fj233-password-24-chars");
   for (const page of [host, early, late]) await loadTestMedia(page);
-  for (const page of [host, early, late])
-    await page.getByRole("button", { name: "启用节目声音" }).click();
-
-  await host.getByRole("button", { name: /播放/ }).click();
+  await host.getByRole("button", { name: "▶ 播放", exact: true }).click();
+  for (const page of [early, late])
+    await page.getByRole("button", { name: "跟随播放" }).click();
   await expect
     .poll(() => spreadSeconds([host, early, late]), { timeout: 5_000 })
     .toBeLessThan(1);
@@ -132,9 +131,7 @@ test("live mode automatically reveals stable OBS config and viewer display contr
   ).toBeVisible();
   await expect(viewer.getByRole("button", { name: "屏幕全屏" })).toBeVisible();
   await expect(viewer.getByRole("button", { name: "网页全屏" })).toBeVisible();
-  await expect(
-    viewer.getByRole("button", { name: "重新连接节目" }),
-  ).toBeVisible();
+  await expect(viewer.getByRole("button", { name: "等待开播" })).toBeDisabled();
 
   await hostContext.close();
   await viewerContext.close();

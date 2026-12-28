@@ -15,7 +15,9 @@ type Condition = { label: string; tone: "ready" | "wait" | "help" };
 function classify(report: Report, playing: boolean): Condition {
   switch (report.state) {
     case "user-action-required":
-      return { label: "等待点击播放", tone: "help" };
+      return playing
+        ? { label: "等待跟随播放", tone: "help" }
+        : { label: "等待开播", tone: "wait" };
     case "error":
       return { label: "播放遇到问题", tone: "help" };
     case "reconnecting":

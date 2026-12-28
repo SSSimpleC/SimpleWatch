@@ -132,9 +132,6 @@ test("Host seek, pause, rapid final target and page recovery reach actual presen
         "src",
         `/api/v1/media/${mediaId}/content`,
       );
-      await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
       expect(
         await page
           .locator("video")
@@ -145,10 +142,16 @@ test("Host seek, pause, rapid final target and page recovery reach actual presen
       ).toBe("function");
     }
 
+    await expect(
+      viewer.page.getByRole("button", { name: "等待主持人", exact: true }),
+    ).toBeDisabled();
     // Exercise the user's real Host control. No media src override, mocked route,
     // disabled autoplay policy, direct currentTime assignment or fake seek event.
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     await expect
       .poll(async () => (await latestFrame(viewer.page))?.mediaTime ?? -1)
@@ -217,19 +220,13 @@ test("Host seek, pause, rapid final target and page recovery reach actual presen
       "src",
       `/api/v1/media/${mediaId}/content`,
     );
-    const enable = viewer.page.getByRole("button", {
-      name: "启用节目声音",
-      exact: true,
-    });
-    if (await enable.isVisible()) await enable.click();
-    await viewer.page.bringToFront();
-    await expect
-      .poll(async () =>
-        Math.abs(((await latestFrame(viewer.page))?.mediaTime ?? -100) - 42),
-      )
-      .toBeLessThan(0.3);
+    await expect(
+      viewer.page.getByRole("button", { name: "等待主持人", exact: true }),
+    ).toBeDisabled();
+    await expect(
+      viewer.page.getByRole("slider", { name: "播放进度" }),
+    ).toHaveValue("42");
     await expect(viewer.page.locator("video")).toHaveJSProperty("paused", true);
-    await expect(viewer.page.locator("video")).toHaveJSProperty("muted", false);
     await expect(
       viewer.page.getByText("同步未完成，请重试", { exact: true }),
     ).not.toBeVisible();
@@ -239,6 +236,10 @@ test("Host seek, pause, rapid final target and page recovery reach actual presen
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
       .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
+      .click();
+    await expect(viewer.page.locator("video")).toHaveJSProperty("muted", false);
     await expect
       .poll(async () => (await latestFrame(viewer.page))?.mediaTime ?? -1)
       .toBeGreaterThan(42.3);
@@ -305,13 +306,10 @@ test("page-local comparisons preserve authenticated media and can return to norm
       "native",
     );
     await host.page
-      .getByRole("button", { name: "启用节目声音", exact: true })
-      .click();
-    await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
       .click();
     await viewer.page
-      .getByRole("button", { name: "启用节目声音", exact: true })
+      .getByRole("button", { name: "本机播放", exact: true })
       .click();
     await expect
       .poll(async () => (await latestFrame(viewer.page))?.mediaTime ?? -1)
@@ -346,7 +344,7 @@ test("page-local comparisons preserve authenticated media and can return to norm
       false,
     );
     await viewer.page
-      .getByRole("button", { name: "启用节目声音", exact: true })
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     await seekWithKeyboard(host.page, 10);
     await expect
@@ -436,12 +434,12 @@ test("in-room reports and update notices preserve continuous playback and exact 
         "src",
         `/api/v1/media/${mediaId}/content`,
       );
-      await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
     }
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     // A historical first frame is not evidence that presentation is still
     // advancing when we copy the report. Establish a fresh steady-state frame
@@ -719,18 +717,13 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
         "src",
         `/api/v1/media/${mediaId}/content`,
       );
-      await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
     }
     await seekWithKeyboard(host.page, 5);
-    await expect
-      .poll(async () =>
-        Math.abs(((await latestFrame(viewer.page))?.mediaTime ?? -100) - 5),
-      )
-      .toBeLessThan(0.15);
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     // Exclude initial decoding and the explicit test seek. Once this window
     // starts, no command, media assignment or recovery action is injected.
@@ -760,8 +753,12 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
     const observation = await viewer.page.evaluate(async () => {
       const video = document.querySelector("video");
       if (!video) throw new Error("Missing video in mobile steady-state gate");
+      // Use the same origin for frames, events and samples. WebKit can
+      // rebase timeOrigin on a wall-clock correction during this window.
+      const originMs = (window as unknown as { __playerGateOrigin: number })
+        .__playerGateOrigin;
       const beganMonotonicMs = performance.now();
-      const beganAtMs = performance.timeOrigin + beganMonotonicMs;
+      const beganAtMs = originMs + beganMonotonicMs;
       const deadlineMs = beganMonotonicMs + 35_000;
       const samples: Array<{
         observedAtMs: number;
@@ -783,7 +780,7 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
             bufferedAheadSec = video.buffered.end(i) - video.currentTime;
         }
         samples.push({
-          observedAtMs: performance.timeOrigin + performance.now(),
+          observedAtMs: originMs + performance.now(),
           currentTime: video.currentTime,
           playbackRate: video.playbackRate,
           paused: video.paused,
@@ -814,7 +811,7 @@ test("mobile WebKit keeps a continuous 35-second playback window stable", async 
           Math.ceil(deadlineMs - performance.now()) + 1,
         );
       });
-      const endedAtMs = performance.timeOrigin + performance.now();
+      const endedAtMs = originMs + performance.now();
       const observed = window as unknown as {
         __playerGateFrames?: PresentedFrame[];
         __playerGateMediaEvents?: MediaEventObservation[];
@@ -1095,11 +1092,10 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
         "data-media-id",
         mediaId,
       );
-      await client.page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
     }
-    await expect(viewer.page.locator(".room-follows")).toBeVisible();
+    await expect(
+      viewer.page.getByRole("button", { name: "等待主持人", exact: true }),
+    ).toBeDisabled();
     await expect(
       viewer.page.getByRole("button", { name: /▶ 播放|Ⅱ 暂停|−10s|\\+10s/ }),
     ).toHaveCount(0);
@@ -1108,6 +1104,9 @@ test("blocked tab storage, interrupted live status and recovery keep each user i
     ).toBeDisabled();
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     for (const client of clients)
       await expect
@@ -1431,6 +1430,58 @@ test.describe("room media recovery", () => {
     }
   }
 
+  test("immersive dock stays at the bottom, hides on pause and keeps joined seats following", async ({
+    browser,
+  }) => {
+    await withRoom(browser, async (host, viewer) => {
+      await host.getByLabel("选择点播影片").selectOption(mediaId);
+      const wait = viewer.getByRole("button", { name: "等待主持人" });
+      await expect(wait).toBeDisabled();
+      await host.getByRole("button", { name: "▶ 播放" }).click();
+      await viewer.getByRole("button", { name: "跟随播放" }).click();
+      const video = viewer.locator(".room-picture video");
+      await expect(video).toHaveJSProperty("paused", false);
+      await viewer.setViewportSize({ width: 820, height: 390 });
+      for (const [page, mode] of [
+        [host, "网页全屏"],
+        [viewer, "屏幕全屏"],
+      ] as const) {
+        await page.getByRole("button", { name: mode, exact: true }).click();
+        await expect(page.locator(".room-shell")).toHaveAttribute(
+          "data-immersive",
+          "true",
+        );
+        await expect(page.locator(".room-header")).toBeHidden();
+        await expect(page.locator(".screen-meta")).toBeHidden();
+        const bar = await page.locator(".room-transport").boundingBox();
+        const voice = await page.locator(".audience-panel").boundingBox();
+        if (!bar || !voice) throw new Error("Missing immersive dock");
+        expect(bar.height).toBeLessThanOrEqual(page === host ? 88 : 76);
+        expect(voice.y).toBeGreaterThanOrEqual(bar.y);
+        expect(voice.y + voice.height).toBeLessThanOrEqual(bar.y + bar.height);
+      }
+      await host.mouse.move(200, 100);
+      await host.getByRole("button", { name: "Ⅱ 暂停" }).click();
+      await expect(wait).toBeDisabled();
+      await expect(video).toHaveJSProperty("paused", true);
+      const shell = viewer.locator(".room-shell");
+      await expect(shell).toHaveAttribute("data-controls", "hidden", {
+        timeout: 3400,
+      });
+      await viewer.mouse.move(210, 110);
+      await viewer.getByRole("button", { name: "展开同场观众" }).click();
+      await viewer.getByRole("button", { name: "调节 Host 收听音量" }).click();
+      await viewer.waitForTimeout(1850);
+      await expect(shell).not.toHaveAttribute("data-controls", "hidden");
+      await expect(viewer.locator(".seat-mixer")).toBeInViewport();
+      await viewer.getByRole("button", { name: "收起同场观众" }).click();
+      await host.mouse.move(240, 110);
+      await host.getByRole("button", { name: "▶ 播放" }).click();
+      await expect(video).toHaveJSProperty("paused", false);
+      await expect(viewer.locator(".room-follows")).toBeVisible();
+    });
+  });
+
   test("4010 stops both playing videos without a DELETE acknowledgement", async ({
     browser,
   }) => {
@@ -1442,9 +1493,6 @@ test.describe("room media recovery", () => {
           "data-media-id",
           mediaId,
         );
-        await page
-          .getByRole("button", { name: "启用节目声音", exact: true })
-          .click();
         // Retain the actual element: removing a video from the DOM isn't a pause assertion.
         videos.push(
           await page
@@ -1453,6 +1501,7 @@ test.describe("room media recovery", () => {
         );
       }
       await host.getByRole("button", { name: "▶ 播放", exact: true }).click();
+      await viewer.getByRole("button", { name: "跟随播放" }).click();
       for (const video of videos)
         await expect
           .poll(() => video.evaluate((v) => !v.paused && v.currentTime > 0.2))
@@ -1556,7 +1605,7 @@ test.describe("room media recovery", () => {
       await expect(address).toContainText("/sample/after");
       expect(reads).toBe(3);
       expect(rotations).toBe(1);
-      await expect(viewer.getByText("直播已开始，启用声音加入")).toBeVisible();
+      await expect(viewer.getByText("直播已开始")).toBeVisible();
       expect(aborted).toBe(true);
     });
   });
@@ -1616,16 +1665,14 @@ test.describe("room media recovery", () => {
           return route.fulfill({ status: 403, json: {} });
         });
         await host.getByRole("button", { name: "切换直播" }).click();
-        await expect(
-          viewer.getByText("直播已开始，启用声音加入"),
-        ).toBeVisible();
+        await expect(viewer.getByText("直播已开始")).toBeVisible();
         await viewer
-          .getByRole("button", { name: "启用节目声音", exact: true })
+          .getByRole("button", { name: "观看直播", exact: true })
           .click();
         try {
           await expect.poll(() => checks).toBe(1);
-          await viewer.getByRole("button", { name: "重新连接节目" }).click();
-          await viewer.getByRole("button", { name: "点击恢复节目" }).click();
+          await expect(viewer.locator(".room-transport")).toBeVisible();
+          await viewer.getByRole("button", { name: "观看直播" }).click();
           // Longer than the 900ms retry delay, shorter than a fresh status poll.
           await viewer.waitForTimeout(1150);
           expect(attempts).toBe(1);
@@ -1684,11 +1731,9 @@ test.describe("room media recovery", () => {
           await route.fulfill({ status, json: {} });
         });
         await host.getByRole("button", { name: "切换直播" }).click();
-        await expect(
-          viewer.getByText("直播已开始，启用声音加入"),
-        ).toBeVisible();
+        await expect(viewer.getByText("直播已开始")).toBeVisible();
         await viewer
-          .getByRole("button", { name: "启用节目声音", exact: true })
+          .getByRole("button", { name: "观看直播", exact: true })
           .click();
         if (stall) {
           await expect
@@ -1698,7 +1743,7 @@ test.describe("room media recovery", () => {
         const denied = viewer.getByText(/直播访问权限已失效/);
         await expect(denied).toBeVisible();
         expect(attempts).toBe(stall ? 2 : 1);
-        await viewer.getByRole("button", { name: "点击恢复节目" }).click();
+        await viewer.getByRole("button", { name: "观看直播" }).click();
         await expect.poll(() => attempts).toBe(stall ? 3 : 2);
         await expect(denied).toBeVisible();
       });
@@ -1906,7 +1951,9 @@ async function createClient(
       paused: boolean;
     }> = [];
     const events: MediaEventObservation[] = [];
+    const originMs = performance.timeOrigin;
     Object.assign(window, {
+      __playerGateOrigin: originMs,
       __playerGateFrames: frames,
       __playerGateMediaEvents: events,
     });
@@ -1930,7 +1977,7 @@ async function createClient(
           video.addEventListener(event, () => {
             events.push({
               event,
-              observedAtMs: performance.timeOrigin + performance.now(),
+              observedAtMs: originMs + performance.now(),
               mediaTime: video.currentTime,
               playbackRate: video.playbackRate,
             });
@@ -1941,9 +1988,8 @@ async function createClient(
           frames.push({
             mediaTime: metadata.mediaTime,
             presentedFrames: metadata.presentedFrames,
-            observedAtMs: performance.timeOrigin + now,
-            expectedDisplayAtMs:
-              performance.timeOrigin + metadata.expectedDisplayTime,
+            observedAtMs: originMs + now,
+            expectedDisplayAtMs: originMs + metadata.expectedDisplayTime,
             paused: video.paused,
           });
           if (frames.length > 2000) frames.splice(0, frames.length - 2000);

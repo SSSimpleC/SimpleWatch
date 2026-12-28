@@ -172,7 +172,7 @@ test("public server supports upload, room admission and two-party voice", async 
     await expect(member.getByRole("button", { name: /播放|暂停/ })).toHaveCount(
       0,
     );
-    await member.getByRole("button", { name: "启用节目声音" }).click();
+    await member.getByRole("button", { name: "观看直播" }).click();
     await expect
       .poll(
         () =>

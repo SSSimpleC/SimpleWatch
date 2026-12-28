@@ -53,11 +53,12 @@ import { LiveFrameClock } from "../live-frame-clock.js";
 import { RoomCommandQueue } from "../room-command-queue.js";
 import {
   MonotonicServerClock,
+  targetAt,
   VodPlaybackController,
   type VodStatus,
   type VodMediaEvent,
 } from "../vod-controller.js";
-import { mediaErrorMessage, vodPhaseLabel } from "../player-ui.js";
+import { liveBadge, mediaErrorMessage, vodPhaseLabel } from "../player-ui.js";
 import { PLAYER_BUILD, usePlayerBuild } from "../player-build.js";
 import {
   browserReportStorage,
@@ -121,6 +122,7 @@ import "./room/screening-room.css";
 import { SourceSwitch, FilmPicker } from "./room/SourceSwitch.js";
 import "./room/host-switch.css";
 import "./room/side-stage.css";
+import "./room/immersive.css";
 import { currentSessionGeneration } from "../session-generation.js";
 import {
   buildPlaybackProgress,
@@ -629,8 +631,22 @@ export function RoomPage() {
   latestLiveSource.current = liveReading;
   const durationSec =
     snapshot?.media?.durationSec ?? (media.data?.durationMs ?? 0) / 1000;
+  // Until the viewer joins there is no local playhead to report. Show the
+  // room position without seeking, playing, or claiming a local SYNC sample.
+  const roomPosition =
+    !isHost &&
+    !programEnabled &&
+    snapshot?.mode === "vod" &&
+    snapshot.transport &&
+    playbackComparison !== "native"
+      ? targetAt(
+          snapshot.transport,
+          serverClockRef.current.serverNowMs(),
+          durationSec,
+        )
+      : playheadSec;
   const displayedPositionSec = clamp(
-    seekDraftSec ?? pendingSeekSec ?? playheadSec,
+    seekDraftSec ?? pendingSeekSec ?? roomPosition,
     0,
     durationSec,
   );
@@ -686,36 +702,29 @@ export function RoomPage() {
   }, [isLive, isHost, picking, away]);
   const canWatch = isVod || (isLive && !isHost);
   const chromeCanHide =
-    programEnabled &&
     !hearingSuspended &&
     !syncFailed &&
     !programBlocked &&
-    !viewerPaused &&
     !error &&
     liveNotice !== stalledNotice &&
     !closingRoom &&
     !reclaimingSync &&
     playbackComparison !== "native" &&
-    vodStatus?.phase !== "autoplay-blocked";
+    !departurePrompt;
   const screen = useScreenChrome({
     roomId,
     screenRef,
     active: joined && canWatch && !away && !picking,
+    paused: isVod
+      ? snapshot?.transport?.state === "paused" || viewerPaused
+      : liveProgramState === "paused",
     autoHide:
       chromeCanHide &&
       (isVod
-        ? snapshot?.transport?.state === "playing"
-        : liveProgramState === "playing"),
-    manualHide:
-      chromeCanHide &&
-      isVod &&
-      snapshot?.transport?.state === "paused" &&
-      !departurePrompt &&
-      durationSec > 0 &&
-      playheadSec < durationSec - 0.01 &&
-      !pendingCommandCount &&
-      pendingSeekSec === null &&
-      seekDraftSec === null,
+        ? snapshot?.transport?.state === "paused" ||
+          viewerPaused ||
+          (programEnabled && vodStatus?.phase !== "autoplay-blocked")
+        : liveProgramState === "playing" || liveProgramState === "paused"),
     canControl: hostControlsReady && isVod,
     keyToTalk: preferences.pushToTalk,
     onTogglePlayback: () => void toggleVodPlayback(),
@@ -1525,7 +1534,7 @@ export function RoomPage() {
         setLiveNotice(
           liveRetryBlockedRef.current === "permission"
             ? "直播访问权限已失效，请返回门厅确认当前设备席位"
-            : "信号已恢复，请点击恢复节目重新连接",
+            : "信号已恢复，请点击「观看直播」",
         );
       }
       return;
@@ -2548,7 +2557,7 @@ export function RoomPage() {
               setLiveNotice(
                 reason instanceof Error && reason.name === "NotSupportedError"
                   ? "当前设备无法播放直播编码；服务器不会转码"
-                  : "浏览器未开始播放，请点击“恢复节目”",
+                  : "浏览器未开始播放，请点击「观看直播」",
               );
             });
         },
@@ -2594,7 +2603,7 @@ export function RoomPage() {
         liveRetryBlockedRef.current = "refresh";
         liveStateRef.current = "error";
         setLiveProgramState("error");
-        setLiveNotice("登录状态再次更新，请点「重新连接」恢复直播。");
+        setLiveNotice("登录状态已更新，请点击「观看直播」");
       } else if (
         generation === liveReaderGenerationRef.current &&
         readerError instanceof ApiError &&
@@ -2776,9 +2785,7 @@ export function RoomPage() {
       )
     ) {
       scheduleLiveRetry(
-        disconnected
-          ? "直播连接持续中断，正在恢复节目"
-          : "持续收包但画面没有推进，正在恢复节目",
+        disconnected ? "直播连接中断，正在重连" : "直播画面停顿，正在重连",
         true,
         disconnected ? 0 : 300,
       );
@@ -2943,7 +2950,7 @@ export function RoomPage() {
           }
         } catch {
           if (generation === liveReaderGenerationRef.current)
-            setError("请允许浏览器播放节目声音后再次点击恢复");
+            setError("请允许浏览器播放音视频，再点击「观看直播」");
         }
         return;
       }
@@ -3569,7 +3576,7 @@ export function RoomPage() {
   const playing = snapshot?.transport?.state === "playing";
   const canRestore =
     viewerPaused ||
-    (programEnabled && programBlocked) ||
+    (programEnabled && programBlocked && preferences.programVolume > 0) ||
     (vodStatus?.phase === "autoplay-blocked" && isVod) ||
     (isLive && (liveProgramState === "error" || liveProgramState === "paused"));
   const restoreSoundOnly =
@@ -3588,20 +3595,13 @@ export function RoomPage() {
     programOutput.unlock();
     if (videoRef.current) applyProgramMix(videoRef.current);
   }
-  const soundButtonLabel =
-    isVod && viewerPaused
-      ? "继续跟随主持人"
-      : viewerPaused
-        ? "点击恢复节目"
-        : !programEnabled
-          ? "启用节目声音"
-          : restoreSoundOnly
-            ? "恢复节目声音"
-            : canRestore
-              ? "点击恢复节目"
-              : isLive && liveProgramState === "connecting"
-                ? "节目连接中…"
-                : "节目声音已启用";
+  const signalBadge = liveBadge(
+    liveReading,
+    liveState,
+    Boolean(liveIssue),
+    liveProgramState === "playing" && !isHost ? liveStats : null,
+    !isHost && (liveNotice === stalledNotice || liveProgramState === "error"),
+  );
   const returnState = { returnTo: "/room/" + roomId };
   const retainCall = (event: React.MouseEvent) => {
     if (
@@ -3858,7 +3858,7 @@ export function RoomPage() {
                 : "同步在线"
               : "正在重连"}
           </span>
-          {switcher}
+          {!immersive && switcher}
           <nav className="room-links" aria-label="放映室操作">
             {isHost && <StudioReturn onReturn={retainCall} />}
             <Link
@@ -4034,9 +4034,9 @@ export function RoomPage() {
                                     : liveState === "offline"
                                       ? "等待直播信号"
                                       : viewerPaused
-                                        ? "本机暂停，点击恢复节目"
+                                        ? "本机已暂停"
                                         : !programEnabled
-                                          ? "直播已开始，启用声音加入"
+                                          ? "直播已开始"
                                           : liveProgramState === "error"
                                             ? "直播连接中断"
                                             : "正在连接直播"}
@@ -4226,9 +4226,11 @@ export function RoomPage() {
                   videoRef={videoRef}
                   live={isLive}
                   native={native}
-                  playing={playing && !viewerPaused}
-                  reconnecting={reclaimingSync}
-                  localPause={viewerPaused && isVod}
+                  title={isLive ? signalBadge.label : (mediaTitle ?? "")}
+                  signalTone={signalBadge.tone}
+                  playing={playing}
+                  reconnecting={!connected || reclaimingSync || closingRoom}
+                  liveReady={liveState === "online" && !liveReading?.draining}
                   host={isHost}
                   canControl={hostControlsReady}
                   pending={pendingCommandCount > 0}
@@ -4242,7 +4244,6 @@ export function RoomPage() {
                       ? `${roomId}:${account.id}:${memberId}`
                       : ""
                   }
-                  soundButtonLabel={soundButtonLabel}
                   restoreSoundOnly={restoreSoundOnly}
                   soundUnlocked={programEnabled}
                   canRestore={canRestore}
@@ -4390,9 +4391,13 @@ export function RoomPage() {
             </div>
             <div className="screen-meta" data-idle={!isVod && !isLive}>
               <div className="room-title">
-                <span className="room-source-type" data-live={isLive}>
+                <span
+                  className="room-source-type"
+                  data-live={isLive}
+                  data-signal={isLive ? signalBadge.tone : undefined}
+                >
                   {isLive
-                    ? `LIVE / ${liveIssue ? "检查信号" : liveLabel(liveState)}`
+                    ? `LIVE / ${signalBadge.label}`
                     : isVod
                       ? "点播"
                       : "准备放映"}
@@ -4407,16 +4412,20 @@ export function RoomPage() {
                       ? "同步重连中"
                       : native
                         ? "原生对照 / 不参与同步"
-                        : viewerPaused && !isHost
-                          ? "本机暂停 · 恢复后跟随主持人"
-                          : !programEnabled &&
-                              preferences.programVolume === 0 &&
-                              vodStatus?.phase === "disabled"
-                            ? "节目已静音"
-                            : vodPhaseLabel(vodStatus?.phase)}
+                        : !programEnabled ||
+                            vodStatus?.phase === "autoplay-blocked"
+                          ? !playing
+                            ? "已暂停"
+                            : isHost
+                              ? "本机待播放"
+                              : "等待加入"
+                          : vodPhaseLabel(vodStatus?.phase)}
                   </span>
                   <span>
-                    {native || reclaimingSync || (viewerPaused && !isHost)
+                    {native ||
+                    reclaimingSync ||
+                    !programEnabled ||
+                    (viewerPaused && !isHost)
                       ? ""
                       : `SYNC ${syncDeltaMs === null ? "—" : `${syncDeltaMs} ms`} · `}
                     RTT{" "}
@@ -4673,7 +4682,7 @@ export function RoomPage() {
                     onClick={() => void enableProgramSound()}
                   >
                     <Icon name="volume" size={18} />
-                    重新启用节目声音
+                    重试音频输出
                   </button>
                 )}
                 {reportCopyState && <p role="status">{reportCopyState}</p>}
@@ -4709,7 +4718,7 @@ export function RoomPage() {
                         </option>
                       </select>
                     </label>
-                    <p>切换后请手动启用声音或播放；刷新后恢复正常同步。</p>
+                    <p>切换后请点击播放；刷新后恢复正常同步。</p>
                     {playbackComparison === "host-only" && (
                       <p role="status">
                         固定1×对照已启用：只做初次对齐和主持人明确跳转，不自动纠偏。请主持人保持
@@ -4953,16 +4962,6 @@ function round(value: number, digits: number): number {
   if (!Number.isFinite(value)) return 0;
   const scale = 10 ** digits;
   return Math.round(value * scale) / scale;
-}
-
-function liveLabel(state: LiveStatus["state"] | undefined): string {
-  return state === "online"
-    ? "信号在线"
-    : state === "offline"
-      ? "等待推流"
-      : state === "unknown"
-        ? "状态未知"
-        : "正在检查";
 }
 
 function viewerHealthLabel(

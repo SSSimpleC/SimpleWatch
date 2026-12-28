@@ -1,6 +1,57 @@
 import { describe, expect, it } from "vitest";
 
-import { mediaErrorMessage, vodPhaseLabel } from "../src/player-ui.js";
+import {
+  liveBadge,
+  mediaErrorMessage,
+  vodPhaseLabel,
+} from "../src/player-ui.js";
+
+it("distinguishes a present source from measured health and local playback failures", () => {
+  const online = {
+    state: "online",
+    hasVideo: true,
+    hasAudio: true,
+    audioTrackCount: 1,
+    videoTrackCount: 1,
+    checkedAt: "",
+    sourceHealth: "good",
+    sourceBitrateMbps: 5,
+    sourcePacketLossPercent: 0,
+  } as const;
+  expect(liveBadge(online, "online", false, null, false).tone).toBe("good");
+  expect(
+    liveBadge(
+      { ...online, sourcePacketLossPercent: 0.25 },
+      "online",
+      false,
+      null,
+      false,
+    ).tone,
+  ).toBe("degraded");
+  expect(
+    liveBadge(
+      { ...online, sourceHealth: "unknown" },
+      "online",
+      false,
+      null,
+      false,
+    ).tone,
+  ).toBe("idle");
+  expect(liveBadge(online, "unknown", false, null, false).tone).toBe("idle");
+  expect(
+    liveBadge(
+      online,
+      "online",
+      false,
+      { health: "poor", packetLossPercent: 0, freezes: 2 },
+      false,
+    ).tone,
+  ).toBe("poor");
+  expect(liveBadge(online, "online", false, null, true).tone).toBe("poor");
+  expect(
+    liveBadge({ ...online, draining: true }, "online", false, null, false).tone,
+  ).toBe("idle");
+});
 import {
   allowsVodControl,
   DiagnosticsWriteGate,

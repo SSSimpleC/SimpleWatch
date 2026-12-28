@@ -379,11 +379,10 @@ export function VoicePanel(props: VoicePanelProps) {
           // Opening a member's mixer is deliberate; passing over a voice
           // button en route to the slider must not open a second mixer.
           if (
-            window.matchMedia("(width > 960px)").matches &&
             event.currentTarget
-              .closest(".company-strip")
+              .closest(".audience-panel")
               ?.querySelector(
-                ".seat-mixer, .viewer-readiness[open], .seat-dock-content",
+                ".company-strip .seat-mixer, .viewer-readiness[open], .seat-dock-content",
               )
           )
             return;

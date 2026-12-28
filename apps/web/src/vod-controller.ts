@@ -1001,7 +1001,7 @@ export class VodPlaybackController {
   }
 }
 
-function targetAt(
+export function targetAt(
   anchor: TransportAnchor,
   serverMs: number,
   duration: number,

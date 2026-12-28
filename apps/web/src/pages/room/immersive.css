@@ -1,0 +1,400 @@
+/* One optical strip, two siblings: changing screen mode never reparents
+   the movie, a live stream, a voice control, or a focused seek input. */
+.room-shell[data-immersive="true"] {
+  --edge-x: max(10px, env(safe-area-inset-left), env(safe-area-inset-right));
+  --deck-bottom: max(10px, env(safe-area-inset-bottom));
+  --deck-width: min(1180px, calc(100% - 2 * var(--edge-x)));
+  --deck-end: calc((100% - var(--deck-width)) / 2);
+  --seat-space: 198px;
+  --popover-lift: 42px;
+}
+.room-shell[data-immersive="true"]:has(.room-transport[data-native="true"]) {
+  --deck-bottom: calc(62px + env(safe-area-inset-bottom));
+}
+.room-shell[data-immersive="true"][data-host] :is(.screen-meta, .room-header) {
+  display: none;
+}
+.room-shell[data-immersive="true"] .room-player .room-transport {
+  position: absolute;
+  z-index: 3;
+  bottom: var(--deck-bottom);
+  left: var(--deck-end);
+  width: var(--deck-width);
+  container: deck / inline-size;
+  padding: 4px 10px;
+  border: 1px solid #e4f3ff33;
+  border-radius: 22px;
+  background: linear-gradient(135deg, #213243db, #0b1420e6);
+  box-shadow:
+    inset 0 1px #ffffff0d,
+    0 6px 20px #0003;
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+.room-shell[data-immersive="true"] .room-player .room-controls-row {
+  display: grid;
+  grid-template-columns: minmax(46px, 1fr) auto minmax(max-content, 1fr);
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-control-group {
+  order: 0;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-audio-zone {
+  min-width: 0;
+  gap: 4px;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-view-tools {
+  margin-left: auto;
+  padding-right: var(--seat-space);
+}
+.screen-caption {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-inline: 6px;
+  color: #eaf2f8;
+  font-size: 14px;
+  font-weight: 560;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-play-group,
+.room-shell[data-immersive="true"] .room-controls-row .room-reconnect {
+  order: 0;
+  margin-inline: auto;
+  flex-shrink: 0;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-reconnect {
+  padding: 0 10px;
+  font-size: 14px;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-toggle {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+}
+.room-shell[data-immersive="true"] .room-controls-row .room-join {
+  padding: 0 11px;
+  font-size: 14px;
+  min-height: 38px;
+}
+.room-shell[data-immersive="true"] .room-player .playback-scrubber {
+  font:
+    500 13px/1.15 ui-monospace,
+    monospace;
+  gap: 10px;
+  padding: 0 8px;
+  margin: 0;
+}
+.room-shell[data-immersive="true"][data-host="true"] .playback-scrubber {
+  margin-top: -4px;
+}
+.room-shell[data-immersive="true"][data-host="true"] .playback-scrubber input {
+  --rail: 4px;
+  --thumb: 13px;
+  height: 32px;
+  min-height: 32px;
+}
+.room-shell[data-immersive="true"][data-host="false"]
+  .playback-scrubber
+  input:disabled {
+  height: 18px;
+  --rail: 2px;
+}
+/* Keep the volume available in a popover at every deck width. */
+.room-shell[data-immersive="true"] .room-volume > .room-volume-trigger,
+.room-shell[data-immersive="true"]
+  .room-volume:not([data-expanded="true"])
+  .room-volume-popover {
+  display: none;
+}
+.room-shell[data-immersive="true"]
+  .room-volume
+  :is(.room-volume-toggle, .room-volume-popover > .room-tool) {
+  display: flex;
+}
+.room-shell[data-immersive="true"] .room-volume .room-volume-popover {
+  position: absolute;
+  display: flex;
+  left: 0;
+  translate: none;
+  bottom: calc(100% + 38px);
+  width: min(248px, calc(100vw - 2 * var(--edge-x) - 28px));
+  padding: 6px;
+  background: var(--room-frost);
+  border: 1px solid var(--room-rim);
+  border-radius: 20px;
+  backdrop-filter: blur(20px);
+}
+.room-shell[data-immersive="true"] .room-volume-popover > input {
+  flex: 1;
+}
+.room-shell[data-immersive="true"] .room-volume-popover output {
+  display: block;
+}
+.room-shell[data-immersive="true"] .screen-layout .audience-panel {
+  position: absolute;
+  display: flex;
+  flex-flow: row nowrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 2px;
+  inset: auto calc(var(--deck-end) + 9px) calc(var(--deck-bottom) + 5px) auto;
+  height: 44px;
+  width: var(--seat-space);
+  max-height: none;
+  padding: 0;
+  z-index: 4;
+  margin: 0;
+  border: none;
+  box-shadow: none;
+  background: none;
+  overflow: visible;
+}
+.room-shell[data-immersive="true"] .audience-panel > .voice-panel {
+  flex: none;
+  width: auto;
+}
+.room-shell[data-immersive="true"] .audience-panel .voice-panel__desktop {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  border: 0;
+  background: none;
+  padding: 0;
+  box-shadow: none;
+  container-type: normal;
+}
+.room-shell[data-immersive="true"] .dock-main {
+  gap: 0;
+}
+.room-shell[data-immersive="true"]
+  :is(.dock-person, .dock-messages, .voice-panel__ptt span) {
+  display: none;
+}
+.room-shell[data-immersive="true"]
+  .voice-panel__desktop:has(.dock-messages:not(:empty))
+  .dock-more::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--room-warn);
+  transform: translate(9px, -8px);
+}
+.room-shell[data-immersive="true"] .voice-panel__ptt {
+  position: absolute;
+  bottom: calc(100% + var(--popover-lift));
+  right: 0;
+  background: var(--room-frost);
+}
+.room-shell[data-immersive="true"]
+  .audience-panel:has(.seat-dock-content, .dock-control[data-expanded="true"])
+  .voice-panel__ptt:not(:active) {
+  visibility: hidden;
+}
+.room-shell[data-immersive="true"] .room-seat-dock {
+  position: static;
+  width: auto;
+  display: block;
+}
+.room-shell[data-immersive="true"] .seat-dock-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  gap: 5px;
+}
+.room-shell[data-immersive="true"] .seat-dock-toggle svg:last-child {
+  display: none;
+}
+.room-shell[data-immersive="true"] .seat-dock-content {
+  position: absolute;
+  inset: auto 0 calc(100% + var(--popover-lift)) auto;
+  width: min(362px, calc(100vw - 2 * var(--edge-x) - 18px));
+  max-height: calc(
+    100dvh - var(--deck-bottom) - var(--popover-lift) - 66px -
+      env(safe-area-inset-top)
+  );
+  z-index: 8;
+}
+.room-shell[data-immersive="true"] .fader-bubble:not([hidden]) {
+  bottom: calc(100% + var(--popover-lift));
+  max-height: calc(
+    100dvh - var(--deck-bottom) - 100px - env(safe-area-inset-top)
+  );
+}
+.room-shell[data-immersive="true"] .fader-bubble::after {
+  height: calc(var(--popover-lift) + 4px);
+  bottom: calc(-1 * var(--popover-lift) - 4px);
+}
+.room-shell[data-immersive="true"] .dock-gain {
+  height: clamp(
+    52px,
+    calc(100dvh - 185px - var(--deck-bottom) - var(--popover-lift)),
+    142px
+  );
+}
+.room-shell[data-immersive="true"] :is(.room-transport, .audience-panel) {
+  transition:
+    opacity 0.16s ease,
+    transform 0.19s var(--room-shift);
+}
+.room-shell[data-immersive="true"][data-controls="hidden"]:not(
+    :has(
+      dialog[open],
+      .room-subtitle-notice,
+      .room-pip[aria-busy="true"],
+      .room-pip-notice
+    )
+  )
+  :is(.room-transport, .audience-panel) {
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+}
+.room-shell[data-immersive="true"][data-controls="hidden"] .room-picture {
+  cursor: none;
+}
+
+@media (max-width: 900px) {
+  .room-shell[data-immersive="true"] .screen-caption:not([data-signal]),
+  .room-shell[data-immersive="true"] .room-reconnect span,
+  .room-shell[data-immersive="true"] .room-native-note {
+    display: none;
+  }
+  .room-shell[data-immersive="true"] .room-transport .room-controls-row {
+    gap: 2px;
+  }
+  .room-shell[data-immersive="true"] .room-view-tools select {
+    padding-inline: 3px;
+  }
+  .room-shell[data-immersive="true"][data-host="false"] .room-speed {
+    display: none;
+  }
+}
+@media (max-width: 749px) {
+  .room-shell[data-immersive="true"] .room-controls-row .room-tool,
+  .room-shell[data-immersive="true"] .audience-panel .dock-main button {
+    width: 38px;
+    min-width: 38px;
+    height: 40px;
+    min-height: 40px;
+  }
+  .room-shell[data-immersive="true"] {
+    --seat-space: 170px;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-join svg {
+    display: none;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-skip {
+    width: 36px;
+    min-width: 36px;
+  }
+}
+@container deck (width < 598px) {
+  .room-shell[data-immersive="true"] .room-player .room-controls-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-rows: 44px 44px;
+    height: auto;
+    padding-right: 0;
+    gap: 0;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-play-group,
+  .room-shell[data-immersive="true"] .room-controls-row .room-reconnect {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: center;
+    margin: auto;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-audio-zone {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-view-tools {
+    display: contents;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-aux-tools {
+    display: flex;
+    grid-area: 2 / 1 / 3 / -1;
+    justify-self: start;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-speed select {
+    width: 43px;
+    font-size: 14px;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-volume-popover {
+    bottom: calc(100% + 38px);
+  }
+  .room-shell[data-immersive="true"]
+    .room-controls-row
+    .room-audio-zone:has(.room-join)
+    .room-volume {
+    display: none;
+  }
+  .room-shell[data-immersive="true"]
+    .room-controls-row
+    .room-audio-zone
+    .room-join {
+    padding-inline: 4px;
+  }
+  .room-shell[data-immersive="true"]
+    .room-controls-row
+    .room-audio-zone
+    .room-join
+    svg {
+    display: none;
+  }
+  .room-shell[data-immersive="true"]
+    .room-controls-row
+    .room-view-tools
+    > button:not(.room-pip) {
+    grid-area: 1/3/2/4;
+    justify-self: end;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-web-fullscreen {
+    margin-right: 38px;
+  }
+  .room-shell[data-immersive="true"] .screen-caption {
+    display: none;
+  }
+}
+@media (max-width: 639px), (max-width: 749px) and (orientation: landscape) {
+  .room-shell[data-immersive="true"] {
+    --popover-lift: 88px;
+  }
+}
+@media (max-width: 365px) {
+  .room-shell[data-immersive="true"] {
+    --edge-x: max(5px, env(safe-area-inset-left), env(safe-area-inset-right));
+    --seat-space: 151px;
+  }
+  .room-shell[data-immersive="true"] .audience-panel .dock-main button {
+    min-width: 35px;
+    width: 35px;
+  }
+  .room-shell[data-immersive="true"] .seat-dock-toggle {
+    width: 42px;
+  }
+  .room-shell[data-immersive="true"] .room-controls-row .room-join {
+    padding-inline: 5px;
+    font-size: 13px;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .room-shell[data-immersive="true"] .room-player .room-transport {
+    background: #152232;
+    backdrop-filter: none;
+  }
+}

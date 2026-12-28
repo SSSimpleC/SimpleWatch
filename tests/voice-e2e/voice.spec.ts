@@ -1049,9 +1049,6 @@ test("LiveKit active speaker ducks only the opted-in viewer and restores the pro
     await login(viewer.page, "Simple");
     await expectVoiceJoined(viewer.page);
     for (const { page } of [host, viewer]) {
-      await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
       const options = await openVoiceSettings(page);
       await options
         .getByRole("slider", { name: "节目音量", exact: true })
@@ -1061,6 +1058,9 @@ test("LiveKit active speaker ducks only the opted-in viewer and restores the pro
     }
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     const video = viewer.page.locator("video");
     const hostChannel = memberButton(viewer.page, "Host").locator(
@@ -1125,12 +1125,12 @@ test("program playback and Host seek remain stable while a known-tone voice chan
         "src",
         `/api/v1/media/${mediaId}/content`,
       );
-      await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
     }
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
+      .click();
+    await viewer.page
+      .getByRole("button", { name: "跟随播放", exact: true })
       .click();
     await expect
       .poll(() =>
@@ -1448,9 +1448,6 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
     }
     for (const { page } of clients) {
       await page
-        .getByRole("button", { name: "启用节目声音", exact: true })
-        .click();
-      await page
         .getByRole("button", { name: "打开麦克风", exact: true })
         .click();
       await expect(
@@ -1473,6 +1470,11 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
     await host.page
       .getByRole("button", { name: "▶ 播放", exact: true })
       .click();
+    for (const { page } of clients)
+      if (page !== host.page)
+        await page
+          .getByRole("button", { name: "跟随播放", exact: true })
+          .click();
     const startedAt = Date.now();
     let previous: Awaited<ReturnType<typeof audioEvidence>>[] | undefined;
     let previousPlayback: SustainedPlaybackSample[] | undefined;

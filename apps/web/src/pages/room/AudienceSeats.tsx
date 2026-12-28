@@ -320,7 +320,8 @@ export function AudienceSeats({
               setExpanded(!opened);
             }}
           >
-            <Icon name="users" size={17} /> 同场 {onlineCount}
+            <Icon name="users" size={17} />{" "}
+            {immersive ? onlineCount : `同场 ${onlineCount}`}
             <Icon name={opened ? "chevron-up" : "chevron-down"} size={15} />
           </button>
           {opened && (

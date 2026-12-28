@@ -41,7 +41,9 @@ test("real admin creates a room and a second browser joins read-only", async ({
   const member = await memberContext.newPage();
   await login(member, "Simple", "range-viewer-password-24-chars");
   await expect(member.getByText("同场观众")).toBeVisible();
-  await expect(member.getByText(/跟随主持人/)).toBeVisible();
+  await expect(
+    member.getByRole("button", { name: "等待主持人" }),
+  ).toBeDisabled();
   await expect(
     member.getByRole("button", { name: /▶ 播放|Ⅱ 暂停|−10s|\+10s/ }),
   ).toHaveCount(0);

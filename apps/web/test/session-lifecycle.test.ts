@@ -107,6 +107,9 @@ describe("logout privacy and preference boundary", () => {
   it("does not start CSRF recovery after the same account logs in again", async () => {
     const fetch = vi.fn(() => {
       invalidateSessionOperations();
+      useSession
+        .getState()
+        .setAccount({ id: "account-a", username: "Simple", role: "viewer" });
       useSession.getState().setAdminCsrf("new-session-csrf");
       return Promise.resolve(
         Response.json({ error: { code: "CSRF_INVALID" } }, { status: 401 }),
@@ -129,6 +132,9 @@ describe("logout privacy and preference boundary", () => {
       )
       .mockImplementationOnce(() => {
         invalidateSessionOperations();
+        useSession
+          .getState()
+          .setAccount({ id: "account-a", username: "Simple", role: "viewer" });
         useSession.getState().setAdminCsrf("new-session-csrf");
         return Promise.resolve(
           Response.json({
@@ -201,11 +207,12 @@ describe("logout privacy and preference boundary", () => {
     );
     const queryClient = new QueryClient();
     await expect(logoutAccount(queryClient)).rejects.toThrow("offline");
-    expect(useSession.getState().account?.id).toBe("account-a");
+    expect(useSession.getState().account).toBeNull();
+    expect(useSession.getState().logoutUnconfirmed).toBe(true);
     queryClient.clear();
   });
 
-  it("clears in-memory auth, media and diagnostics only after server logout success", async () => {
+  it("clears in-memory auth, media and diagnostics before server logout completes", async () => {
     const video = {
       pause: vi.fn(),
       removeAttribute: vi.fn(),
@@ -220,7 +227,7 @@ describe("logout privacy and preference boundary", () => {
     );
     const queryClient = new QueryClient();
     queryClient.setQueryData(["room-media"], { id: "private-media" });
-    await logoutAccount(queryClient);
+    const done = logoutAccount(queryClient);
     expect(useSession.getState().account).toBeNull();
     expect(queryClient.getQueryData(["room-media"])).toBeUndefined();
     expect(sessionStorage.getItem("simplewatch.room-state")).toBeNull();
@@ -228,6 +235,7 @@ describe("logout privacy and preference boundary", () => {
     expect(video.removeAttribute).toHaveBeenCalledWith("src");
     expect(video.srcObject).toBeNull();
     expect(video.load).toHaveBeenCalled();
+    await done;
   });
 
   it("a cross-tab logout clears this tab's session without sending another server request", () => {

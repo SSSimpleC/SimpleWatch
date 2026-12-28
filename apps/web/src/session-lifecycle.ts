@@ -33,11 +33,40 @@ export function clearLocalSession(queryClient: QueryClient): void {
 }
 
 let pendingLogout: Promise<void> | null = null;
+let retry: { id: string; csrf: string; generation: number } | null = null;
 
-/** Share one request across repeated clicks; never fake success after a network error. */
+export function retryLogout() {
+  if (
+    !retry ||
+    !useSession.getState().signedOut ||
+    retry.generation !== currentSessionGeneration()
+  )
+    return;
+  const { id, csrf, generation } = retry;
+  useSession.setState({ logoutUnconfirmed: false });
+  void sendLogout(id, csrf, generation);
+}
+
+export function logoutInFlight() {
+  return pendingLogout;
+}
+
+/** Drop the authenticated surface synchronously. Only the request closure
+ * retains the old anti-CSRF value, never a mounted screen. */
 export function logoutAccount(queryClient: QueryClient): Promise<void> {
   if (pendingLogout) return pendingLogout;
-  const work = performLogout(queryClient);
+  const { account, adminCsrf } = useSession.getState();
+  clearLocalSession(queryClient);
+  return sendLogout(account?.id, adminCsrf, currentSessionGeneration());
+}
+
+function sendLogout(
+  id: string | undefined,
+  csrf: string | null,
+  generation: number,
+) {
+  retry = null;
+  const work = performLogout(id, csrf, generation);
   pendingLogout = work;
   void work.then(
     () => {
@@ -45,16 +74,23 @@ export function logoutAccount(queryClient: QueryClient): Promise<void> {
     },
     () => {
       if (pendingLogout === work) pendingLogout = null;
+      if (
+        generation === currentSessionGeneration() &&
+        useSession.getState().signedOut
+      ) {
+        if (id && csrf) retry = { id, csrf, generation };
+        useSession.setState({ logoutUnconfirmed: true });
+      }
     },
   );
   return work;
 }
 
-async function performLogout(queryClient: QueryClient): Promise<void> {
-  releaseSessionMedia();
-  const accountId = useSession.getState().account?.id;
-  const generation = currentSessionGeneration();
-  let csrf = useSession.getState().adminCsrf;
+async function performLogout(
+  accountId: string | undefined,
+  csrf: string | null,
+  generation: number,
+): Promise<void> {
   if (!accountId || !csrf)
     throw new ApiError(
       401,
@@ -64,7 +100,7 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
 
   const assertCurrent = () => {
     const current = useSession.getState().account;
-    if (current?.id !== accountId || generation !== currentSessionGeneration())
+    if (current || generation !== currentSessionGeneration())
       throw new ApiError(
         401,
         "SESSION_CHANGED",
@@ -74,7 +110,6 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
 
   const finish = () => {
     assertCurrent();
-    clearLocalSession(queryClient);
     try {
       if (typeof BroadcastChannel === "undefined") return;
       const channel = new BroadcastChannel(SESSION_CHANNEL);
@@ -92,7 +127,8 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
         method: "POST",
         headers: { "x-csrf-token": csrf },
         body: "{}",
-        signal: AbortSignal.timeout(10_000),
+        keepalive: true,
+        signal: AbortSignal.timeout(3000),
       });
       finish();
       return;
@@ -110,17 +146,18 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
         finish();
         return;
       }
-      if (
-        !(error instanceof ApiError) ||
-        error.code !== "CSRF_INVALID" ||
-        attempt > 0
-      )
+      // The server may have revoked the cookie before its response was
+      // interrupted. Retry once with the original CSRF, not a new login's.
+      if (!(error instanceof ApiError) || error.status >= 500) {
+        if (attempt === 0 && globalThis.navigator?.onLine !== false) continue;
         throw error;
+      }
+      if (error.code !== "CSRF_INVALID" || attempt > 0) throw error;
       let session: AccountSession;
       try {
         assertCurrent();
         session = await api<AccountSession>("/api/v1/auth/session", {
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(3000),
         });
       } catch (recoveryError) {
         assertCurrent();
@@ -135,17 +172,13 @@ async function performLogout(queryClient: QueryClient): Promise<void> {
         throw recoveryError;
       }
       assertCurrent();
-      if (
-        session.account.id !== accountId ||
-        useSession.getState().account?.id !== accountId
-      )
+      if (session.account.id !== accountId)
         throw new ApiError(
           401,
           "SESSION_CHANGED",
           "账户已变化，请刷新后再退出",
         );
       csrf = session.csrfToken;
-      useSession.getState().setAdminCsrf(csrf);
     }
   }
 }

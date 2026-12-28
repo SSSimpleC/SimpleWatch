@@ -51,7 +51,6 @@ export function AdminPage() {
   const { account, adminCsrf, setAccount, setRoomCsrf, setMemberId } =
     useSession();
   const [message, setMessage] = useState("");
-  const [loggingOut, setLoggingOut] = useState(false);
   const [roomAction, setRoomAction] = useState<"create" | "enter" | null>(null);
   const [dragging, setDragging] = useState(false);
   const [mediaFilter, setMediaFilter] = useState("");
@@ -512,18 +511,8 @@ export function AdminPage() {
     );
   }
 
-  async function logout() {
-    setLoggingOut(true);
-    try {
-      await logoutAccount(queryClient);
-    } catch (error) {
-      setLoggingOut(false);
-      setMessage(
-        error instanceof Error
-          ? `退出尚未完成：${error.message}`
-          : "退出尚未完成，请重试",
-      );
-    }
+  function logout() {
+    void logoutAccount(queryClient);
   }
 
   if (!isAdmin) {
@@ -644,11 +633,10 @@ export function AdminPage() {
               upload.departing || uploadProgress?.state === "cancelling"
             }
             onClick={() => void upload.beforeLeaving("退出账户", logout)}
-            aria-busy={loggingOut}
             aria-label="退出账户"
             title="退出账户"
           >
-            <Icon name={loggingOut ? "refresh" : "logout"} size={20} />
+            <Icon name="logout" size={20} />
           </button>
         </div>
       </header>
@@ -1239,24 +1227,18 @@ export function AdminPage() {
         )}
       </div>
       {subtitle.dialog}
-      {loggingOut ? (
-        <output className="studio-toast glass" role="status">
-          正在退出账户…
+      {message && (
+        <output className="studio-toast glass" aria-live="polite">
+          <span>{message}</span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="关闭提醒"
+            onClick={() => setMessage("")}
+          >
+            <Icon name="x" size={17} />
+          </button>
         </output>
-      ) : (
-        message && (
-          <output className="studio-toast glass" aria-live="polite">
-            <span>{message}</span>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="关闭提醒"
-              onClick={() => setMessage("")}
-            >
-              <Icon name="x" size={17} />
-            </button>
-          </output>
-        )
       )}
     </main>
   );

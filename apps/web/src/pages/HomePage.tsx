@@ -20,7 +20,11 @@ import {
 } from "../api.js";
 import { purgeAdminQueries } from "../admin-data.js";
 import { useSession } from "../store.js";
-import { logoutAccount } from "../session-lifecycle.js";
+import {
+  logoutAccount,
+  logoutInFlight,
+  retryLogout,
+} from "../session-lifecycle.js";
 import {
   currentSessionGeneration,
   invalidateSessionOperations,
@@ -29,8 +33,14 @@ import {
 export function HomePage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { account, setAccount, setAdminCsrf, setMemberId, clear } =
-    useSession();
+  const {
+    account,
+    setAccount,
+    setAdminCsrf,
+    setMemberId,
+    clear,
+    logoutUnconfirmed,
+  } = useSession();
   const [destination, setDestination] = useState<AccountDestination | null>(
     null,
   );
@@ -212,6 +222,11 @@ export function HomePage() {
     setSubmitting(true);
     setMessage("");
     const data = new FormData(form);
+    // The old response clears an HttpOnly cookie. Never let it arrive
+    // after the next login has issued a replacement.
+    const pending = logoutInFlight();
+    if (pending) await pending.catch(() => undefined);
+    if (!mountedRef.current) return;
     const generation = invalidateSessionOperations();
     try {
       const session = await api<AccountSession>("/api/v1/auth/login", {
@@ -276,27 +291,14 @@ export function HomePage() {
     }
   }
 
-  async function logout() {
+  function logout() {
     if (submitting) return;
     // An in-flight takeover may finish server-side, but must not navigate away
     // while the user's subsequent logout is being completed.
     takeoverOperationRef.current += 1;
     sourceRef.current?.close();
     sourceRef.current = null;
-    setTakingOver(false);
-    setSubmitting(true);
-    setMessage("");
-    try {
-      await logoutAccount(queryClient);
-    } catch (error) {
-      setMessage(
-        error instanceof Error
-          ? `退出尚未完成：${error.message}`
-          : "退出尚未完成，请重试",
-      );
-    } finally {
-      setSubmitting(false);
-    }
+    void logoutAccount(queryClient);
   }
 
   const waitingCopy = destination ? waitingText(destination) : null;
@@ -418,7 +420,7 @@ export function HomePage() {
                 onClick={() => void logout()}
               >
                 <Icon name="logout" size={18} />
-                {submitting ? "正在退出…" : "退出账户"}
+                退出账户
               </button>
             </div>
             {message && <output className="entry-error">{message}</output>}
@@ -491,6 +493,18 @@ export function HomePage() {
               <p className="entry-caps" role="status">
                 大写锁定已开启
               </p>
+            )}
+            {logoutUnconfirmed && !message && (
+              <div className="entry-error" role="alert">
+                本页已退出，服务器尚未确认。
+                <button
+                  className="button-quiet"
+                  type="button"
+                  onClick={retryLogout}
+                >
+                  重试退出
+                </button>
+              </div>
             )}
             {message && (
               <output id="entry-feedback" className="entry-error" role="alert">

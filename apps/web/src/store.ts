@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 interface SessionState {
   signedOut: boolean;
+  logoutUnconfirmed: boolean;
   logoutRevision: number;
   account: { id: string; username: string; role: "host" | "viewer" } | null;
   adminCsrf: string | null;
@@ -16,6 +17,7 @@ interface SessionState {
 
 export const useSession = create<SessionState>((set) => ({
   signedOut: false,
+  logoutUnconfirmed: false,
   logoutRevision: 0,
   account: null,
   adminCsrf: null,
@@ -24,10 +26,12 @@ export const useSession = create<SessionState>((set) => ({
   setAdminCsrf: (adminCsrf) => set({ adminCsrf, roomCsrf: adminCsrf }),
   setRoomCsrf: (roomCsrf) => set({ roomCsrf, adminCsrf: roomCsrf }),
   setMemberId: (memberId) => set({ memberId }),
-  setAccount: (account) => set({ account, signedOut: false }),
+  setAccount: (account) =>
+    set({ account, signedOut: false, logoutUnconfirmed: false }),
   clear: (signedOut = false) =>
     set((state) => ({
       signedOut,
+      logoutUnconfirmed: false,
       logoutRevision: state.logoutRevision + Number(signedOut),
       account: null,
       adminCsrf: null,

@@ -581,19 +581,6 @@
 .voice-panel .voice-panel__ptt {
   gap: 0;
 }
-@media (min-width: 961px) {
-  .room-shell:not(.room-compact)[data-immersive="false"] .voice-panel {
-    position: fixed;
-    width: clamp(320px, 25vw, 362px);
-    right: max(
-      var(--room-edge),
-      env(safe-area-inset-right),
-      calc((100vw - 1920px) / 2)
-    );
-    bottom: max(env(safe-area-inset-bottom), 22px);
-    z-index: 12;
-  }
-}
 .dock-main,
 .dock-person,
 .voice-options > header,

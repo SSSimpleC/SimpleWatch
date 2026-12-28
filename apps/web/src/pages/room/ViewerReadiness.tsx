@@ -1,8 +1,10 @@
+import { useEffect, useRef } from "react";
 import type {
   PlaybackStatusSummary,
   RoomSnapshot,
 } from "@simplewatch/contracts";
 import { Icon } from "../../components/Prism.js";
+import { followStripControl } from "../../components/strip-flyout.js";
 
 import { revealReport } from "./reveal-report.js";
 
@@ -93,24 +95,77 @@ export function ViewerReadiness({
   now: number;
 }) {
   const seats = viewerReadiness(snapshot, reports, now);
+  const report = useRef<HTMLDetailsElement>(null);
+  const hasSeats = seats.length > 0;
+  useEffect(() => {
+    const node = report.current;
+    const summary = node?.querySelector("summary");
+    const list = node?.querySelector("ul");
+    if (!node || !summary || !list) return;
+    const isFloating = () =>
+      node.open && window.getComputedStyle(list).position === "absolute";
+    const outside = (event: Event) => {
+      if (
+        event.target instanceof Node &&
+        !node.contains(event.target) &&
+        isFloating()
+      )
+        node.open = false;
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !isFloating())
+        return;
+      event.preventDefault();
+      node.open = false;
+      summary.focus({ preventScroll: true });
+    };
+    let detach: (() => void) | undefined;
+    function stop() {
+      detach?.();
+      document.removeEventListener("click", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+    }
+    const toggle = () => {
+      stop();
+      if (!node.open) return;
+      revealReport(node);
+      detach = followStripControl(summary, list);
+      document.addEventListener("click", outside);
+      document.addEventListener("focusin", outside);
+      document.addEventListener("keydown", escape);
+    };
+    node.addEventListener("toggle", toggle);
+    return () => {
+      stop();
+      node.removeEventListener("toggle", toggle);
+    };
+  }, [hasSeats]);
   if (!seats.length) return null;
   const waiting = seats.filter((s) => s.tone !== "ready");
   const ready = seats.length - waiting.length;
   const issue = waiting.find((s) => s.tone === "help") ?? waiting[0];
   const playing = snapshot.transport?.state === "playing";
   return (
-    <details
-      className="viewer-readiness"
-      onToggle={(event) => revealReport(event.currentTarget)}
-    >
-      <summary>
+    <details className="viewer-readiness" ref={report}>
+      <summary
+        title={issue ? issue.name + " · " + issue.label : "查看各席播放状态"}
+      >
         <Icon name="activity" size={18} />
         <span data-tone={issue?.tone ?? "ready"}>
-          {issue
-            ? issue.name + " · " + issue.label
-            : playing
-              ? "全员播放中"
-              : "观众已就绪"}
+          {issue ? (
+            <>
+              <span className="readiness-name">
+                {issue.name}
+                <span aria-hidden="true"> · </span>
+              </span>
+              {issue.label}
+            </>
+          ) : playing ? (
+            "全员播放中"
+          ) : (
+            "观众已就绪"
+          )}
         </span>
         <span>
           {ready} / {seats.length}

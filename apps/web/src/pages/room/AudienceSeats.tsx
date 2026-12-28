@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RoomSnapshot, RoomSignal } from "@simplewatch/contracts";
 import { Icon } from "../../components/Prism.js";
+import { followStripControl } from "../../components/strip-flyout.js";
 import { AudioLevelControl, VoiceAvatar } from "../../components/VoicePanel.js";
 import type { AudioPreferences } from "../../preferences.js";
 import type { VoiceDiagnostics, VoiceSessionState } from "../../voice/types.js";
@@ -19,6 +20,7 @@ interface AudienceSeatsProps {
   onManage(this: void): void;
   onRemove(this: void, id: string): void;
   immersive: boolean;
+  compact?: boolean;
   voice: VoiceSessionState;
   diagnostics: VoiceDiagnostics | null;
   clockRttMs: number | null;
@@ -38,6 +40,7 @@ export function AudienceSeats({
   onManage,
   onRemove,
   immersive,
+  compact = false,
   voice,
   diagnostics,
   clockRttMs,
@@ -47,6 +50,15 @@ export function AudienceSeats({
   onParticipantVolumeChange,
 }: AudienceSeatsProps) {
   const [expanded, setExpanded] = useState(false);
+  const [short, setShort] = useState(false);
+  useLayoutEffect(() => {
+    const query = window.matchMedia("(width > 960px) and (max-height: 595px)");
+    const sync = () => setShort(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  const docked = immersive || (short && !compact);
   const [selected, setSelected] = useState<string | null>(null);
   const root = useRef<HTMLElement>(null);
   const launcher = useRef<HTMLButtonElement>(null);
@@ -55,14 +67,19 @@ export function AudienceSeats({
   const guestVolumes = useRef(new Map<string, number>());
   const active = !managingSeats && members.find((m) => m.id === selected);
   const activeId = active ? active.id : null;
-  const opened = immersive && expanded;
+  const opened = docked && expanded;
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    const panel = root.current?.querySelector<HTMLElement>(".seat-mixer");
+    if (activeId && button && panel) return followStripControl(button, panel);
+  }, [activeId, opened]);
   useLayoutEffect(() => {
     if (opened) heading.current?.focus({ preventScroll: true });
   }, [opened]);
   useLayoutEffect(() => {
     setSelected(null);
     setExpanded(false);
-  }, [immersive]);
+  }, [immersive, docked, compact]);
   useEffect(() => {
     if (!activeId) setSelected(null);
     for (const id of guestVolumes.current.keys())
@@ -153,10 +170,12 @@ export function AudienceSeats({
       <header className="room-section-heading">
         <h2 id="room-audience-heading" ref={heading} tabIndex={-1}>
           <Icon name="users" size={20} />
-          同场观众
+          <span>同场观众</span>
         </h2>
         <div className="room-seat-actions">
-          <span className="room-online-count">{onlineCount} / 5 在线</span>
+          <span className="room-online-count" title={onlineCount + " / 5 在线"}>
+            {onlineCount} / 5 <span>在线</span>
+          </span>
           {isHost && members.length > 1 && (
             <button
               type="button"
@@ -284,10 +303,10 @@ export function AudienceSeats({
   return (
     <section
       ref={root}
-      className={immersive ? "room-seat-dock" : "room-roster"}
+      className={docked ? "room-seat-dock" : "room-roster"}
       aria-label="同场观众"
     >
-      {immersive ? (
+      {docked ? (
         <>
           <button
             type="button"
@@ -344,7 +363,17 @@ export function SeatMixer({
     current
       ?.querySelector<HTMLElement>(self ? "button" : 'input[type="range"]')
       ?.focus({ preventScroll: true });
-    current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (!current) return;
+    const menu = current.closest<HTMLElement>(".seat-dock-content");
+    if (menu) {
+      // Only scroll the short-screen menu, never the page behind the video.
+      const overflow =
+        current.getBoundingClientRect().bottom -
+        menu.getBoundingClientRect().bottom;
+      if (overflow > 0) menu.scrollTop += overflow + 12;
+    } else if (window.getComputedStyle(current).position !== "absolute") {
+      current.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }, [self]);
   const { nickname } = member;
   const muted = volume === 0;

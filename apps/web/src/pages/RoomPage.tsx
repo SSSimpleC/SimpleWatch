@@ -120,6 +120,7 @@ import { isSteadyVodWait, VodBuffering } from "./room/VodBuffering.js";
 import "./room/screening-room.css";
 import { SourceSwitch, FilmPicker } from "./room/SourceSwitch.js";
 import "./room/host-switch.css";
+import "./room/side-stage.css";
 import { currentSessionGeneration } from "../session-generation.js";
 import {
   buildPlaybackProgress,
@@ -4530,7 +4531,7 @@ export function RoomPage() {
             )}
           </section>
           <aside
-            className="audience-panel"
+            className={`audience-panel${!immersive && !compactAudience ? " company-strip" : ""}`}
             id="room-company"
             aria-label="同场成员与声音"
           >
@@ -4545,6 +4546,7 @@ export function RoomPage() {
               onManage={() => setManagingSeats((value) => !value)}
               onRemove={(id) => void removeMember(id)}
               immersive={immersive}
+              compact={compactAudience}
               voice={voice.state}
               diagnostics={voice.diagnostics}
               clockRttMs={connected ? clockRttMs : null}

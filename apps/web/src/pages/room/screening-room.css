@@ -730,7 +730,7 @@
 }
 .room-shell .screen-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(320px, 25vw, 362px);
+  grid-template-columns: minmax(0, 1fr) var(--company-width, 104px);
   grid-template-rows: auto 1fr;
   align-items: start;
   column-gap: var(--room-gutter);

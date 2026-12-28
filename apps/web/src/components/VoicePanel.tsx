@@ -1,6 +1,14 @@
-import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 
 import { Icon } from "./Prism.js";
+import { followStripControl } from "./strip-flyout.js";
 import {
   getMicrophoneGain,
   isRememberableMicrophoneDevice,
@@ -211,10 +219,22 @@ export function VoicePanel(props: VoicePanelProps) {
   const id = useId();
   const drawer = useRef<HTMLDialogElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLButtonElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [active, setActive] = useState<StripKey | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const dismissTimer = useRef(0);
+  const focusGain = useRef<StripKey | null>(null);
+  useLayoutEffect(() => {
+    const control = root.current?.querySelector<HTMLElement>(
+      '.dock-control[data-expanded="true"]',
+    );
+    const panel = control?.querySelector<HTMLElement>(".fader-bubble");
+    if (active && focusGain.current === active)
+      panel?.querySelector("input")?.focus({ preventScroll: true });
+    focusGain.current = null;
+    if (active && panel && control) return followStripControl(control, panel);
+  }, [active]);
   useEffect(() => {
     const dock = root.current;
     const shell = dock?.closest<HTMLElement>(".room-shell");
@@ -293,6 +313,18 @@ export function VoicePanel(props: VoicePanelProps) {
         )[microphone]);
   const summary =
     connection === "connected" ? localState : connectionText[connection];
+  const notice = warning
+    ? "收听暂停"
+    : (issue?.title ??
+      (mutedInput
+        ? "增益为零"
+        : props.microphoneError
+          ? "开麦失败"
+          : props.error
+            ? "连接异常"
+            : props.restoreBlocked && !capturing && p.microphoneOnEntry
+              ? "未恢复开麦"
+              : undefined));
   const show = (key: StripKey | null) => {
     window.clearTimeout(dismissTimer.current);
     setActive(key);
@@ -322,9 +354,10 @@ export function VoicePanel(props: VoicePanelProps) {
     document.addEventListener("pointerdown", close);
     return () => document.removeEventListener("pointerdown", close);
   }, [active]);
-  function open() {
+  function open(event: { currentTarget: HTMLButtonElement }) {
     show(null);
-    opener.current?.focus({ preventScroll: true });
+    returnFocus.current = event.currentTarget;
+    event.currentTarget.focus({ preventScroll: true });
     if (!drawer.current?.open) drawer.current?.showModal();
     setExpanded(true);
   }
@@ -343,6 +376,17 @@ export function VoicePanel(props: VoicePanelProps) {
         data-expanded={active === key}
         onPointerEnter={(event) => {
           if (event.pointerType !== "mouse") return;
+          // Opening a member's mixer is deliberate; passing over a voice
+          // button en route to the slider must not open a second mixer.
+          if (
+            window.matchMedia("(width > 960px)").matches &&
+            event.currentTarget
+              .closest(".company-strip")
+              ?.querySelector(
+                ".seat-mixer, .viewer-readiness[open], .seat-dock-content",
+              )
+          )
+            return;
           // Hover must not hide a keyboard adjustment and send the next
           // arrow key to the Host's room-wide seek shortcut.
           if (
@@ -398,10 +442,14 @@ export function VoicePanel(props: VoicePanelProps) {
           onKeyDown={(e) => {
             if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !blocked) {
               e.preventDefault();
+              e.stopPropagation();
+              // An input in a hidden bubble cannot receive focus until commit.
+              if (active === key)
+                e.currentTarget.parentElement
+                  ?.querySelector("input")
+                  ?.focus({ preventScroll: true });
+              else focusGain.current = key;
               show(key);
-              e.currentTarget.parentElement
-                ?.querySelector("input")
-                ?.focus({ preventScroll: true });
             }
           }}
         >
@@ -564,11 +612,14 @@ export function VoicePanel(props: VoicePanelProps) {
           {control("mic")}
           <button
             ref={opener}
+            data-notice={notice}
+            data-repeated={notice === summary || undefined}
             className="dock-more"
             type="button"
             onClick={open}
             aria-label="语音设置"
-            title="语音设置"
+            aria-description={notice}
+            title={notice ? notice + " · 语音设置" : "语音设置"}
             aria-haspopup="dialog"
             aria-expanded={expanded}
             aria-controls={id + "-sheet"}
@@ -590,7 +641,11 @@ export function VoicePanel(props: VoicePanelProps) {
         aria-labelledby={id + "-heading"}
         onClose={() => {
           setExpanded(false);
-          opener.current?.focus({ preventScroll: true });
+          const origin = returnFocus.current;
+          (origin?.getClientRects().length ? origin : opener.current)?.focus({
+            preventScroll: true,
+          });
+          returnFocus.current = null;
         }}
         onClick={(e) => {
           if (e.target === e.currentTarget) {

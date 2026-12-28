@@ -1,0 +1,640 @@
+/* The desktop film strip fits beside the actual picture, not an
+   arbitrarily wide black box. All modes keep the same media elements. */
+@media (width > 960px) {
+  .room-shell[data-immersive="false"] {
+    --company-width: clamp(94px, 6.3vw, 108px);
+    --room-gutter: clamp(14px, 1.3vw, 22px);
+    --screen-inset: max(12px, env(safe-area-inset-top));
+    --screen-top: calc(var(--screen-inset) + 52px + 16px);
+    --picture-limit: max(
+      132px,
+      calc(100svh - var(--screen-top) - 122px - env(safe-area-inset-bottom))
+    );
+    --strip-space: calc(var(--company-width) + var(--room-gutter));
+    --screen-span: min(
+      1920px,
+      max(936px, calc(var(--picture-limit) * 16 / 9 + 2px + var(--strip-space)))
+    );
+    padding-top: var(--screen-inset);
+  }
+  /* Collapsed: keep the same controls in one horizontal, sticky band.
+     Space is reserved below the transport, including when PTT is in use. */
+  .room-shell[data-immersive="false"].room-compact {
+    --screen-span: 1920px;
+    --compact-height: max(72px, var(--listening-height, 70px));
+  }
+  .room-shell.room-compact[data-immersive="false"]
+    .room-player[data-watching="true"]
+    .room-picture {
+    max-height: max(
+      140px,
+      calc(var(--picture-limit) - var(--compact-height) - 12px)
+    );
+  }
+  .room-shell.room-compact[data-immersive="false"] .audience-panel {
+    position: sticky;
+    top: auto;
+    bottom: 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) clamp(
+        328px,
+        29vw,
+        400px
+      );
+    gap: 12px;
+    z-index: 6;
+    padding-inline: 12px 0;
+    border-radius: 24px;
+    background: #142133;
+    box-shadow: var(--room-light);
+  }
+  .room-compact .audience-panel > .voice-panel {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .room-shell.room-compact[data-immersive="false"]
+    .audience-panel
+    > .voice-panel {
+    width: 100%;
+  }
+  .room-compact[data-immersive="false"]
+    .voice-panel__desktop:has(.voice-panel__ptt) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .room-compact[data-immersive="false"]
+    .voice-panel__desktop
+    .dock-messages:not(:empty)
+    > * {
+    grid-column: 1 / -1;
+  }
+  .room-compact[data-immersive="false"] .voice-panel__ptt {
+    margin: 0;
+    padding-inline: 9px;
+    font-size: 14px;
+  }
+  .room-compact[data-immersive="false"] .voice-panel__ptt span,
+  .room-compact[data-immersive="false"]
+    .voice-panel__desktop:has(.voice-panel__ptt)
+    .dock-person
+    .voice-avatar {
+    display: none;
+  }
+  .room-compact .audience-panel .viewer-readiness {
+    position: relative;
+    grid-column: 2;
+    grid-row: 1;
+    border: none;
+    max-width: 20vw;
+  }
+  .room-compact .audience-panel :is(.viewer-readiness ul, .seat-mixer) {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    z-index: 6;
+    width: 310px;
+    max-height: calc(100dvh - 180px);
+    overflow: auto;
+    background: #192b40;
+    border-radius: 22px;
+    box-shadow: var(--room-light);
+    margin: 0;
+  }
+  .room-compact .viewer-readiness ul {
+    padding: 14px;
+    right: 0;
+  }
+  .room-shell.room-compact .room-roster {
+    position: relative;
+  }
+  .room-compact .room-roster .seat-mixer {
+    left: 0;
+  }
+  .room-shell.room-compact[data-immersive="false"] .room-roster .seat-list {
+    grid-auto-columns: minmax(0, 78px);
+  }
+  .room-compact .audience-panel .room-seat-name {
+    max-width: 100%;
+  }
+  .room-shell[data-immersive="false"]
+    :is(.screen-layout, .room-header, .room-update) {
+    max-width: var(--screen-span);
+  }
+  .room-shell[data-immersive="false"] .room-header {
+    margin-bottom: 16px;
+  }
+  .room-shell[data-immersive="false"]
+    .room-player[data-watching="true"]
+    .room-picture {
+    max-height: var(--picture-limit);
+  }
+  [data-immersive="false"].room-shell:not(.room-compact) .company-strip {
+    --rail-gap: clamp(10px, 1.6vh, 16px);
+    --rail-bottom: max(14px, env(safe-area-inset-bottom));
+    --rail-height: calc(100dvh - var(--screen-top) - var(--rail-bottom));
+    position: sticky;
+    top: var(--screen-top);
+    max-height: var(--rail-height);
+    display: flex;
+    flex-direction: column;
+    gap: var(--rail-gap);
+    padding: 0;
+    background: none;
+    border: none;
+    box-shadow: none;
+    overflow: visible;
+  }
+  .room-shell .company-strip .room-roster {
+    position: relative;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--room-rim);
+    border-radius: 28px;
+    box-shadow: var(--room-light);
+    background: linear-gradient(155deg, #203044ed, #152131f5 60%);
+    padding: 10px 0;
+  }
+  .company-strip .room-roster .room-section-heading h2 span,
+  .company-strip .room-roster .room-online-count span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .room-shell .company-strip .room-roster .room-section-heading {
+    display: grid;
+    grid-template-columns: auto auto;
+    align-items: center;
+    justify-content: center;
+    gap: 2px 7px;
+    padding: 4px 0 10px;
+    margin: 0 8px;
+    border-bottom: 1px solid var(--room-rim);
+    flex: none;
+  }
+  .company-strip .room-roster .room-seat-actions {
+    display: contents;
+  }
+  .company-strip .room-roster .room-online-count {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .room-shell .company-strip .room-roster .room-manage-seats {
+    grid-column: 1 / -1;
+    justify-content: center;
+    min-width: 64px;
+    margin: 0 0 -7px;
+  }
+  .room-shell .company-strip .room-roster .seat-list {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-flow: row;
+    grid-auto-rows: max-content;
+    align-content: start;
+    min-height: 0;
+    margin: 0;
+    padding: 12px 4px 3px;
+    row-gap: clamp(9px, 1.7vh, 18px);
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+  .room-shell .company-strip .room-roster .seat-list li {
+    gap: 6px;
+    padding-block: 4px;
+  }
+  .room-shell .company-strip .room-roster .room-seat-name {
+    font-size: 14px;
+    line-height: 18px;
+  }
+  /* The personal stack never scrolls out with the list. */
+  .room-shell .company-strip .voice-panel {
+    flex: none;
+    position: relative;
+    width: 100%;
+  }
+  .room-shell .company-strip .voice-panel__desktop {
+    padding: 10px 6px;
+    border-radius: 28px;
+    background: linear-gradient(158deg, #264054, #162335 75%);
+  }
+  .room-shell .company-strip .dock-main {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .room-shell .company-strip .dock-person {
+    flex: none;
+    flex-direction: column;
+    justify-content: center;
+    width: 100%;
+    text-align: center;
+    gap: 6px;
+    padding: 4px 0 8px;
+    overflow: visible;
+  }
+  .room-shell .company-strip .dock-person-text {
+    display: grid;
+    gap: 2px;
+    width: 100%;
+  }
+  .room-shell .company-strip .dock-person-text strong {
+    font-size: 14px;
+  }
+  .room-shell .company-strip .dock-person-text > span:not(.sr-only) {
+    font-size: 13px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.28;
+  }
+  .room-shell .company-strip .voice-panel__ptt {
+    width: 100%;
+    margin: 0;
+    padding-inline: 2px;
+    font-size: 14px;
+  }
+  .room-shell .company-strip .voice-panel__ptt span {
+    display: none;
+  }
+
+  .company-strip .voice-options {
+    right: calc(
+      max(var(--room-edge), (100vw - var(--screen-span)) / 2) +
+        var(--company-width) + 12px
+    );
+  }
+  .company-strip .dock-messages > :is(.dock-tip, .dock-notice) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    padding: 0;
+    clip-path: inset(50%);
+  }
+  .company-strip .dock-notice button {
+    display: none;
+  }
+  .company-strip .dock-connect {
+    width: 100%;
+    padding-inline: 5px;
+    line-height: 1.25;
+    min-height: 46px;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+  .company-strip .dock-connect svg {
+    display: none;
+  }
+  .room-shell .company-strip .dock-more[data-notice] {
+    position: relative;
+    color: var(--room-warn);
+    width: 100%;
+    border-radius: 16px;
+    font-size: 13px;
+    gap: 0;
+    align-content: center;
+  }
+  .company-strip .dock-more[data-notice]::before {
+    content: attr(data-notice);
+    line-height: 1.2;
+  }
+  .company-strip .fader-bubble:not([hidden]) {
+    right: calc(50% + var(--company-width) / 2 + 12px);
+    left: auto;
+    top: var(--flyout-y, 0px);
+    bottom: auto;
+    transform: none;
+    transform-origin: right var(--tip-y, 50%);
+    background: linear-gradient(155deg, #26394f, #162335);
+  }
+  .company-strip .fader-bubble::after {
+    left: 100%;
+    top: calc(var(--tip-y, 50%) - 23px);
+    bottom: auto;
+    transform: none;
+    height: 46px;
+    width: calc(var(--company-width) / 2 - 4px);
+  }
+  .company-strip .fader-bubble::before {
+    content: "";
+    position: absolute;
+    right: -5px;
+    top: var(--tip-y, 50%);
+    width: 9px;
+    height: 9px;
+    transform: translateY(-50%) rotate(45deg);
+    border-top: 1px solid var(--room-rim);
+    border-right: 1px solid var(--room-rim);
+    background: #1c2c40;
+  }
+  .room-shell .company-strip .dock-gain {
+    height: clamp(86px, 16dvh, 146px);
+  }
+  .company-strip .viewer-readiness {
+    position: relative;
+    flex: none;
+    padding: 0;
+    margin-top: calc(-1 * var(--rail-gap) - 1px);
+    border: none;
+  }
+  .company-strip:has(.viewer-readiness) .room-roster {
+    border-radius: 28px 28px 0 0;
+  }
+  .company-strip .viewer-readiness summary {
+    display: grid;
+    grid-template-columns: auto auto;
+    justify-content: center;
+    justify-items: center;
+    gap: 4px 6px;
+    padding: 9px 4px 12px;
+    border: 1px solid var(--room-rim);
+    border-radius: 0 0 28px 28px;
+    background: #152131;
+  }
+  .company-strip .viewer-readiness summary span[data-tone] {
+    grid-column: 1/-1;
+    grid-row: 2;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.4;
+    font-size: 13px;
+  }
+  .company-strip .viewer-readiness summary svg:last-child {
+    display: none;
+  }
+  .company-strip .viewer-readiness ul,
+  .company-strip .room-roster .seat-mixer {
+    position: absolute;
+    right: calc(100% + 12px);
+    top: var(--flyout-y, 0px);
+    width: 314px;
+    max-height: var(--rail-height);
+    margin: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--room-rim);
+    border-radius: 22px;
+    box-shadow:
+      0 14px 44px #0006,
+      inset 0 1px #ffffff15;
+    background: linear-gradient(150deg, #24364c, #162333);
+    z-index: 8;
+  }
+  .company-strip .viewer-readiness ul {
+    padding: 10px 18px;
+  }
+  .company-strip .viewer-readiness li + li {
+    border-top: 1px solid var(--room-rim);
+  }
+
+  .company-strip .viewer-readiness summary .readiness-name {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--paper);
+  }
+  .company-strip .readiness-name span {
+    display: none;
+  }
+  .company-strip .viewer-readiness summary:is(:hover, :focus-visible),
+  .company-strip .viewer-readiness[open] summary {
+    background: #26384d;
+  }
+  .company-strip .dock-main button:focus-visible,
+  .company-strip .viewer-readiness summary:focus-visible {
+    outline-offset: -2px;
+  }
+  .company-strip
+    .dock-main:hover
+    .dock-control[data-expanded="true"]
+    .dock-orb {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  /* Keep all five people visible at laptop height. Only the list can
+     scroll if speaker status, text zoom or the talk key needs extra space. */
+  .room-shell .company-strip .dock-person .voice-avatar {
+    display: none;
+  }
+  .company-strip
+    .dock-main:has(
+      .dock-orb[data-mic="true"][aria-pressed="true"]:not([data-issue])
+    )
+    .dock-person
+    .dock-person-text
+    > span:not(.sr-only) {
+    color: var(--accent);
+  }
+  .company-strip
+    .dock-main:has(.dock-more[data-repeated])
+    .dock-person-text
+    > span:not(.sr-only) {
+    color: var(--room-warn);
+  }
+  @media (height > 480px) {
+    .company-strip .dock-more[data-repeated]::before {
+      display: none;
+    }
+  }
+  .company-strip .room-roster:has(li:nth-child(4)) {
+    --seat-step: clamp(64px, calc((100dvh - 578px) / 5), 84px);
+  }
+  .company-strip .room-roster .seat-list {
+    scroll-snap-type: y mandatory;
+    scroll-padding-block: 4px;
+  }
+  .company-strip .room-roster .seat-list li {
+    scroll-snap-align: start;
+  }
+  .room-shell .company-strip .room-roster:has(li:nth-child(4)) .seat-list {
+    padding-block: 4px;
+    grid-auto-rows: var(--seat-step);
+    row-gap: 0;
+  }
+  .room-shell .company-strip .room-roster:has(li:nth-child(4)) .seat-list li {
+    justify-content: center;
+    gap: 4px;
+    padding: 0;
+  }
+  .room-shell .company-strip .room-roster:has(li:nth-child(4)) .room-remove {
+    top: max(0px, calc((var(--seat-step) - 66px) / 2));
+  }
+  @media (max-height: 855px) {
+    .room-shell .company-strip .dock-main {
+      gap: 4px;
+    }
+    .room-shell .company-strip .room-roster .seat-list {
+      row-gap: 5px;
+      padding-block: 7px 1px;
+    }
+    .room-shell .company-strip .room-roster .seat-list li {
+      gap: 4px;
+    }
+    .room-shell .company-strip .room-roster .room-section-heading {
+      display: flex;
+      padding: 0;
+      gap: 3px;
+      min-height: 30px;
+      margin: 0 5px;
+    }
+    .room-shell
+      .company-strip
+      .room-roster
+      .room-section-heading:has(button)
+      h2 {
+      display: none;
+    }
+    .room-shell .company-strip .room-roster .room-manage-seats {
+      min-width: 44px;
+      padding: 0;
+      margin: 0;
+    }
+    .room-shell .company-strip .room-roster {
+      padding-block: 3px 5px;
+    }
+    .company-strip .room-roster:has(li:nth-child(4)) {
+      --seat-step: 64px;
+    }
+    .company-strip .viewer-readiness summary .readiness-name {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+    }
+    .company-strip .viewer-readiness summary {
+      min-height: 44px;
+      padding: 5px 2px 7px;
+      gap: 1px 5px;
+    }
+
+    .room-shell .company-strip .dock-person {
+      padding: 0;
+    }
+    .room-shell .company-strip .voice-panel__desktop {
+      padding: 6px 4px 8px;
+      gap: 1px;
+    }
+  }
+  @media (max-height: 790px) {
+    .room-shell .company-strip:has(.voice-panel__ptt) .dock-person {
+      display: none;
+    }
+    .company-strip:has(.voice-panel__ptt) .dock-more[data-repeated]::before {
+      display: block;
+    }
+  }
+  @media (max-height: 760px) {
+    .company-strip .room-roster:has(li:nth-child(4)) {
+      --seat-step: 61px;
+    }
+    .room-shell .company-strip .room-roster:has(li:nth-child(4)) .seat-list li {
+      gap: 2px;
+    }
+    .room-shell
+      .company-strip
+      .room-roster:has(li:nth-child(4))
+      .room-seat-name {
+      font-size: 13px;
+      line-height: 16px;
+    }
+    .company-strip .viewer-readiness summary span[data-tone] {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .company-strip .viewer-readiness summary:has([data-tone="help"]) {
+      color: var(--room-warn);
+    }
+    .company-strip .viewer-readiness summary:has([data-tone="ready"]) {
+      color: var(--accent);
+    }
+  }
+  .company-strip .room-seat-dock {
+    position: relative;
+    top: auto;
+    width: 100%;
+    padding: 0;
+  }
+  .company-strip .room-seat-dock .seat-dock-toggle {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    align-items: center;
+    min-height: 50px;
+    gap: 5px;
+    padding-inline: 3px;
+    width: 100%;
+    background: #1c2b3e;
+    color: var(--accent);
+    border-radius: 22px;
+  }
+  .company-strip .room-seat-dock .seat-dock-toggle svg:last-child {
+    display: none;
+  }
+  .company-strip .room-seat-dock:has(+ .viewer-readiness) .seat-dock-toggle {
+    border-radius: 22px 22px 0 0;
+  }
+  .company-strip .seat-dock-content {
+    position: absolute;
+    left: auto;
+    right: calc(100% + 12px);
+    top: 0;
+    width: 374px;
+    max-height: var(--rail-height);
+    z-index: 8;
+  }
+  .company-strip .seat-dock-content .seat-list {
+    grid-auto-columns: minmax(0, 72px);
+  }
+  @media (max-height: 480px) {
+    .room-shell .company-strip .dock-person {
+      display: none;
+    }
+    .room-shell .company-strip .dock-main {
+      gap: 1px;
+    }
+    .room-shell .company-strip .voice-panel__desktop {
+      padding-block: 3px;
+    }
+  }
+  @media (max-height: 411px) {
+    .company-strip .room-seat-dock {
+      width: 50%;
+    }
+    .company-strip .room-seat-dock .seat-dock-toggle {
+      height: 46px;
+      min-height: 44px;
+      gap: 0;
+      line-height: 1;
+      padding: 0;
+      font-size: 13px;
+    }
+    .company-strip .room-seat-dock:has(+ .viewer-readiness) .seat-dock-toggle {
+      border-radius: 18px 0 0 18px;
+    }
+    .company-strip
+      .room-seat-dock:has(+ .viewer-readiness)
+      .seat-dock-toggle
+      svg {
+      display: none;
+    }
+    .company-strip .viewer-readiness {
+      position: absolute;
+      right: 0;
+      width: 50%;
+      top: 0;
+      margin: 0;
+    }
+    .company-strip .viewer-readiness summary {
+      grid-template-columns: 1fr;
+      border-radius: 0 18px 18px 0;
+      height: 46px;
+      font-size: 13px;
+    }
+    .company-strip .viewer-readiness ul {
+      right: calc(var(--company-width) + 12px);
+    }
+  }
+}

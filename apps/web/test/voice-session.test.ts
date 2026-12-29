@@ -118,6 +118,92 @@ afterEach(async () => {
 });
 
 describe("voice session privacy and lifetime", () => {
+  it.each([
+    ["iPhone", 1],
+    ["MacIntel", 5],
+  ] as const)(
+    "keeps %s media listening opt-in and yields before opening even a PTT mic",
+    async (platform, maxTouchPoints) => {
+      const audioSession = { type: "auto" };
+      Object.assign(navigator, {
+        audioSession,
+        platform,
+        maxTouchPoints,
+        userAgent: platform,
+      });
+      const owner = createSession();
+      await owner.connect();
+      expect(owner.getState().mediaListening).toBe(false);
+      expect(audioSession.type).toBe("auto");
+      visibility("hidden");
+      expect(owner.setMediaListening(true)).toBe(false);
+      visibility("visible");
+      expect(owner.setMediaListening(true)).toBe(true);
+      expect(audioSession.type).toBe("playback");
+      expect(browser.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+      const opening = owner.openMicrophone(true);
+      expect(audioSession.type).toBe("auto");
+      expect(owner.setMediaListening(true)).toBe(false);
+      await opening;
+      expect(owner.getState().microphone).toBe("armed");
+      expect(owner.setMediaListening(true)).toBe(false);
+      await owner.closeMicrophone();
+      expect(audioSession.type).toBe("auto");
+      expect(owner.setMediaListening(true)).toBe(true);
+      await owner.disconnect();
+      expect(audioSession.type).toBe("auto");
+    },
+  );
+
+  it("never overrides a page session requested by another feature or a silent rejection", async () => {
+    Object.assign(navigator, {
+      userAgent: "iPad",
+      audioSession: {
+        get type() {
+          return "auto";
+        },
+        set type(_value: string) {
+          /* ignored by policy */
+        },
+      },
+    });
+    const owner = createSession();
+    await owner.connect();
+    expect(owner.setMediaListening(true)).toBe(false);
+    expect(owner.getState().mediaListening).toBe(false);
+    const audioSession = { type: "auto" };
+    Object.assign(navigator, { audioSession });
+    expect(owner.setMediaListening(true)).toBe(true);
+    audioSession.type = "transient";
+    await owner.disconnect();
+    expect(audioSession.type).toBe("transient");
+  });
+
+  it("does not choose media playback while cancelled permission is outstanding", async () => {
+    Object.assign(navigator, {
+      userAgent: "iPhone",
+      audioSession: { type: "auto" },
+    });
+    let grant!: (stream: FakeMediaStream) => void;
+    browser.mediaDevices.getUserMedia.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          grant = resolve;
+        }),
+    );
+    const owner = createSession();
+    await owner.connect();
+    const opening = owner.openMicrophone();
+    await owner.closeMicrophone();
+    expect(owner.setMediaListening(true)).toBe(false);
+    const raw = new FakeMediaTrack();
+    grant(new FakeMediaStream([raw]));
+    await opening;
+    expect(raw.stop).toHaveBeenCalledOnce();
+    expect(owner.setMediaListening(true)).toBe(true);
+    expect(owner.setMediaListening(false)).toBe(true);
+  });
+
   it("joins in receive-only mode without requesting a microphone or creating a local audio track", async () => {
     const session = createSession();
     await session.connect();
@@ -1914,7 +2000,10 @@ describe("one-click channel sharing owns its exact audio track", () => {
     };
     const publish = vi.fn((track: unknown, _options: unknown) => {
       void _options;
-      return Promise.resolve(track === audio ? publication : undefined);
+      if (!(track instanceof FakeMediaTrack) || track === audio)
+        return Promise.resolve(undefined);
+      Object.assign(publication.track, { mediaStreamTrack: track });
+      return Promise.resolve(publication);
     });
     Object.assign(room.localParticipant, { publishTrack: publish });
     return {
@@ -1926,6 +2015,44 @@ describe("one-click channel sharing owns its exact audio track", () => {
       remove: room.localParticipant.unpublishTrack,
     };
   }
+
+  it("keeps the stereo send fader independent and never replaces a silent track", async () => {
+    const { session, publish, publication, remove, audio } = await fixture();
+    session.updateSettings({ ...settings, shareGain: 0 });
+    await session.startAudioShare();
+    const ctx = FakeAudioContext.instances[0]!;
+    const sendGain = ctx.gains.at(-1)!;
+    const outgoing = publication.track.mediaStreamTrack;
+    expect(outgoing).not.toBe(audio);
+    expect(sendGain.gain.writes[1]).toMatchObject({ kind: "set", value: 0 });
+    expect(ctx.compressors).toHaveLength(1);
+    expect(ctx.destinations.at(-1)?.channelCount).toBe(2);
+    expect(sendGain.connections).toEqual([ctx.destinations.at(-1)]);
+    session.updateSettings({ ...settings, shareGain: 100 });
+    expect(sendGain.gain.value).toBe(0); // A passive update cannot lift a live mute.
+    for (const n of [100, 200, 50, 0, 101]) {
+      session.setShareGain(n);
+      session.updateSettings({
+        ...settings,
+        shareGain: n,
+        masterVolume: 0,
+        microphoneGain: 0,
+      });
+      expect(sendGain.gain.value).toBeCloseTo(n / 100);
+      expect(outgoing.enabled).toBe(true);
+      expect(audio.readyState).toBe("live");
+      expect(session.getState().audioShare).toBe("live");
+    }
+    expect(publish).toHaveBeenCalledOnce();
+    expect(remove).not.toHaveBeenCalled();
+    expect(session.getState().activeShareGain).toBe(101);
+    outgoing.dispatchEvent(new Event("ended"));
+    expect(audio.readyState).toBe("ended");
+    expect(session.getState().activeShareGain).toBeNull();
+    expect(remove).toHaveBeenCalledExactlyOnceWith(outgoing);
+    expect(sendGain.connections).toHaveLength(0);
+    expect(ctx.state).toBe("running");
+  });
 
   it("keeps shared audio and the microphone live as ordinary participants join and leave", async () => {
     const { session, room, audio } = await fixture();
@@ -1978,7 +2105,8 @@ describe("one-click channel sharing owns its exact audio track", () => {
       expect(remove).not.toHaveBeenCalled();
       expect(browser.mediaDevices.getUserMedia).not.toHaveBeenCalled();
       session.stopAudioShare();
-      expect(remove).toHaveBeenCalledWith(audio);
+      expect(remove).toHaveBeenCalledWith(publication.track.mediaStreamTrack);
+      expect(publication.track.mediaStreamTrack.readyState).toBe("ended");
       expect(audio.readyState).toBe("ended");
       expect(session.getState()).toMatchObject({
         audioShare: "idle",
@@ -2008,11 +2136,11 @@ describe("one-click channel sharing owns its exact audio track", () => {
   );
 
   it("does not use getUserMedia, microphone modes or PTT gates to start, mute or stop a share", async () => {
-    const { session, publish, remove, audio } = await fixture();
+    const { session, publish, remove, audio, publication } = await fixture();
     await Promise.all([session.startAudioShare(), session.startAudioShare()]);
     expect(captureChannelAudio).toHaveBeenCalledOnce();
     expect(publish).toHaveBeenCalledExactlyOnceWith(
-      audio,
+      publication.track.mediaStreamTrack,
       expect.objectContaining({
         source: "screen_share_audio",
         forceStereo: true,
@@ -2034,11 +2162,11 @@ describe("one-click channel sharing owns its exact audio track", () => {
     expect(audio.enabled).toBe(true);
     await session.closeMicrophone();
     expect(audio.readyState).toBe("live");
-    expect(remove).not.toHaveBeenCalledWith(audio);
+    expect(remove).not.toHaveBeenCalledWith(publication.track.mediaStreamTrack);
     await session.openMicrophone(false);
     session.stopAudioShare();
     expect(audio.readyState).toBe("ended");
-    expect(remove).toHaveBeenCalledWith(audio);
+    expect(remove).toHaveBeenCalledWith(publication.track.mediaStreamTrack);
     expect(session.getState()).toMatchObject({
       audioShare: "idle",
       microphone: "transmitting",
@@ -2089,7 +2217,8 @@ describe("one-click channel sharing owns its exact audio track", () => {
     const pending = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    publish.mockImplementationOnce(async () => {
+    publish.mockImplementationOnce(async (track) => {
+      Object.assign(publication.track, { mediaStreamTrack: track });
       await pending;
       return publication;
     });
@@ -2102,12 +2231,19 @@ describe("one-click channel sharing owns its exact audio track", () => {
       audio: next as unknown as MediaStreamTrack,
       source: "tab",
     });
-    publish.mockResolvedValueOnce(second);
+    publish.mockImplementationOnce((track) => {
+      Object.assign(second.track, { mediaStreamTrack: track });
+      return Promise.resolve(second);
+    });
     await session.startAudioShare();
     finish();
     await late;
-    expect(remove).toHaveBeenCalledExactlyOnceWith(audio);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(
+      publication.track.mediaStreamTrack,
+    );
     expect(next.readyState).toBe("live");
+    expect(second.track.mediaStreamTrack.readyState).toBe("live");
+    expect(publication.track.mediaStreamTrack.readyState).toBe("ended");
     expect(session.getState().audioShare).toBe("live");
   });
 

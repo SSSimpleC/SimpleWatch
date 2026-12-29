@@ -31,6 +31,7 @@ export function normalizeVoiceSettings(settings: VoiceSettings): VoiceSettings {
     masterVolume: volumeGain(settings.masterVolume, 100, 50) * 100,
     participantVolumes,
     ...sharedVolumeSettings(settings.sharedVolumes),
+    shareGain: volumeGain(settings.shareGain ?? 100, 200) * 100,
     microphoneGain: volumeGain(settings.microphoneGain, 200) * 100,
     inputDeviceId: settings.inputDeviceId,
     ...(settings.outputDeviceId

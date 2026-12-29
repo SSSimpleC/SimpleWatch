@@ -41,6 +41,7 @@
 .share-line svg {
   color: var(--accent);
 }
+.voice-options .recover-shares,
 .voice-options .share-line .share-action,
 .channel-dock .channel-share-stop,
 .room-shell .channel-share-stop {
@@ -54,6 +55,12 @@
   white-space: nowrap;
   pointer-events: auto;
   transition: background-color 0.2s var(--ease);
+}
+.voice-options .recover-shares {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 .voice-options .share-line .share-action[data-active="true"] {
   color: var(--danger);
@@ -155,8 +162,28 @@
   margin-top: 4px;
   min-width: 0;
 }
+@media (max-height: 440px) {
+  .voice-option-group.share-options {
+    gap: 3px;
+    padding-block: 0 8px;
+  }
+  .voice-options .share-options .share-level + .share-level {
+    padding-top: 3px;
+  }
+}
 .share-level .voice-level > label {
   color: var(--accent);
+}
+.voice-options .share-options .share-level {
+  margin-top: 0;
+  min-width: 0;
+}
+.voice-options .share-options .share-level + .share-level {
+  padding-top: 8px;
+  border-top: 1px solid var(--mix-divider);
+}
+.voice-options .share-send .voice-level > label {
+  color: var(--paper);
 }
 .voice-options .share-level .voice-level {
   grid-template-areas: "label label" "rail value";

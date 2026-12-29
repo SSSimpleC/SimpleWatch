@@ -1,3 +1,4 @@
+import { requestInput, releaseMediaListening } from "./media-listening.js";
 import { getMicrophoneGain, type AudioPreferences } from "../preferences.js";
 import {
   trackVoiceOwnerRelease,
@@ -111,6 +112,7 @@ export class LocalMicCheck {
       )
         throw new CheckError("当前浏览器不能安全地试音");
       this.deadline(30, "授权等待超时，已取消试音");
+      releaseMediaListening();
       const ctx = new AudioContext({ latencyHint: "interactive" });
       this.ctx = ctx;
       const graph = new VoiceAudioGraph(
@@ -149,10 +151,7 @@ export class LocalMicCheck {
         this.checkForeground();
         this.permissionPending = true;
         try {
-          return await navigator.mediaDevices.getUserMedia({
-            audio: constraints,
-            video: false,
-          });
+          return await requestInput(constraints);
         } finally {
           this.permissionPending = false;
         }

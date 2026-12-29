@@ -42,17 +42,23 @@ import "./voice-panel.css";
 import "./channel-share.css";
 
 export interface ShareControls {
+  setGain(this: void, value: number): void;
+  activeGain?: number | null;
+  interrupted?: boolean;
   stage: NonNullable<VoiceSessionState["audioShare"]>;
   error: string | null;
   source: ShareSource | null;
   start(this: void): void;
   cancelPending(this: void): void;
   stop(this: void): void;
+  refresh(this: void): Promise<boolean>;
   senders: readonly VoiceParticipantState[];
   adjust(this: void, accountId: string, volume: number): void;
 }
 
 export interface VoicePanelProps {
+  mediaListening?: boolean;
+  onMediaListening?(this: void, enabled: boolean): boolean;
   channel?: ReactNode;
   immersive?: boolean;
   preferences: AudioPreferences;
@@ -269,9 +275,11 @@ export function SharedLevel({
   account,
   preferences,
   controls,
+  inMixer = false,
 }: {
   name: string;
   account: string;
+  inMixer?: boolean;
   preferences: AudioPreferences;
   controls: ShareControls;
 }) {
@@ -281,15 +289,16 @@ export function SharedLevel({
       <AudioLevelControl
         id={id}
         label={name + " 的共享音量"}
+        displayLabel={inMixer ? "收听 · " + name : name + " 的共享音量"}
         value={preferences.sharedVolumes?.[account] ?? 35}
-        maximum={100}
+        maximum={200}
         onChange={(volume) => controls.adjust(account, volume)}
       />
     </div>
   );
 }
 
-function shareStatus({ source, stage }: ShareControls) {
+function shareStatus({ source, stage, interrupted }: ShareControls) {
   const what = source === "application" ? "应用声音" : "标签页声音";
   switch (stage) {
     case "selecting":
@@ -297,7 +306,7 @@ function shareStatus({ source, stage }: ShareControls) {
     case "publishing":
       return "正在连接频道";
     case "live":
-      return what + "共享中";
+      return interrupted ? "共享暂停 · 请恢复声音" : what + "共享中";
     case "idle":
       return "频道声音共享已停止";
   }
@@ -325,9 +334,11 @@ export function ShareStop({
       <Icon name="tab-audio" size={17} />
       <span>
         {live
-          ? controls.source === "application"
-            ? "应用声音共享中"
-            : "声音共享中"
+          ? controls.interrupted
+            ? "共享暂停"
+            : controls.source === "application"
+              ? "应用声音共享中"
+              : "声音共享中"
           : controls.stage === "selecting"
             ? "正在选源"
             : "正在连接"}
@@ -339,18 +350,24 @@ export function ShareStop({
 
 function ShareSettings({
   controls,
+  preferences,
+  setGain,
   connected,
 }: {
   controls: ShareControls;
+  preferences: AudioPreferences;
+  setGain(this: void, gain: number): void;
   connected: boolean;
 }) {
+  const id = useId();
   const supported = supportsTabAudio();
   const active = controls.stage !== "idle";
   const live = controls.stage === "live";
   const owner = useRef(controls);
   owner.current = controls;
   useEffect(() => () => owner.current.cancelPending(), []);
-  if (!supported && !active && !controls.error) return null;
+  const canSend = supported || active;
+  if (!canSend && !controls.senders.length && !controls.error) return null;
   return (
     <section
       className="voice-option-group share-options"
@@ -361,33 +378,116 @@ function ShareSettings({
           <Icon name="tab-audio" size={19} />
           {active ? shareStatus(controls) : "共享声音"}
         </span>
-        <button
-          className="share-action"
-          type="button"
-          data-active={active}
-          disabled={!active && (!connected || !supported)}
-          onClick={active ? controls.stop : controls.start}
-          title={
-            active
-              ? undefined
-              : "仅共享声音，不共享画面。应用的其他窗口及通知声也可能被听到。"
-          }
-        >
-          {live
-            ? "停止共享声音"
-            : active
-              ? "取消共享"
-              : supportsApplicationAudio()
-                ? "选择应用窗口"
-                : "选择网页标签页"}
-        </button>
+        {canSend && (
+          <button
+            className="share-action"
+            type="button"
+            data-active={active}
+            disabled={!active && (!connected || !supported)}
+            onClick={active ? controls.stop : controls.start}
+            title={
+              active
+                ? undefined
+                : "仅共享声音，不共享画面。应用的其他窗口及通知声也可能被听到。"
+            }
+          >
+            {live
+              ? "停止共享声音"
+              : active
+                ? "取消共享"
+                : supportsApplicationAudio()
+                  ? "选择应用窗口"
+                  : "选择网页标签页"}
+          </button>
+        )}
       </div>
+      {canSend && (
+        <div className="share-level share-send">
+          <AudioLevelControl
+            id={id + "-send"}
+            label="共享发送音量"
+            displayLabel="我的发送音量"
+            value={
+              (active ? controls.activeGain : null) ??
+              preferences.shareGain ??
+              100
+            }
+            maximum={200}
+            onChange={setGain}
+          />
+        </div>
+      )}
+      {controls.senders.map(
+        (sender) =>
+          sender.accountId && (
+            <SharedLevel
+              key={sender.accountId}
+              name={sender.nickname}
+              account={sender.accountId}
+              controls={controls}
+              preferences={preferences}
+              inMixer
+            />
+          ),
+      )}
       {controls.error && (
         <p className="dock-tip" role="status">
           {controls.error}
         </p>
       )}
     </section>
+  );
+}
+
+function RefreshShareOutput({
+  refresh,
+}: {
+  refresh: ShareControls["refresh"];
+}) {
+  const [phase, setPhase] = useState<"idle" | "pending" | "done" | "failed">(
+    "idle",
+  );
+  const attempt = useRef(0);
+  useEffect(() => {
+    if (phase === "idle") return;
+    const id = window.setTimeout(
+      () => {
+        attempt.current++;
+        setPhase(phase === "pending" ? "failed" : "idle");
+      },
+      phase === "pending" ? 4000 : 2200,
+    );
+    return () => window.clearTimeout(id);
+  }, [phase]);
+  return (
+    <button
+      type="button"
+      className="recover-shares"
+      disabled={phase === "pending"}
+      onClick={() => {
+        const issued = ++attempt.current;
+        setPhase("pending");
+        void refresh().then(
+          (ok) => {
+            if (issued === attempt.current) setPhase(ok ? "done" : "failed");
+          },
+          () => {
+            if (issued === attempt.current) setPhase("failed");
+          },
+        );
+      }}
+    >
+      <Icon name="refresh" size={16} />
+      <span aria-live="polite">
+        {phase === "pending"
+          ? "正在刷新…"
+          : phase === "done"
+            ? "已刷新共享收听"
+            : phase === "failed"
+              ? "刷新失败，重试"
+              : "刷新共享收听"}
+      </span>
+    </button>
   );
 }
 
@@ -451,6 +551,7 @@ export function VoicePanel(props: VoicePanelProps) {
   }, []);
   const { preferences: p, microphone, connection } = props;
   const sharing = props.share && props.share.stage !== "idle";
+  const [routeDenied, setRouteDenied] = useState(false);
   const shared = props.share?.senders.some((sender) => sender.sharingAudio);
   const capturing = microphone === "armed" || microphone === "transmitting";
   const pending = microphone === "requesting";
@@ -947,6 +1048,8 @@ export function VoicePanel(props: VoicePanelProps) {
           {props.share && (
             <ShareSettings
               controls={props.share}
+              preferences={p}
+              setGain={props.share.setGain}
               connected={connection === "connected"}
             />
           )}
@@ -1023,6 +1126,28 @@ export function VoicePanel(props: VoicePanelProps) {
               onChange={(outputDeviceId) => update({ outputDeviceId })}
             />
             {expanded && warning && listeningMessage}
+            {props.mediaListening !== undefined &&
+              props.onMediaListening &&
+              connection === "connected" && (
+                <>
+                  <VoiceSwitch
+                    label={
+                      capturing || pending ? "媒体收听 · 请先关麦" : "媒体收听"
+                    }
+                    checked={props.mediaListening}
+                    disabled={capturing || pending}
+                    onChange={(value) =>
+                      setRouteDenied(!props.onMediaListening?.(value))
+                    }
+                  />
+                  {routeDenied && !capturing && !pending && (
+                    <p role="status">暂时无法切换，请稍后重试。</p>
+                  )}
+                  {props.mediaListening && (
+                    <p role="status">本页优先播放媒体，开麦时自动退出。</p>
+                  )}
+                </>
+              )}
             <AudioLevelControl
               label="语音总音量"
               id={id + "-volume"}
@@ -1074,13 +1199,18 @@ export function VoicePanel(props: VoicePanelProps) {
             </summary>
             <div className="voice-panel__fold">
               <p>{connectionText[connection]} · Opus</p>
-              <p>
-                {props.channels === 2
-                  ? "当前采集：双声道"
-                  : props.channels === 1
-                    ? "当前采集：单声道"
-                    : "采集声道尚未确认"}
-              </p>
+              {shared && props.share && (
+                <RefreshShareOutput refresh={props.share.refresh} />
+              )}
+              {capturing && (
+                <p>
+                  {props.channels === 2
+                    ? "麦克风采集：双声道"
+                    : props.channels === 1
+                      ? "麦克风采集：单声道"
+                      : "麦克风采集声道尚未确认"}
+                </p>
+              )}
               {p.mode !== "system" && (
                 <InputReport processing={props.inputProcessing} />
               )}
@@ -1292,10 +1422,12 @@ export function VoiceModeSelect({
 export function VoiceSwitch({
   label,
   checked,
+  disabled,
   onChange,
 }: {
   label: string;
   checked: boolean;
+  disabled?: boolean;
   onChange(this: void, value: boolean): void;
 }) {
   return (
@@ -1303,6 +1435,7 @@ export function VoiceSwitch({
       <span>{label}</span>
       <input
         type="checkbox"
+        disabled={disabled}
         checked={checked}
         onChange={(event) => onChange(event.target.checked)}
       />

@@ -32,7 +32,7 @@ describe("voice policy", () => {
       ...settings,
       sharedVolumes: { [member]: 200, guest: 70 },
     });
-    expect(result.sharedVolumes).toEqual({ [member]: 100 });
+    expect(result.sharedVolumes).toEqual({ [member]: 200 });
     expect(result.participantVolumes).toEqual({ [member]: 350 });
   });
 

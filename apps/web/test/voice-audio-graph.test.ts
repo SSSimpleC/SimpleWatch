@@ -100,6 +100,33 @@ describe("voice audio graph ownership", () => {
     expect(graph.trackCount).toBe(0);
   });
 
+  it("only rebinds music after a route change, keeping a muted fader and live mic untouched", async () => {
+    const ctx = new FakeAudioContext();
+    await ctx.resume();
+    const graph = new VoiceAudioGraph(ctx as unknown as AudioContext, 50);
+    const mic = new FakeMediaTrack(),
+      music = new FakeMediaTrack();
+    graph.addTrack("voice", mic as unknown as MediaStreamTrack, 100);
+    graph.addTrack("music", music as unknown as MediaStreamTrack, 0, true);
+    const muted = ctx.gains.at(-1)!;
+    const [speech, oldMusic] = ctx.sources;
+    expect(await graph.refreshShares()).toBe(true);
+    expect(oldMusic?.disconnect).toHaveBeenCalledOnce();
+    expect(speech?.disconnect).not.toHaveBeenCalled();
+    expect(muted.gain.value).toBe(0);
+    expect(ctx.sources.at(-1)?.connections).toEqual([muted]);
+    expect(FakeAudioElement.instances).toHaveLength(2);
+    expect(FakeAudioElement.instances[1]?.muted).toBe(true);
+    expect(FakeAudioElement.instances[1]?.pause).not.toHaveBeenCalled();
+    expect(FakeAudioElement.instances[1]?.play).toHaveBeenCalledOnce();
+    expect(graph.trackCount).toBe(2);
+    expect(music.stop).not.toHaveBeenCalled();
+    expect(mic.stop).not.toHaveBeenCalled();
+    graph.removeTrack("music");
+    expect(await graph.refreshShares()).toBe(false);
+    await graph.destroy();
+  });
+
   it("uses one audible graph and only permanently silent native decoder bridges", async () => {
     const context = new FakeAudioContext();
     const graph = new VoiceAudioGraph(context as unknown as AudioContext, 50);

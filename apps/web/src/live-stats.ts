@@ -12,6 +12,9 @@ export interface LiveViewerStats {
   readonly bitrateMbps: number | null;
   /** Audio RTP payload delivered to this browser, not the OBS encoder setting. */
   readonly audioKbps: number | null;
+  readonly audioLossPercent?: number | null;
+  readonly audioConcealmentPercent?: number | null;
+  readonly audioStretchPercent?: number | null;
   readonly freezes: number | null;
   readonly packetLossPercent: number | null;
   readonly rttMs: number | null;
@@ -90,6 +93,12 @@ interface Sample {
 }
 
 interface AudioSample {
+  readonly packets: number | null;
+  readonly lost: number | null;
+  readonly samples: number | null;
+  readonly concealed: number | null;
+  readonly inserted: number | null;
+  readonly removed: number | null;
   readonly id: string;
   readonly atMs: number;
   readonly bytes: number | null;
@@ -221,6 +230,12 @@ export class LiveStatsSampler {
           id: `${audio.id}:${typeof audio.ssrc === "number" || typeof audio.ssrc === "string" ? audio.ssrc : ""}`,
           atMs: finite(audio.timestamp) ?? context.atMs,
           bytes: finite(audio.bytesReceived),
+          packets: finite(audio.packetsReceived),
+          lost: finite(audio.packetsLost),
+          samples: finite(audio.totalSamplesReceived),
+          concealed: finite(audio.concealedSamples),
+          inserted: finite(audio.insertedSamplesForDeceleration),
+          removed: finite(audio.removedSamplesForAcceleration),
         }
       : null;
     this.previousAudio = currentAudio;
@@ -252,6 +267,16 @@ export class LiveStatsSampler {
       audioElapsedMs <= 5000
         ? counterDelta(currentAudio.bytes, lastAudio.bytes)
         : null;
+    const audioDelta = (key: keyof Omit<AudioSample, "id" | "atMs">) =>
+      audioBytes !== null && lastAudio && currentAudio
+        ? counterDelta(currentAudio[key], lastAudio[key])
+        : null;
+    const audioPackets = audioDelta("packets"),
+      audioLost = audioDelta("lost");
+    const samples = audioDelta("samples"),
+      concealed = audioDelta("concealed");
+    const inserted = audioDelta("inserted"),
+      removed = audioDelta("removed");
     const received = delta("packets");
     const lost = delta("lost");
     const decodedFramesPerSecond = rate(delta("decoded"), elapsed);
@@ -281,6 +306,20 @@ export class LiveStatsSampler {
     return {
       videoCodec,
       bitrateMbps: bytes === null ? null : (bytes * 8) / elapsed / 1_000_000,
+      audioLossPercent:
+        audioPackets !== null &&
+        audioLost !== null &&
+        audioPackets + audioLost > 0
+          ? (100 * audioLost) / (audioPackets + audioLost)
+          : null,
+      audioConcealmentPercent:
+        samples && concealed !== null && concealed <= samples
+          ? (100 * concealed) / samples
+          : null,
+      audioStretchPercent:
+        samples && inserted !== null && removed !== null
+          ? (100 * (inserted + removed)) / samples
+          : null,
       audioKbps: audioBytes === null ? null : (audioBytes * 8) / audioElapsedMs,
       freezes,
       packetLossPercent,

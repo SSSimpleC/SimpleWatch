@@ -302,6 +302,9 @@ export function RoomPage() {
   const playoutIntent = useRef<Playout>("auto");
   const [playout, setPlayout] = useState<Playout | null>(null);
   const [playoutFailed, setPlayoutFailed] = useState(false);
+  const [separateSound, setSeparateSound] = useState(false);
+  const [soundRouteFailed, setSoundRouteFailed] = useState(false);
+  const soundTurn = useRef(0);
   const liveReaderGenerationRef = useRef(0);
   const liveRetryTimerRef = useRef(0);
   const rejectedLiveTracksRef = useRef(0);
@@ -2803,6 +2806,9 @@ export function RoomPage() {
     liveReaderRef.current?.close();
     liveReaderRef.current = null;
     setPlayout(null);
+    ++soundTurn.current;
+    setSeparateSound(false);
+    setSoundRouteFailed(false);
     setPlayoutFailed(false);
     liveStreamRef.current?.getTracks().forEach((track) => track.stop());
     liveStreamRef.current = null;
@@ -2822,6 +2828,17 @@ export function RoomPage() {
     stalledNoticeSent.current = true;
     setLiveStalled(true);
     setLiveNotice(stalledNotice);
+  }
+
+  async function selectSoundRoute(separate: boolean) {
+    const video = videoRef.current;
+    if (!video) return;
+    const turn = ++soundTurn.current;
+    setSoundRouteFailed(false);
+    const ok = await programOutput.selectLiveOutput(video, separate);
+    if (turn !== soundTurn.current || video !== videoRef.current) return;
+    if (ok) setSeparateSound(separate);
+    setSoundRouteFailed(!ok);
   }
 
   function selectPlayout(mode: Playout) {
@@ -3401,6 +3418,8 @@ export function RoomPage() {
         readyState: video?.readyState,
         networkState: video?.networkState,
         comparisonMode: playbackComparisonRef.current,
+        audioPath: isLive && !isHost ? programOutput.liveOutput : null,
+        outputBlocked: programBlocked,
         muted: video ? programOutput.level(video) === 0 : undefined,
         paused: video?.paused,
         seeking: video?.seeking,
@@ -4969,6 +4988,33 @@ export function RoomPage() {
                 )}
                 {isLive && !isHost && (
                   <>
+                    {liveProgramState === "playing" &&
+                      typeof AudioContext !== "undefined" && (
+                        <label className="room-compare">
+                          直播声音
+                          <select
+                            aria-label="直播声音"
+                            value={separateSound ? "separate" : "auto"}
+                            onChange={(event) =>
+                              void selectSoundRoute(
+                                event.target.value === "separate",
+                              )
+                            }
+                          >
+                            <option value="auto">
+                              {programOutput.needsLiveBus
+                                ? "自动 · 当前音量需独立输出"
+                                : "自动"}
+                            </option>
+                            <option value="separate">
+                              独立输出 · 音色异常时试用
+                            </option>
+                          </select>
+                        </label>
+                      )}
+                    {soundRouteFailed && (
+                      <p role="status">无法切换声音输出，已保留原路径。</p>
+                    )}
                     {playout && (
                       <label className="room-compare">
                         直播缓冲
@@ -5005,6 +5051,30 @@ export function RoomPage() {
                         <dd>{liveStats?.audioKbps?.toFixed(0) ?? "—"} kbps</dd>
                       </div>
                       <div>
+                        <dt>音频丢包</dt>
+                        <dd>
+                          {liveStats?.audioLossPercent?.toFixed(2) ?? "—"}%
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>音频补样</dt>
+                        <dd>
+                          {liveStats?.audioConcealmentPercent?.toFixed(2) ??
+                            "—"}
+                          %
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>声音路径</dt>
+                        <dd>
+                          {programOutput.liveOutput === null
+                            ? "—"
+                            : programOutput.liveOutput === "native"
+                              ? "原生"
+                              : "独立"}
+                        </dd>
+                      </div>
+                      <div>
                         <dt>新增停顿</dt>
                         <dd>{liveStats?.freezes ?? "—"}</dd>
                       </div>
@@ -5030,7 +5100,7 @@ export function RoomPage() {
                         </dd>
                       </div>
                       <div>
-                        <dt>丢包</dt>
+                        <dt>视频丢包</dt>
                         <dd>
                           {liveStats?.packetLossPercent?.toFixed(2) ?? "—"}%
                         </dd>

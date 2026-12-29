@@ -5,6 +5,8 @@ export interface VoiceStatsSample {
   jitterMs: number | null;
   jitterBufferMs: number | null;
   concealedSamples: number | null;
+  concealmentPercent: number | null;
+  stretchPercent: number | null;
   roundTripTimeMs: number | null;
   sampledAtMs: number | null;
 }
@@ -23,6 +25,10 @@ interface AudioStatsRow {
   jitterBufferDelay?: number;
   jitterBufferEmittedCount?: number;
   concealedSamples?: number;
+  totalSamplesReceived?: number;
+  insertedSamplesForDeceleration?: number;
+  removedSamplesForAcceleration?: number;
+  ssrc?: number;
   roundTripTime?: number;
   selectedCandidatePairId?: string;
   currentRoundTripTime?: number;
@@ -37,6 +43,8 @@ export const emptyVoiceStats: VoiceStatsSample = {
   jitterMs: null,
   jitterBufferMs: null,
   concealedSamples: null,
+  concealmentPercent: null,
+  stretchPercent: null,
   roundTripTimeMs: null,
   sampledAtMs: null,
 };
@@ -78,6 +86,10 @@ export class VoiceStatsAccumulator {
     let emitted = 0;
     let concealed = 0;
     let hasConcealed = false;
+    let repaired = 0,
+      adjusted = 0,
+      repairBase = 0,
+      adjustmentBase = 0;
     for (const { key, report } of reports) {
       const selectedPairs = new Set<string>();
       report.forEach((raw) => {
@@ -98,7 +110,7 @@ export class VoiceStatsAccumulator {
         )
           transportRtts.push(row.currentRoundTripTime * 1000);
         if (row.kind !== "audio" && row.mediaType !== "audio") return;
-        const id = `${key}:${row.id}`;
+        const id = `${key}:${row.id}:${row.ssrc ?? ""}`;
         if (next.has(id)) return;
         next.set(id, row);
         const previous = this.previous.get(id);
@@ -143,6 +155,28 @@ export class VoiceStatsAccumulator {
               row.concealedSamples,
               previous?.concealedSamples,
             );
+            const samples = delta(
+              row.totalSamplesReceived,
+              previous?.totalSamplesReceived,
+            );
+            if (samples && elapsed <= 5000) {
+              if (hidden !== null && hidden <= samples) {
+                repaired += hidden;
+                repairBase += samples;
+              }
+              const inserted = delta(
+                row.insertedSamplesForDeceleration,
+                previous?.insertedSamplesForDeceleration,
+              );
+              const removed = delta(
+                row.removedSamplesForAcceleration,
+                previous?.removedSamplesForAcceleration,
+              );
+              if (inserted !== null && removed !== null) {
+                adjusted += inserted + removed;
+                adjustmentBase += samples;
+              }
+            }
             if (hidden !== null) {
               concealed += hidden;
               hasConcealed = true;
@@ -171,6 +205,8 @@ export class VoiceStatsAccumulator {
       jitterMs: jitters.length ? Math.max(...jitters) : null,
       jitterBufferMs: emitted > 0 ? (bufferDelay / emitted) * 1000 : null,
       concealedSamples: hasConcealed ? concealed : null,
+      concealmentPercent: repairBase ? (repaired * 100) / repairBase : null,
+      stretchPercent: adjustmentBase ? (adjusted * 100) / adjustmentBase : null,
       roundTripTimeMs: rtts.length
         ? Math.max(...rtts)
         : transportRtts.length

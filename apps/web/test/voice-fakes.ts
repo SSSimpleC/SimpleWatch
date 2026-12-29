@@ -116,7 +116,9 @@ export class FakeAudioElement extends EventTarget {
   }
 }
 export class FakeDestination extends FakeAudioNode {
-  readonly stream = new FakeMediaStream([new FakeMediaTrack()]);
+  readonly stream = new FakeMediaStream([
+    new FakeMediaTrack({ channelCount: 2 }),
+  ]);
 }
 
 export class FakeAudioContext extends EventTarget {
@@ -148,8 +150,8 @@ export class FakeAudioContext extends EventTarget {
     this.analysers.push(node);
     return node;
   }
-  createMediaStreamSource() {
-    const node = new FakeAudioNode();
+  createMediaStreamSource(mediaStream?: FakeMediaStream) {
+    const node = Object.assign(new FakeAudioNode(), { mediaStream });
     this.sources.push(node);
     return node;
   }

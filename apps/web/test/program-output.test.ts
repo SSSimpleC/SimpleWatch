@@ -238,3 +238,84 @@ it("silences paused live Web Audio and restores the latest mix on playback", () 
   expect(gain.cancelScheduledValues).not.toHaveBeenCalled();
   output.dispose();
 });
+
+it("compares live audio outputs without touching playback, another stream, or the user's level", async () => {
+  const { media, output, context, opened } = setup("native");
+  const stream = new Stream([{}]);
+  const video = media(stream);
+  output.unlock();
+  output.apply(video, mix);
+  expect(opened).not.toHaveBeenCalled();
+  expect(await output.selectLiveOutput(video, true)).toBe(true);
+  expect(video).toMatchObject({
+    muted: true,
+    currentTime: 37,
+    srcObject: stream,
+  });
+  expect(output.liveOutput).toBe("web-audio");
+  expect(video.volume).toBe(0);
+  video.muted = false;
+  video.dispatchEvent(new Event("volumechange"));
+  expect(video.muted).toBe(true);
+  expect(output.level(video)).toBe(0.4);
+  expect(context.createMediaStreamSource).toHaveBeenCalledOnce();
+  output.apply(video, { level: 0, priming: false });
+  expect(await output.selectLiveOutput(video, false)).toBe(true);
+  expect(video.muted).toBe(true);
+  expect(context.nodes[0]?.disconnect).toHaveBeenCalledOnce();
+  expect(output.liveOutput).toBe("native");
+  output.apply(video, mix);
+  video.dispatchEvent(new Event("volumechange"));
+  expect(video).toMatchObject({
+    volume: 0.4,
+    muted: false,
+    currentTime: 37,
+    srcObject: stream,
+  });
+  context.createMediaStreamSource.mockImplementationOnce(() => {
+    throw Error("unavailable");
+  });
+  expect(await output.selectLiveOutput(video, true)).toBe(false);
+  expect(video.muted).toBe(false);
+  expect(output.liveOutput).toBe("native");
+  output.release(video);
+  expect(output.liveOutput).toBeNull();
+  const vod = media();
+  output.apply(vod, mix);
+  expect(await output.selectLiveOutput(vod, true)).toBe(false);
+  expect(await output.selectLiveOutput(video, true)).toBe(false);
+  expect(context.createMediaElementSource).not.toHaveBeenCalled();
+  output.dispose();
+});
+
+it("ignores a late context resume after the listener exited live playback", async () => {
+  const { media, output, context } = setup("native");
+  const video = media(new Stream([{}]));
+  output.apply(video, mix);
+  context.state = "suspended";
+  const switching = output.selectLiveOutput(video, true);
+  output.release(video);
+  expect(await switching).toBe(false);
+  expect(context.createMediaStreamSource).not.toHaveBeenCalled();
+  expect(video.muted).toBe(false);
+  output.dispose();
+});
+
+it("expires an unfulfilled live resume and keeps the previous route", async () => {
+  vi.useFakeTimers();
+  try {
+    const { media, output, context } = setup("native");
+    const video = media(new Stream([{}]));
+    output.apply(video, mix);
+    context.state = "suspended";
+    context.resume.mockImplementationOnce(() => new Promise<void>(() => {}));
+    const attempt = output.selectLiveOutput(video, true);
+    await vi.advanceTimersByTimeAsync(2001);
+    expect(await attempt).toBe(false);
+    expect(video.muted).toBe(false);
+    expect(output.liveOutput).toBe("native");
+    output.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
+});

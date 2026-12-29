@@ -244,7 +244,7 @@ export function SettingsPage() {
       !(await confirmAction({
         title: "清除本机声音设置？",
         message:
-          "此浏览器中所有账户的声音设置都会恢复默认，已开启的麦克风将关闭。不会删除账户或影片。",
+          "此浏览器中所有账户的声音设置都会恢复默认，并关闭麦克风、停止共享声音。不会删除账户或影片。",
         confirm: "清除设置",
         danger: true,
       })) ||

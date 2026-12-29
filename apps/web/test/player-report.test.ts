@@ -20,6 +20,8 @@ describe("bounded local playback report", () => {
         token: secret,
         cookie: secret,
         codec: "hevc",
+        audioPath: "web-audio",
+        outputBlocked: true,
         playbackRate: 1.05,
         bufferedAheadSec: 15,
         positionDriftSec: 1.4,
@@ -50,6 +52,8 @@ describe("bounded local playback report", () => {
         sdp: secret,
         ice: secret,
         rttMs: 63,
+        audioConcealmentPercent: 0.3,
+        audioStretchPercent: 1.2,
         motion: {
           p99Ms: 52,
           sourceP99Ms: 20,
@@ -65,8 +69,14 @@ describe("bounded local playback report", () => {
     );
     expect(JSON.parse(text)).toMatchObject({
       buildId,
-      live: { motion: { p99Ms: 52, sourceP99Ms: 20, arrivalP99Ms: 46 } },
+      live: {
+        audioConcealmentPercent: 0.3,
+        audioStretchPercent: 1.2,
+        motion: { p99Ms: 52, sourceP99Ms: 20, arrivalP99Ms: 46 },
+      },
       program: {
+        audioPath: "web-audio",
+        outputBlocked: true,
         playbackRate: 1.05,
         bufferedAheadSec: 15,
         effects: { rateWrites: 2, lastAction: "rate:drift" },

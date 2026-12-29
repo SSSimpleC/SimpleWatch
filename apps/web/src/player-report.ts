@@ -244,6 +244,8 @@ export function buildPlayerReport(input: PlayerReportInput, at = new Date()) {
         "mpeg4",
         "unknown",
       ]),
+      audioPath: choice(program.audioPath, ["native", "web-audio"]),
+      outputBlocked: flag(program.outputBlocked),
       muted: flag(program.muted),
       paused: flag(program.paused),
       seeking: flag(program.seeking),
@@ -254,6 +256,9 @@ export function buildPlayerReport(input: PlayerReportInput, at = new Date()) {
       ...numbers(live, [
         "bitrateMbps",
         "audioKbps",
+        "audioLossPercent",
+        "audioConcealmentPercent",
+        "audioStretchPercent",
         "freezes",
         "packetLossPercent",
         "rttMs",

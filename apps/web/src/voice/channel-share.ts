@@ -9,6 +9,7 @@ import {
   validateChannelAudio,
   tabAudioErrorMessage,
 } from "./tab-audio.js";
+import { routeShare } from "./share-output.js";
 import type { VoiceSessionState } from "./types.js";
 
 type SharePatch = Pick<
@@ -20,6 +21,7 @@ interface Share {
   readonly abort: AbortController;
   readonly room: Room;
   capture?: Awaited<ReturnType<typeof captureChannelAudio>>;
+  output?: ReturnType<typeof routeShare>;
   published?: LocalTrackPublication;
   resumeUntil?: number;
   deadline?: ReturnType<typeof setTimeout>;
@@ -32,7 +34,14 @@ export class ChannelShare {
 
   constructor(private readonly report: (change: SharePatch) => void) {}
 
-  async start(room: Room): Promise<void> {
+  private gain = 100;
+
+  setGain(gain: number) {
+    this.gain = gain;
+    this.active?.output?.adjust(gain);
+  }
+
+  async start(room: Room, context: AudioContext): Promise<void> {
     if (this.active) return;
     if (navigator.onLine === false) {
       this.report({
@@ -75,15 +84,43 @@ export class ChannelShare {
         { once: true, signal },
       );
       validateChannelAudio(audio, source);
+      if (context.state !== "running") {
+        this.stop("音频引擎未启动，请恢复声音后再共享。");
+        return;
+      }
       this.report({
         audioShare: "publishing",
         audioShareError: null,
         audioShareSource: source,
       });
-      await this.publish(share, audio);
+      try {
+        share.output = routeShare(context, audio, this.gain);
+      } catch {
+        this.stop("无法建立立体声输出，请重新选择音源。");
+        return;
+      }
+      const { track } = share.output;
+      track.addEventListener(
+        "ended",
+        () => {
+          if (this.active === share) this.stop("共享音轨已结束。");
+        },
+        { once: true, signal },
+      );
+      await this.publish(share, track);
     } catch (error) {
       if (this.active === share) this.stop(tabAudioErrorMessage(error));
     }
+  }
+
+  get captureRate() {
+    const raw = this.active?.capture?.audio;
+    if (!raw || raw.readyState !== "live") return null;
+    return raw.getSettings().sampleRate ?? null;
+  }
+
+  get senderTrack() {
+    return this.active?.published?.track;
   }
 
   cancelPending() {
@@ -156,8 +193,12 @@ export class ChannelShare {
       (publication.isUpstreamPaused &&
         !audio.muted &&
         performance.now() >= (share.resumeUntil ?? 0)) ||
+      !share.output ||
+      share.output.track.readyState !== "live" ||
+      !share.output.track.enabled ||
+      (share.output.track.getSettings().channelCount ?? 2) !== 2 ||
       !publication.track ||
-      publication.track.mediaStreamTrack !== audio
+      publication.track.mediaStreamTrack !== share.output.track
     ) {
       this.stop("共享连接已中断，请重新选择音源。");
       return false;
@@ -175,7 +216,9 @@ export class ChannelShare {
     // unfinished publish will retire its own exact track when it settles.
     const audio = share.capture?.audio;
     if (audio?.readyState === "live") audio.stop();
-    if (share.published && audio) this.retire(share.room, audio);
+    share.output?.close();
+    if (share.published && share.output)
+      this.retire(share.room, share.output.track);
     this.report({
       audioShare: "idle",
       audioShareSource: null,

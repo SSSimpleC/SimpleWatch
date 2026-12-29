@@ -1,4 +1,9 @@
 import {
+  hasMediaListening,
+  requestInput,
+  tryMediaListening,
+} from "./media-listening.js";
+import {
   DisconnectReason,
   LocalAudioTrack,
   Room,
@@ -107,7 +112,11 @@ class MonoMicrophone extends LocalAudioTrack {
 export class VoiceSession {
   private settings: VoiceSettings;
   private members: readonly VoiceMember[];
-  private state: VoiceSessionState = { ...initialVoiceState };
+  private state: VoiceSessionState = {
+    ...initialVoiceState,
+    ...(hasMediaListening() && { mediaListening: false }),
+  };
+  private releaseListening: (() => void) | undefined;
   private readonly tabs: VoiceTabCoordinator;
   private room: Room | null = null;
   private graph: VoiceAudioGraph | null = null;
@@ -116,7 +125,12 @@ export class VoiceSession {
   private capture: MicrophoneCapture | null = null;
   private readonly remotes = new Map<string, RemoteVoice>();
   private readonly share = new ChannelShare((change) => {
-    this.patch(change);
+    this.patch({
+      ...change,
+      ...(change.audioShare === "idle"
+        ? { activeShareGain: null, audioShareInterrupted: false }
+        : {}),
+    });
     this.updateMicrophoneRate();
   });
   private readonly speechUntil = new Map<string, number>();
@@ -136,6 +150,8 @@ export class VoiceSession {
   private meterTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private readonly accumulator = new VoiceStatsAccumulator();
+  private readonly shareAccumulator = new VoiceStatsAccumulator();
+  private shareStats: VoiceStatsSample = { ...emptyVoiceStats };
   private stats: VoiceStatsSample = { ...emptyVoiceStats };
   private statsPending = false;
   private lastContextTime = 0;
@@ -186,6 +202,33 @@ export class VoiceSession {
     return this.state;
   }
 
+  setMediaListening(enabled: boolean) {
+    if (!enabled) {
+      this.releaseListening?.();
+      return true;
+    }
+    if (
+      this.disposed ||
+      this.state.connection !== "connected" ||
+      this.capture ||
+      this.opening ||
+      this.preparingInput ||
+      this.microphoneClosing ||
+      (this.state.microphone !== "off" && this.state.microphone !== "error")
+    )
+      return false;
+    if (this.releaseListening) return true;
+    const release = tryMediaListening(() => {
+      this.releaseListening = undefined;
+      this.patch({ mediaListening: false });
+    });
+    if (!release) return false;
+    this.releaseListening = release;
+    this.patch({ mediaListening: true });
+    void this.enableAudio();
+    return true;
+  }
+
   startAudioShare(): Promise<void> {
     if (
       !this.room ||
@@ -195,7 +238,43 @@ export class VoiceSession {
       document.visibilityState !== "visible"
     )
       return Promise.resolve();
-    return this.share.start(this.room);
+    if (this.graph.context.state !== "running") void this.enableAudio();
+    if (this.state.audioShare && this.state.audioShare !== "idle")
+      return Promise.resolve();
+    if (this.clockStalled) {
+      void this.enableAudio();
+      this.patch({ audioShareError: "音频引擎暂停，请恢复声音后再共享。" });
+      return Promise.resolve();
+    }
+    this.setShareGain(this.settings.shareGain ?? 100);
+    return this.share.start(this.room, this.graph.context);
+  }
+
+  // Only a direct edit in the page owning the capture may change the
+  // active sender. Other tabs can change next-start defaults, not unmute it.
+  setShareGain(value: number) {
+    if (!Number.isFinite(value) || this.disposed) return;
+    const activeShareGain = Math.max(0, Math.min(200, Math.round(value)));
+    this.share.setGain(activeShareGain);
+    this.patch({ activeShareGain });
+  }
+
+  async refreshSharedAudio() {
+    const graph = this.graph;
+    if (!graph || this.disposed || this.state.connection !== "connected")
+      return false;
+    if (graph.context.state !== "running") await this.enableAudio();
+    if (
+      graph !== this.graph ||
+      this.disposed ||
+      graph.context.state !== "running"
+    )
+      return false;
+    try {
+      return (await graph.refreshShares()) && graph === this.graph;
+    } catch {
+      return false;
+    }
   }
 
   cancelPendingShare() {
@@ -577,6 +656,7 @@ export class VoiceSession {
       return Promise.resolve();
     if (this.opening) return this.opening;
     if (this.capture) return Promise.resolve();
+    this.releaseListening?.();
     void this.enableAudio();
     const generation = ++this.captureGeneration;
     this.pttOwner = null;
@@ -621,10 +701,7 @@ export class VoiceSession {
       if (this.microphoneClosing) await this.microphoneClosing;
       if (!this.captureIsCurrent(room, generation)) return;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: constraints,
-          video: false,
-        });
+        stream = await requestInput(constraints);
       } catch (error) {
         if (
           !isRelaxableCaptureError(error) ||
@@ -632,10 +709,7 @@ export class VoiceSession {
         )
           throw error;
         constraints = captureConstraints(settings, true);
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: constraints,
-          video: false,
-        });
+        stream = await requestInput(constraints);
       }
       if (!this.captureIsCurrent(room, generation)) return;
       const raw = stream.getAudioTracks()[0];
@@ -1030,6 +1104,13 @@ export class VoiceSession {
       captureChannels: this.state.captureChannels,
       captureChannelsConfirmed: this.state.captureChannelsConfirmed,
       contextState: this.graph?.context.state ?? "closed",
+      contextRateHz: this.graph?.context.sampleRate ?? null,
+      shareCaptureHz: this.share.captureRate,
+      shareSendKbps: this.shareStats.sendBitrateKbps,
+      shareReceiveKbps: this.shareStats.receiveBitrateKbps,
+      shareLossPercent: this.shareStats.packetLossPercent,
+      shareConcealmentPercent: this.shareStats.concealmentPercent,
+      shareStretchPercent: this.shareStats.stretchPercent,
       inputLevel: this.state.inputLevel,
       inputOverloaded: this.state.inputOverloaded,
       outputOverloaded: this.state.outputOverloaded,
@@ -1064,6 +1145,7 @@ export class VoiceSession {
         publication.trackSid,
         track.mediaStreamTrack,
         this.remoteVolume(participant.identity, shared),
+        shared,
       );
       this.refreshParticipants();
     });
@@ -1477,6 +1559,10 @@ export class VoiceSession {
     ) {
       this.state = { ...this.state, output: "interrupted" };
     }
+    const interrupted =
+      this.state.audioShare === "live" && (!running || this.clockStalled);
+    if (interrupted !== !!this.state.audioShareInterrupted)
+      this.state = { ...this.state, audioShareInterrupted: interrupted };
     this.lastContextTime = time;
     const output = graph.readLevels();
     const input = this.capture?.processor.readLevel() ?? {
@@ -1499,33 +1585,55 @@ export class VoiceSession {
     try {
       if (this.capture && this.state.inputProcessing)
         this.patch({ inputProcessing: readInputProcessing(this.capture.raw) });
-      const tracks = [...this.remotes]
-        .filter(([, remote]) => !remote.shared)
-        .map(([key, remote]) => ({
-          key,
-          track: remote.track,
-        }));
+      const tracks = [...this.remotes].map(([key, { track, shared }]) => ({
+        key,
+        track,
+        shared,
+      }));
+      const local = this.capture?.local;
+      const sender = this.share.senderTrack;
       const reports = await Promise.all(
-        tracks.map(async ({ key, track }) => ({
-          key,
-          report: await track.getRTCStatsReport().catch(() => undefined),
-        })),
+        [
+          ...tracks,
+          { key: "local", track: local, shared: false },
+          { key: "outgoing-share", track: sender, shared: true },
+        ].map(async ({ key, track, shared }) => {
+          try {
+            const report = await track?.getRTCStatsReport?.();
+            if (report) return { key, track, shared, report };
+          } catch {
+            /* A single retired track must not invalidate the others. */
+          }
+          return null;
+        }),
       );
-      const localReport = await this.capture?.local
-        .getRTCStatsReport()
-        .catch(() => undefined);
-      if (localReport) reports.push({ key: "local", report: localReport });
-      if (generation !== this.generation || this.disposed) return;
-      this.stats = this.accumulator.sample(
-        reports.filter(
-          (item): item is { key: string; report: RTCStatsReport } =>
-            Boolean(item.report),
-        ),
-        Date.now(),
-      );
+      if (generation !== this.generation || this.disposed || !this.room) return;
+      type Sample = { key: string; report: RTCStatsReport };
+      const speech: Sample[] = [],
+        music: Sample[] = [];
+      for (const entry of reports) {
+        if (!entry) continue;
+        const { key, track, report, shared } = entry;
+        if (
+          track !==
+          (key === "local"
+            ? this.capture?.local
+            : key === "outgoing-share"
+              ? this.share.senderTrack
+              : this.remotes.get(key)?.track)
+        )
+          continue;
+        (shared ? music : speech).push({ key, report });
+      }
+      const now = Date.now();
+      this.stats = this.accumulator.sample(speech, now);
+      this.shareStats = this.shareAccumulator.sample(music, now);
     } catch {
       // Stats are optional observations, never a reason to interrupt audio or create rejection loops.
-      if (generation === this.generation) this.stats = { ...emptyVoiceStats };
+      if (generation === this.generation) {
+        this.stats = { ...emptyVoiceStats };
+        this.shareStats = { ...emptyVoiceStats };
+      }
     } finally {
       this.statsPending = false;
     }
@@ -1555,6 +1663,7 @@ export class VoiceSession {
 
   private async finishLeavingTransport(): Promise<void> {
     ++this.generation;
+    this.releaseListening?.();
     this.share.stop();
     this.mixedSpeakers.clear();
     this.speechUntil.clear();
@@ -1582,6 +1691,8 @@ export class VoiceSession {
     await graph?.destroy().catch(() => undefined);
     this.remotes.clear();
     this.accumulator.reset();
+    this.shareAccumulator.reset();
+    this.shareStats = { ...emptyVoiceStats };
     this.stats = { ...emptyVoiceStats };
     this.patch({
       participants: [],
@@ -1677,6 +1788,8 @@ export class VoiceSession {
 
   private readonly onVisibilityChange = (): void => {
     this.accumulator.reset();
+    this.shareAccumulator.reset();
+    this.shareStats = { ...emptyVoiceStats };
     this.stats = { ...emptyVoiceStats };
     this.lastContextAdvanceAt = performance.now();
     if (document.visibilityState !== "visible") {

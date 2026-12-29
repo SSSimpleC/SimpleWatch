@@ -515,6 +515,8 @@ export function useAccountVoice(
   useEffect(
     () =>
       subscribeAudioPreferenceResets(() => {
+        session.current?.setMediaListening(false);
+        session.current?.stopAudioShare();
         ++command.current;
         micIntent.revoke();
         setRestoreBlocked(false);
@@ -689,6 +691,25 @@ export function useAccountVoice(
       setRestoreBlocked(false);
       setMicrophoneOnEntry(accountId, enabled);
     },
+    setMediaListening: (enabled: boolean) => {
+      const { accountId } = latest.current;
+      if (
+        !accountId ||
+        useSession.getState().account?.id !== accountId ||
+        useSession.getState().signedOut
+      )
+        return false;
+      if (!session.current?.setMediaListening(enabled)) return false;
+      if (enabled) {
+        ++command.current;
+        cancelRestore.current?.();
+        micIntent.revoke();
+        setRestoreBlocked(false);
+      }
+      return true;
+    },
+    refreshSharedAudio: () =>
+      session.current?.refreshSharedAudio() ?? Promise.resolve(false),
     retryOutputDevice: () => {
       void session.current?.retryOutputDevice();
     },
@@ -696,6 +717,25 @@ export function useAccountVoice(
       void session.current?.enableAudio();
     },
     toggleMicrophone,
+    changeShareGain: (gain: number) => {
+      const { accountId } = latest.current;
+      if (
+        !accountId ||
+        !Number.isFinite(gain) ||
+        useSession.getState().account?.id !== accountId ||
+        useSession.getState().signedOut
+      )
+        return;
+      const shareGain = Math.max(0, Math.min(200, Math.round(gain)));
+      const owner = session.current;
+      if (
+        owner &&
+        owner.getState().audioShare &&
+        owner.getState().audioShare !== "idle"
+      )
+        owner.setShareGain(shareGain);
+      savePreferences((current) => ({ ...current, shareGain }), accountId);
+    },
     startAudioShare: () => {
       const { accountId, enabled } = latest.current;
       if (

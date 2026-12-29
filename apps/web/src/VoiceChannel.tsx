@@ -102,15 +102,23 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     selfName: account?.username ?? "自己",
     connection: voiceState === "closed" ? "idle" : voiceState,
     output: voice.state.output,
+    ...(voice.state.mediaListening !== undefined && {
+      mediaListening: voice.state.mediaListening,
+      onMediaListening: voice.setMediaListening,
+    }),
     noiseState: voice.state.noiseState ?? "off",
     inputProcessing: voice.state.inputProcessing ?? null,
     share: {
       stage: voice.state.audioShare ?? "idle",
+      setGain: voice.changeShareGain,
+      activeGain: voice.state.activeShareGain ?? null,
+      interrupted: voice.state.audioShareInterrupted ?? false,
       source: voice.state.audioShareSource ?? null,
       error: voice.state.audioShareError ?? null,
       start: voice.startAudioShare,
       cancelPending: voice.cancelPendingShare,
       stop: voice.stopAudioShare,
+      refresh: voice.refreshSharedAudio,
       senders: voice.state.participants.filter(
         (p) => p.connected && p.sharingAudio && p.accountId,
       ),
@@ -151,7 +159,49 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
             value: `${voice.diagnostics.targetBitrateKbps} kbps · 单声道`,
           },
           ...(voice.state.audioShare === "live"
-            ? [{ label: "共享上限", value: "128 kbps · 立体声" }]
+            ? [
+                { label: "共享上限", value: "128 kbps · 立体声" },
+                {
+                  label: "共享采集",
+                  value: voice.diagnostics.shareCaptureHz
+                    ? voice.diagnostics.shareCaptureHz / 1000 + " kHz"
+                    : "—",
+                },
+                {
+                  label: "共享发送",
+                  value:
+                    (voice.diagnostics.shareSendKbps?.toFixed(1) ?? "—") +
+                    " kbps",
+                },
+              ]
+            : []),
+          ...(voice.state.participants.some((p) => p.sharingAudio)
+            ? [
+                {
+                  label: "共享接收",
+                  value:
+                    (voice.diagnostics.shareReceiveKbps?.toFixed(1) ?? "—") +
+                    " kbps",
+                },
+                {
+                  label: "共享丢包",
+                  value:
+                    (voice.diagnostics.shareLossPercent?.toFixed(2) ?? "—") +
+                    "%",
+                },
+                {
+                  label: "共享补样",
+                  value:
+                    (voice.diagnostics.shareConcealmentPercent?.toFixed(2) ??
+                      "—") + "%",
+                },
+                {
+                  label: "缓冲增删样本",
+                  value:
+                    (voice.diagnostics.shareStretchPercent?.toFixed(2) ?? "—") +
+                    "%",
+                },
+              ]
             : []),
           {
             label: "麦克风发送",
@@ -166,7 +216,7 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
             value: `${voice.diagnostics.roundTripTimeMs?.toFixed(0) ?? "—"} ms`,
           },
           {
-            label: "丢包",
+            label: "人声丢包",
             value: `${voice.diagnostics.packetLossPercent?.toFixed(1) ?? "—"}%`,
           },
           {
@@ -176,6 +226,12 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
           {
             label: "接收缓冲",
             value: `${voice.diagnostics.jitterBufferMs?.toFixed(1) ?? "—"} ms`,
+          },
+          {
+            label: "混音采样率",
+            value: voice.diagnostics.contextRateHz
+              ? voice.diagnostics.contextRateHz / 1000 + " kHz"
+              : "—",
           },
           {
             label: "音频引擎",

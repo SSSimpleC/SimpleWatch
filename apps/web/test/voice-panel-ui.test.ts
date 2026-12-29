@@ -91,7 +91,8 @@ describe("voice mixer UI contract", () => {
     expect(html).toContain("已加入语音频道");
     expect(html).toContain("启用语音收听");
     expect(html).toContain("麦克风关闭 · 未采集");
-    expect(html).toContain("采集声道尚未确认");
+    expect(html).not.toContain("采集声道尚未确认");
+    expect(render({ microphone: "armed" })).toContain("麦克风采集声道尚未确认");
     expect(html).not.toContain("麦克风已接通");
   });
 
@@ -215,15 +216,27 @@ describe("voice mixer UI contract", () => {
     expect(html).not.toContain("麦克风关闭 · 未采集");
   });
 
+  it("shows media listening only when supported, and keeps it locked while armed or opening", () => {
+    expect(render()).not.toContain("媒体收听");
+    const media = { mediaListening: false, onMediaListening: () => true };
+    expect(render(media)).toContain("媒体收听");
+    for (const microphone of ["requesting", "armed", "transmitting"] as const) {
+      expect(render({ ...media, microphone })).toMatch(
+        /媒体收听 · 请先关麦<\/span><input type="checkbox" disabled/,
+      );
+    }
+  });
+
   it("does not pretend browser controls are Apple's system microphone modes", () => {
     const html = render({
       preferences: { ...createDefaultAudioPreferences(), mode: "original" },
+      microphone: "transmitting",
       channels: 1,
     });
     expect(html).toContain("原声（建议佩戴耳机）");
     expect(html).toContain("系统处理不一定关闭");
     expect(html).toContain("网页不能替你选择或确认这些模式");
-    expect(html).toContain("当前采集：单声道");
+    expect(html).toContain("麦克风采集：单声道");
     expect(html).not.toContain('<option value="voice-isolation"');
     expect(html).toContain("共享时人声降到 80 kbps");
     expect(html).toContain("共享声音独立传输，立体声最高 128 kbps");

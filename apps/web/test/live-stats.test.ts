@@ -241,6 +241,12 @@ describe("live statistics windows", () => {
         timestamp: at,
         ssrc,
         bytesReceived: 1000 + at * 24,
+        packetsReceived: at * 0.049,
+        packetsLost: at * 0.001,
+        totalSamplesReceived: at * 48,
+        concealedSamples: at * 0.48,
+        insertedSamplesForDeceleration: at * 0.24,
+        removedSamplesForAcceleration: at * 0.48,
       });
       return map as unknown as RTCStatsReport;
     }
@@ -258,6 +264,9 @@ describe("live statistics windows", () => {
     const measured = await sampler.sample(peer, context(1000));
     expect(measured).toMatchObject({
       audioKbps: 192,
+      audioLossPercent: 2,
+      audioConcealmentPercent: 1,
+      audioStretchPercent: 1.5,
       freezes: 1,
       health: "degraded",
     });
@@ -269,6 +278,9 @@ describe("live statistics windows", () => {
     expect(livePlaybackFields(measured, 200, false, 1)).toEqual({ fps: null });
     expect(await sampler.sample(peer, context(2000))).toMatchObject({
       audioKbps: null,
+      audioLossPercent: null,
+      audioConcealmentPercent: null,
+      audioStretchPercent: null,
       bitrateMbps: 4,
     });
   });

@@ -30,6 +30,7 @@ export const isNoiseLevel = (level: unknown): level is NoiseLevel =>
 export interface VoiceSettings {
   masterVolume: number;
   participantVolumes: Readonly<Record<string, number>>;
+  shareGain?: number;
   sharedVolumes?: Readonly<Record<string, number>>;
   microphoneGain: number;
   inputDeviceId: string;
@@ -88,9 +89,12 @@ export interface VoiceParticipantState {
 }
 
 export interface VoiceSessionState {
+  mediaListening?: boolean;
   inputProcessing?: InputProcessing | null;
   audioShare?: "selecting" | "publishing" | "live" | "idle";
   audioShareSource?: ShareSource | null;
+  activeShareGain?: number | null;
+  audioShareInterrupted?: boolean;
   audioShareError?: string | null;
   noiseState?: NoiseState;
   temporaryMicGain?: number;
@@ -127,6 +131,13 @@ export interface VoiceDiagnostics {
   captureChannels: 1 | 2 | null;
   captureChannelsConfirmed: boolean;
   contextState: string;
+  contextRateHz?: number | null;
+  shareCaptureHz?: number | null;
+  shareSendKbps?: number | null;
+  shareReceiveKbps?: number | null;
+  shareLossPercent?: number | null;
+  shareConcealmentPercent?: number | null;
+  shareStretchPercent?: number | null;
   inputLevel: number;
   inputOverloaded: boolean;
   outputOverloaded: boolean;

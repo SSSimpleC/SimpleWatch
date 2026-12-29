@@ -79,6 +79,33 @@ describe("voice aggregate diagnostics", () => {
     expect(JSON.stringify(result)).not.toContain("secret-identity");
   });
 
+  it("counts only available samples on the same stream, never a replaced receiver", () => {
+    const s = new VoiceStatsAccumulator();
+    function read(at: number, ssrc: number) {
+      return s.sample(
+        [
+          {
+            key: "tab",
+            report: report(at, {
+              ssrc,
+              totalSamplesReceived: at * 50,
+              insertedSamplesForDeceleration: at * 0.5,
+              removedSamplesForAcceleration: at * 0.25,
+            }),
+          },
+        ],
+        at,
+      );
+    }
+    expect(read(0, 1).concealmentPercent).toBeNull();
+    expect(read(1000, 1)).toMatchObject({
+      concealmentPercent: 4,
+      stretchPercent: 1.5,
+    });
+    expect(read(2000, 2).concealmentPercent).toBeNull();
+    expect(read(9000, 2).stretchPercent).toBeNull();
+  });
+
   it("does not invent counters or use a retired track's history", () => {
     const stats = new VoiceStatsAccumulator();
     stats.sample([{ key: "old", report: report(0) }], 0);

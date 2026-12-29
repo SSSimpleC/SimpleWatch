@@ -163,6 +163,7 @@ describe("local program ducking", () => {
     const after = voiceMixSettings(current, guests, "mic-a");
     expect(JSON.stringify(after)).toBe(JSON.stringify(before));
     expect(after).toEqual({
+      shareGain: 100,
       masterVolume: 50,
       participantVolumes: { [member]: 215, ...guests },
       microphoneGain: 145,
@@ -177,6 +178,7 @@ describe("local program ducking", () => {
       "mic-b",
     );
     expect(changed).toEqual({
+      shareGain: 100,
       masterVolume: 0,
       participantVolumes: { [member]: 0, "member:guest": 0 },
       microphoneGain: 100,
@@ -357,9 +359,11 @@ describe("account-scoped audio preferences", () => {
       340,
     );
     delete prior.sharedVolumes;
+    delete prior.shareGain;
     localStorage.setItem(key, stored(prior));
     const prefs = loadPreferences(owner);
     expect(prefs.sharedVolumes).toEqual({});
+    expect(prefs.shareGain).toBe(100);
     expect(voiceMixSettings(prefs, {}, "")).not.toHaveProperty("sharedVolumes");
     expect(withSharedVolume(prefs, "guest", 50)).toBe(prefs);
     expect(withSharedVolume(prefs, member, NaN)).toBe(prefs);
@@ -376,11 +380,30 @@ describe("account-scoped audio preferences", () => {
     const saved = loadPreferences(owner);
     expect(voiceMixSettings(saved, {}, "")).toMatchObject({
       participantVolumes: { [member]: 340 },
-      sharedVolumes: { [member]: 0, [otherOwner]: 100 },
+      sharedVolumes: { [member]: 0, [otherOwner]: 200 },
     });
     expect(loadPreferences(otherOwner).sharedVolumes).toEqual({});
-    savePreferences({ ...saved, sharedVolumes: { guest: 51 } }, owner);
-    expect(loadPreferences(owner)).toBe(saved);
+    for (const [gain, clamped] of [
+      [220, 200],
+      [0, 0],
+      [70, 70],
+      [-100, 0],
+    ] as const) {
+      savePreferences((current) => ({ ...current, shareGain: gain }), owner);
+      const newValue = localStorage.getItem(key);
+      expect(newValue).not.toContain('"shareGain":');
+      window.dispatchEvent(
+        Object.assign(new Event("storage"), { key, newValue }),
+      );
+      expect(voiceMixSettings(loadPreferences(owner), {}, "")).toMatchObject({
+        shareGain: clamped,
+        sharedVolumes: { [member]: 0, [otherOwner]: 200 },
+      });
+    }
+    expect(loadPreferences(otherOwner).shareGain).toBe(100);
+    const current = loadPreferences(owner);
+    savePreferences({ ...current, sharedVolumes: { guest: 51 } }, owner);
+    expect(loadPreferences(owner)).toBe(current);
     expect(localStorage.getItem(key)).not.toContain("guest");
   });
 
@@ -471,7 +494,12 @@ describe("account-scoped audio preferences", () => {
     expect(migrated).toEqual({ ...previous, duckPercent: 50 });
     expect(programOutputVolume(migrated, true)).toBeCloseTo(0.36);
     purgeNonAudioStorage();
-    expect(localStorage.getItem(key)).toBe(stored(migrated));
+    const record = localStorage.getItem(key);
+    expect(record).not.toContain('"shareGain":');
+    window.dispatchEvent(
+      Object.assign(new Event("storage"), { key, newValue: record }),
+    );
+    expect(loadPreferences(owner)).toEqual(migrated);
   });
 
   it.each([0, 64, 100])("persists %i%% per account", (duckPercent) => {

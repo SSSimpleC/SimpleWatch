@@ -24,6 +24,7 @@ export interface AudioPreferences {
   duckPercent: number;
   mode: VoiceMode;
   participantVolumes: Record<string, number>;
+  shareGain?: number;
   sharedVolumes?: Record<string, number>;
   participantPreviousVolumes: Record<string, number>;
   microphoneGains: Record<string, number>;
@@ -60,6 +61,7 @@ export function createDefaultAudioPreferences(): AudioPreferences {
     soundCues: true,
     noiseLevel: 2,
     participantVolumes: {},
+    shareGain: 100,
     sharedVolumes: {},
     participantPreviousVolumes: {},
     microphoneGains: {},
@@ -117,7 +119,10 @@ export function audioPreferencesKey(accountId: string): string | null {
 function readStored(key: string): AudioPreferences | null {
   if (incompleteReset || untrustedRecords.has(key)) return null;
   try {
-    return decodeStoredPreferences(localStorage.getItem(key));
+    return decodeStoredPreferences(
+      localStorage.getItem(key),
+      key.slice(prefix.length),
+    );
   } catch {
     untrustedRecords.add(key);
     return null;
@@ -212,7 +217,7 @@ export function setMicrophoneOnEntry(
 
 function persist(key: string, next: AudioPreferences): void {
   try {
-    const serialized = JSON.stringify({ version: 3, preferences: next });
+    const serialized = serializePreferences(key, next);
     if (serialized.length > maximumStoredLength)
       throw new Error("Audio preferences too large");
     localStorage.setItem(key, serialized);
@@ -291,14 +296,14 @@ export function purgeNonAudioStorage(): void {
       const accountId = key.startsWith(prefix) ? key.slice(prefix.length) : "";
       const safe =
         !incompleteReset && accountPattern.test(accountId)
-          ? decodeStoredPreferences(localStorage.getItem(key))
+          ? decodeStoredPreferences(
+              localStorage.getItem(key),
+              key.slice(prefix.length),
+            )
           : null;
       if (safe) {
         if (untrustedRecords.has(key)) safe.microphoneOnEntry = false;
-        localStorage.setItem(
-          key,
-          JSON.stringify({ version: 3, preferences: safe }),
-        );
+        localStorage.setItem(key, serializePreferences(key, safe));
       } else {
         localStorage.removeItem(key);
         memory.delete(key);
@@ -349,6 +354,7 @@ export function voiceMixSettings(
       ...transientVolumes,
     },
     ...sharedVolumeSettings(preferences.sharedVolumes),
+    shareGain: preferences.shareGain ?? 100,
     // Only a mute follows an exact selection onto an unidentified track.
     microphoneGain:
       !activeDeviceId && getMicrophoneGain(preferences) === 0
@@ -399,7 +405,7 @@ export function withSharedVolume(
     ...preferences,
     sharedVolumes: {
       ...preferences.sharedVolumes,
-      [accountId]: clamp(volume, 100),
+      [accountId]: clamp(volume, 200),
     },
   };
 }
@@ -410,7 +416,7 @@ export function sharedVolumeSettings(
   const sharedVolumes: Record<string, number> = {};
   for (const [accountId, volume] of Object.entries(volumes ?? {})) {
     if (accountPattern.test(accountId) && Number.isFinite(volume))
-      sharedVolumes[accountId] = clamp(volume, 100);
+      sharedVolumes[accountId] = clamp(volume, 200);
   }
   return Object.keys(sharedVolumes).length ? { sharedVolumes } : {};
 }
@@ -455,8 +461,24 @@ export function toggleParticipantVolume(
   );
 }
 
+// Keep the on-disk v3 contract readable by tabs opened before this release.
+// The local account never receives its own share: its entry is the send fader.
+// Never feed that entry back into the remote participants' mixer.
+function serializePreferences(key: string, settings: AudioPreferences) {
+  const { shareGain = 100, ...preferences } = settings;
+  const owner = key.slice(prefix.length);
+  const levels = { ...preferences.sharedVolumes };
+  if (shareGain === 100) delete levels[owner];
+  else levels[owner] = shareGain;
+  return JSON.stringify({
+    version: 3,
+    preferences: { ...preferences, sharedVolumes: levels },
+  });
+}
+
 function decodeStoredPreferences(
   value: string | null,
+  owner: string,
 ): AudioPreferences | null {
   if (!value || value.length > maximumStoredLength) return null;
   try {
@@ -484,6 +506,13 @@ function decodeStoredPreferences(
     // The old opt-in was scoped to entry into a screening. It did not
     // grant permission to transmit in the lobby, settings or the studio.
     if (settings && envelope.version === 2) settings.microphoneOnEntry = false;
+    if (
+      settings?.sharedVolumes &&
+      Object.hasOwn(settings.sharedVolumes, owner)
+    ) {
+      settings.shareGain = settings.sharedVolumes[owner]!;
+      delete settings.sharedVolumes[owner];
+    }
     return settings;
   } catch {
     return null;
@@ -495,7 +524,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     !isRecord(value) ||
     // Legacy v2/v3 records predate tab volume. Keep exact-key validation for
     // all existing fields, including the microphone opt-in.
-    !hasOnlyKeys({ sharedVolumes: {}, ...value }, [
+    !hasOnlyKeys({ shareGain: 100, sharedVolumes: {}, ...value }, [
       "programVolume",
       "callVolume",
       "previousCallVolume",
@@ -511,12 +540,14 @@ function validatePreferences(value: unknown): AudioPreferences | null {
       "mode",
       "participantVolumes",
       "sharedVolumes",
+      "shareGain",
       "participantPreviousVolumes",
       "microphoneGains",
     ])
   )
     return null;
   if (
+    (value.shareGain !== undefined && !isFiniteNumber(value.shareGain)) ||
     !isFiniteNumber(value.programVolume) ||
     !isFiniteNumber(value.callVolume) ||
     !isFiniteNumber(value.previousCallVolume) ||
@@ -545,7 +576,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
   const sharedVolumes =
     value.sharedVolumes === undefined
       ? {}
-      : validateLevels(value.sharedVolumes, 100, (key) =>
+      : validateLevels(value.sharedVolumes, 200, (key) =>
           accountPattern.test(key),
         );
   const participantPreviousVolumes = validateLevels(
@@ -581,6 +612,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     mode: value.mode,
     participantVolumes,
     sharedVolumes,
+    shareGain: clamp(value.shareGain ?? 100, 200),
     participantPreviousVolumes,
     microphoneGains,
   };

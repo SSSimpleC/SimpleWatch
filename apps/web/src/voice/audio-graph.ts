@@ -4,6 +4,7 @@ import type {
   TrackProcessor,
 } from "livekit-client";
 import { volumeGain } from "./policy.js";
+import { connectStereoGuard } from "./stereo-guard.js";
 import { SpeechLine } from "./speech-line.js";
 import type { NoiseLevel, NoiseState } from "./types.js";
 import { VoiceOutputDevice, type VoiceSinkState } from "./output-device.js";
@@ -90,6 +91,8 @@ function makeAnalyser(context: AudioContext): AnalyserNode {
 interface RemotePath {
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
+  shared: boolean;
+  volume: number;
   analyser: AnalyserNode;
   playback: HTMLAudioElement;
   switchingSink: boolean;
@@ -104,6 +107,8 @@ export class VoiceAudioGraph {
   private readonly master: GainNode;
   private readonly cues: LocalCuePlayer;
   private readonly compressor: DynamicsCompressorNode;
+  private sharedBus: GainNode | undefined;
+  private releaseGuard: (() => void) | undefined;
   private readonly outputGate: GainNode;
   private readonly outputAnalyser: AnalyserNode;
   private readonly paths = new Map<string, RemotePath>();
@@ -139,23 +144,46 @@ export class VoiceAudioGraph {
     this.outputAnalyser.connect(context.destination);
   }
 
-  addTrack(key: string, track: MediaStreamTrack, volume: number): void {
+  private musicBus() {
+    if (this.sharedBus) return this.sharedBus;
+    const bus = this.context.createGain();
+    setVoiceGain(bus.gain, this.masterLevel, this.context.currentTime, true);
+    // Apply headphone changes to both buses. Only speech and cues use the
+    // voice compressor. Gate the sum at the selected sink exactly once.
+    this.outputGate.disconnect();
+    this.releaseGuard = connectStereoGuard(
+      this.context,
+      this.outputGate,
+      this.outputAnalyser,
+    );
+    bus.connect(this.outputGate);
+    this.sharedBus = bus;
+    return bus;
+  }
+
+  addTrack(
+    key: string,
+    track: MediaStreamTrack,
+    volume: number,
+    shared = false,
+  ): void {
     if (this.disposed) return;
     this.removeTrack(key);
     const stream = new MediaStream([track]);
     const source = this.context.createMediaStreamSource(stream);
+    const bus = shared ? this.musicBus() : this.master;
     const gain = this.context.createGain();
     const analyser = makeAnalyser(this.context);
     // Restore before connecting: a saved mute must never emit a full-volume frame.
     setVoiceGain(
       gain.gain,
-      volumeGain(volume, 500),
+      volumeGain(volume, shared ? 200 : 500),
       this.context.currentTime,
       true,
     );
     source.connect(gain);
     gain.connect(analyser);
-    analyser.connect(this.master);
+    analyser.connect(bus);
     // Chromium can receive RTP without advancing its remote audio decoder when
     // a stream only feeds Web Audio. See Chromium issues:
     // https://issues.chromium.org/issues/40094084
@@ -177,6 +205,8 @@ export class VoiceAudioGraph {
     const path = {
       source,
       gain,
+      shared,
+      volume,
       analyser,
       playback,
       switchingSink: false,
@@ -216,6 +246,45 @@ export class VoiceAudioGraph {
       void this.syncBridgeSink(path);
   }
 
+  /** Rebind the browser's local media sources after a route/clock change.
+   * Do not call replaceTrack, change subscriptions, restart the microphone or
+   * fetch fresh capture permission. Keep the volume, selected sink and gate. */
+  async refreshShares(): Promise<boolean> {
+    if (this.disposed || this.context.state === "closed") return false;
+    const pending: Promise<boolean>[] = [];
+    for (const path of this.paths.values()) {
+      if (!path.shared || !path.active) continue;
+      const track = path.source.mediaStream.getAudioTracks()[0];
+      if (!track || track.readyState !== "live") continue;
+      const stream = new MediaStream([track]);
+      const source = this.context.createMediaStreamSource(stream);
+      const previous = path.source;
+      // Keep the muted playout bridge alive. Replacing srcObject would
+      // interrupt the working decoder and can trigger a new autoplay gate.
+      try {
+        source.connect(path.gain);
+        previous.disconnect();
+      } catch {
+        source.disconnect();
+        return false;
+      }
+      path.source = source;
+      pending.push(
+        (path.playbackBlocked ? this.playBridge(path) : Promise.resolve()).then(
+          () => path.active && path.source === source,
+          () => false,
+        ),
+      );
+    }
+    if (!pending.length) return false;
+    const results = await Promise.all(pending);
+    return (
+      !this.disposed &&
+      results.every(Boolean) &&
+      this.context.state === "running"
+    );
+  }
+
   /** Retry silent playout in the same user gesture as the shared context resume. */
   async resumePlayback(): Promise<void> {
     await Promise.all(
@@ -245,12 +314,13 @@ export class VoiceAudioGraph {
 
   setTrackVolume(key: string, volume: number): void {
     const path = this.paths.get(key);
-    if (path)
-      setVoiceGain(
-        path.gain.gain,
-        volumeGain(volume, 500),
-        this.context.currentTime,
-      );
+    if (!path || path.volume === volume) return;
+    path.volume = volume;
+    setVoiceGain(
+      path.gain.gain,
+      volumeGain(volume, path.shared ? 200 : 500),
+      this.context.currentTime,
+    );
   }
 
   removeTrack(key: string): void {
@@ -268,6 +338,17 @@ export class VoiceAudioGraph {
     path.gain.disconnect();
     path.analyser.disconnect();
     this.paths.delete(key);
+    if (
+      path.shared &&
+      !this.disposed &&
+      ![...this.paths.values()].some((other) => other.shared)
+    ) {
+      this.sharedBus?.disconnect();
+      this.sharedBus = undefined;
+      this.releaseGuard?.();
+      this.releaseGuard = undefined;
+      this.outputGate.connect(this.outputAnalyser);
+    }
     // Remote MediaStreamTracks belong to LiveKit, not to this mixer.
   }
 
@@ -285,6 +366,8 @@ export class VoiceAudioGraph {
     const now = this.context.currentTime;
     if (!fade) {
       setVoiceGain(this.master.gain, value, now, immediate);
+      if (this.sharedBus)
+        setVoiceGain(this.sharedBus.gain, value, now, immediate);
       this.syncOutputGate(immediate);
       return;
     }
@@ -293,6 +376,7 @@ export class VoiceAudioGraph {
     if (mute) this.cues.clear();
     const end = now + (mute ? 0.095 : 0.145);
     rampGain(this.master.gain, value, now, end - now);
+    if (this.sharedBus) rampGain(this.sharedBus.gain, value, now, end - now);
     const gate = this.outputGate.gain;
     gate.cancelScheduledValues(now);
     gate.setValueAtTime(1, now);
@@ -383,6 +467,8 @@ export class VoiceAudioGraph {
     this.silenceOutput();
     for (const key of this.paths.keys()) this.removeTrack(key);
     this.master.disconnect();
+    this.sharedBus?.disconnect();
+    this.releaseGuard?.();
     this.compressor.disconnect();
     this.outputGate.disconnect();
     this.outputAnalyser.disconnect();
@@ -499,7 +585,9 @@ export class MicrophoneGainProcessor implements TrackProcessor<
   }
 
   setVolume(volume: number): void {
-    this.volume = volumeGain(volume, 200) * 100;
+    const next = volumeGain(volume, 200) * 100;
+    if (this.volume === next) return;
+    this.volume = next;
     if (this.gain && this.context) {
       setVoiceGain(this.gain.gain, this.volume / 100, this.context.currentTime);
       if (this.sending || this.volume === 0) this.setSending(this.sending);
@@ -507,6 +595,7 @@ export class MicrophoneGainProcessor implements TrackProcessor<
   }
 
   setNoiseLevel(level: NoiseLevel): void {
+    if (level === this.intensity) return;
     this.intensity = level;
     this.speech?.setLevel(level);
   }

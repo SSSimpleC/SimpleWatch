@@ -3,9 +3,31 @@
 html:has(.channel-dock) {
   scroll-padding-bottom: var(--channel-dock-height, 92px);
 }
-#root:has(> .channel-dock)
-  > :is(.entry, .studio, .sound-space, .join-room-shell) {
+#root:has(> .channel-dock) > :is(.studio, .sound-space, .join-room-shell) {
   padding-bottom: calc(var(--channel-dock-height, 92px) + 18px);
+}
+/* The iPad keyboard may leave fixed layers behind after sign-in. Give the
+   lobby and dock their own rows, so only the poster can scroll. */
+#root:has(> .entry):has(> .channel-dock) {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  height: 100vh;
+  height: 100dvh;
+  height: var(--lobby-height, 100dvh);
+  background: #08101b;
+}
+#root:has(> .channel-dock) > .entry {
+  min-height: 0;
+  grid-row: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 12px;
+}
+#root:has(> .entry) > .channel-dock {
+  grid-row: 2;
+  position: relative;
+  padding-top: 4px;
+  min-width: 0;
 }
 #root:has(> .channel-dock) .studio-toast {
   bottom: calc(var(--channel-dock-height, 92px) + 10px);
@@ -17,7 +39,7 @@ body:has(.channel-members[open]) {
   #root:has(> .channel-dock) .entry .entry-dock {
     bottom: auto;
     top: max(10px, env(safe-area-inset-top));
-    right: calc(var(--entry-x) + 94px);
+    right: var(--entry-x);
   }
   #root:has(> .channel-dock) .entry-stage {
     padding-block: 8px;
@@ -83,40 +105,39 @@ body:has(.channel-members[open]) {
     font-size: 13px;
   }
 }
-.room-shell .voice-panel .channel-peers {
-  display: inline-flex;
-  justify-content: center;
-  align-items: center;
-  min-width: 44px;
+.room-shell .voice-panel .channel-membership[data-joined="true"] {
+  width: 44px;
   min-height: 44px;
-  padding: 0 8px;
-  font-size: 14px;
-  color: var(--muted);
+  flex: none;
+  padding: 0;
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border-radius: 50%;
 }
-.room-shell .voice-panel .channel-peers[data-connected="true"] {
-  color: var(--accent);
-  background: #83e6cf0f;
-  border-color: #83e6cf30;
+.room-shell .voice-panel .channel-membership[data-joined="true"] span,
+.room-shell[data-immersive="true"] .channel-membership span {
+  display: none;
 }
 .room-shell .voice-panel.channel-rejoin {
   display: flex;
   justify-content: center;
   align-items: center;
 }
-.room-shell .voice-panel.channel-rejoin .channel-peers {
+.room-shell .voice-panel.channel-rejoin .channel-membership {
   color: var(--accent);
   background-color: var(--panel);
   box-shadow: var(--glass-shadow);
 }
 @media (orientation: landscape) and (min-width: 530px) and (max-width: 960px) and (max-height: 610px) {
-  .room-shell[data-immersive="false"] .dock-main .channel-peers {
+  .room-shell[data-immersive="false"] .dock-main .channel-membership {
     padding: 0;
     gap: 3px;
     min-width: 44px;
     min-height: 40px;
   }
 }
-@media (max-width: 398px) {
+@media (max-width: 960px) {
   .room-shell[data-immersive="false"] .dock-main .dock-person .voice-avatar {
     display: none;
   }
@@ -169,31 +190,25 @@ body:has(.channel-members[open]) {
   padding-right: 6px;
   border-right: 1px solid var(--line);
 }
-.channel-peers {
-  flex: none;
-  padding: 0 10px;
-  min-height: 40px;
-  gap: 5px;
-  font-size: 14px;
-  border-radius: 22px;
-  color: var(--muted);
-}
-.channel-peers[data-connected="true"] {
+.channel-attendance {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 9px;
   color: var(--accent);
+  font: 600 15px/1.2 var(--sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.channel-peers b {
-  font: 600 14px/1 var(--mono);
+.channel-attendance span {
+  color: var(--muted);
+  font-weight: 500;
 }
-.channel-roster .channel-peers,
 .channel-avatar,
 .channel-console .dock-person {
   border: 0;
   background: transparent;
   min-height: 44px;
-}
-.channel-peers .channel-caption {
-  color: var(--paper);
-  margin-inline: 2px;
 }
 .channel-portraits {
   flex-wrap: wrap;
@@ -336,7 +351,7 @@ body:has(.channel-members[open]) {
   flex: none;
 }
 
-/* Both the in-room button and the global dock open this same mixer. */
+/* Member-specific sheet only. The room has its own anchored mixer. */
 .channel-members {
   --mix-tint: var(--accent);
   --mix-control: var(--line);
@@ -379,13 +394,6 @@ body:has(.channel-members[open]) {
   color: var(--paper);
   font-size: 18px;
 }
-.channel-members footer {
-  border-top: 1px solid var(--line);
-  padding: 10px;
-}
-.channel-members footer button {
-  width: 100%;
-}
 .channel-list {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -398,8 +406,38 @@ body:has(.channel-members[open]) {
 .channel-member {
   padding: 10px 0;
 }
-.channel-member + .channel-member {
+.member-actions {
+  padding-top: 10px;
+  margin-top: 10px;
   border-top: 1px solid var(--line);
+}
+.member-actions > span {
+  display: block;
+  font: 500 14px/1.5 var(--sans);
+  color: var(--paper);
+  margin-bottom: 6px;
+}
+.member-actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.member-actions > div > button {
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding: 0 6px;
+  gap: 5px;
+  font: 550 14px/1.4 var(--sans);
+  border-radius: 14px;
+  background: transparent;
+}
+.member-actions > div > .member-danger {
+  color: var(--danger);
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  border-color: color-mix(in srgb, currentColor 14%, transparent);
+}
+.member-actions > div > .member-danger:enabled:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, currentColor 14%, transparent);
 }
 .channel-member-row > div {
   margin: 0 auto 0 6px;
@@ -419,13 +457,13 @@ body:has(.channel-members[open]) {
   color: var(--danger);
 }
 @media (hover: hover) {
-  .channel-roster :is(.channel-avatar, .channel-peers):hover,
+  .channel-roster .channel-avatar:hover,
   .channel-console :is(.dock-more, .dock-person):hover {
     background: var(--line);
   }
 }
 @media (max-width: 720px), (max-height: 460px) {
-  .channel-roster .channel-peers .channel-caption {
+  .channel-roster .channel-attendance span {
     display: none;
   }
   .channel-console .dock-person-text {
@@ -460,7 +498,7 @@ body:has(.channel-members[open]) {
     padding: 0;
     margin: 0 0 6px;
   }
-  .channel-roster:has(.channel-portraits) .channel-peers .channel-caption {
+  .channel-roster:has(.channel-portraits) .channel-attendance span {
     display: inline;
   }
   .channel-roster:has(.channel-portraits) ~ .voice-panel .dock-main {
@@ -477,7 +515,7 @@ body:has(.channel-members[open]) {
     margin-right: 3px;
     padding-right: 2px;
   }
-  .channel-roster .channel-peers {
+  .channel-roster .channel-attendance {
     padding: 0 5px;
   }
 }
@@ -491,14 +529,11 @@ body:has(.channel-members[open]) {
   }
 }
 @media (max-width: 376px) {
-  .channel-roster:has(.channel-portraits) .channel-peers .channel-caption {
+  .channel-roster:has(.channel-portraits) .channel-attendance span {
     display: none;
   }
   .channel-roster:has(.channel-portraits) .channel-avatar {
     width: 44px;
-  }
-  .room-shell .voice-panel .channel-peers {
-    padding-inline: 5px;
   }
 }
 @media (max-width: 320px) {
@@ -510,15 +545,7 @@ body:has(.channel-members[open]) {
     grid-column: 1 / 4;
   }
 }
-.room-shell .channel-rejoin-label {
-  font-size: 14px;
-  white-space: nowrap;
-}
-.channel-rejoin .channel-rejoin-label + b,
-.room-shell[data-immersive="true"] .channel-rejoin-label {
-  display: none;
-}
-.room-shell .company-strip .channel-rejoin .channel-peers {
+.room-shell .company-strip .channel-rejoin .channel-membership {
   flex-direction: column;
   padding: 10px 8px;
 }
@@ -535,9 +562,7 @@ body:has(.channel-members[open]) {
   .channel-console:has(.channel-avatar:nth-child(4)) .dock-person-text {
     display: none;
   }
-  .channel-console:has(.channel-avatar:nth-child(4))
-    .channel-peers
-    .channel-caption {
+  .channel-console:has(.channel-avatar:nth-child(4)) .channel-attendance span {
     display: none;
   }
   .channel-console .voice-panel__desktop > .voice-panel__ptt span {
@@ -550,7 +575,7 @@ body:has(.channel-members[open]) {
     padding-right: 3px;
     margin-right: 3px;
   }
-  .channel-console:has(.voice-panel__ptt) .channel-peers {
+  .channel-console:has(.voice-panel__ptt) .channel-attendance {
     padding-inline: 3px;
   }
   .channel-console:has(.voice-panel__ptt)
@@ -563,8 +588,8 @@ body:has(.channel-members[open]) {
 @media (max-width: 398px) {
   .channel-console
     .channel-roster:has(.channel-avatar:nth-child(5))
-    .channel-peers
-    .channel-caption {
+    .channel-attendance
+    span {
     display: none;
   }
 }

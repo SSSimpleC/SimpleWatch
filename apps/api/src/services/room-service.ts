@@ -639,6 +639,7 @@ export class RoomService {
         playbackStatus: true,
         livePipeline: true,
         liveReceiver: true,
+        liveMotion: true,
       },
     };
   }

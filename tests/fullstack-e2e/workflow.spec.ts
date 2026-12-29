@@ -56,12 +56,10 @@ test("real admin creates a room and a second browser joins read-only", async ({
   await expect(member.getByRole("heading", { name: "连接诊断" })).toBeVisible();
   await member.goBack();
   await expect(member.getByText("同场观众")).toBeVisible();
-  await page.getByRole("button", { name: "管理同场成员" }).click();
   await page
-    .locator(".seat-list li")
-    .filter({ hasText: "Simple" })
-    .getByRole("button", { name: "移出" })
+    .getByRole("button", { name: "调节 Simple 收听音量", exact: true })
     .click();
+  await page.getByRole("button", { name: "移出 Simple", exact: true }).click();
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "确认移出", exact: true })

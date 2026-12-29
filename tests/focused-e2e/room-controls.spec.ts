@@ -24,12 +24,10 @@ test("host controls progress while a kicked member is disconnected", async ({
   await expect(member.getByText("同场观众")).toBeVisible();
   await expect(member.getByRole("slider", { name: "播放进度" })).toBeDisabled();
 
-  await page.getByRole("button", { name: "管理同场成员" }).click();
   await page
-    .locator(".seat-list li")
-    .filter({ hasText: "Simple" })
-    .getByRole("button", { name: "移出" })
+    .getByRole("button", { name: "调节 Simple 收听音量", exact: true })
     .click();
+  await page.getByRole("button", { name: "移出 Simple", exact: true }).click();
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "确认移出", exact: true })

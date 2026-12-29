@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RoomSnapshot, RoomSignal } from "@simplewatch/contracts";
 import type { OnlineMember } from "../../use-online-members.js";
+import {
+  MemberActions,
+  type RemoveVoice,
+} from "../../components/MemberActions.js";
 import { Icon } from "../../components/Prism.js";
 import { followStripControl } from "../../components/strip-flyout.js";
 import {
@@ -24,7 +28,6 @@ export function audiencePeople(
   self: string | null,
   online: readonly OnlineMember[],
   voice: VoiceSessionState,
-  managing: boolean,
 ) {
   const people: Person[] = [];
   const known = new Set<string>();
@@ -43,7 +46,7 @@ export function audiencePeople(
       seat.id === self ||
       inVoice ||
       online.some((m) => m.accountId === seat.accountId);
-    if (!present && !managing) continue;
+    if (!present) continue;
     if (seat.accountId) known.add(seat.accountId);
     people.push({ ...seat, hasSeat: true, present, inVoice });
   }
@@ -75,8 +78,7 @@ interface AudienceSeatsProps {
   isHost: boolean;
   online: readonly OnlineMember[];
   onAccountVolumeChange(this: void, id: string, value: number): void;
-  managingSeats: boolean;
-  onManage(this: void): void;
+  onRemoveVoice?: RemoveVoice | undefined;
   onRemove(this: void, id: string): void;
   immersive: boolean;
   compact?: boolean;
@@ -97,8 +99,7 @@ export function AudienceSeats({
   isHost,
   online,
   onAccountVolumeChange,
-  managingSeats,
-  onManage,
+  onRemoveVoice,
   onRemove,
   immersive,
   compact = false,
@@ -110,13 +111,7 @@ export function AudienceSeats({
   transientVolumes,
   onParticipantVolumeChange,
 }: AudienceSeatsProps) {
-  const members = audiencePeople(
-    screening,
-    memberId,
-    online,
-    voice,
-    managingSeats,
-  );
+  const members = audiencePeople(screening, memberId, online, voice);
   const [expanded, setExpanded] = useState(false);
   const docked = immersive;
   const [selected, setSelected] = useState<string | null>(null);
@@ -156,7 +151,7 @@ export function AudienceSeats({
   const heading = useRef<HTMLHeadingElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const guestVolumes = useRef(new Map<string, number>());
-  const active = !managingSeats && members.find((m) => m.id === selected);
+  const active = members.find((m) => m.id === selected);
   const activeId = active ? active.id : null;
   const opened = docked && expanded;
   useLayoutEffect(() => {
@@ -277,7 +272,8 @@ export function AudienceSeats({
         : status,
     };
   });
-  const activeStatus = seats.find((s) => s.member.id === activeId)?.status;
+  const selectedSeat = seats.find((s) => s.member.id === activeId);
+  const activeStatus = selectedSeat?.status;
   const roster = (
     <>
       <header className="room-section-heading">
@@ -285,21 +281,9 @@ export function AudienceSeats({
           <Icon name="users" size={20} />
           <span>同场观众</span>
         </h2>
-        <div className="room-seat-actions">
-          {isHost && screening.length > 1 && (
-            <button
-              type="button"
-              className="room-light-action room-manage-seats"
-              aria-pressed={managingSeats}
-              aria-controls="room-seat-list"
-              aria-label={managingSeats ? "完成成员管理" : "管理同场成员"}
-              onClick={onManage}
-            >
-              <Icon name={managingSeats ? "check" : "sliders"} size={18} />
-              <span>{managingSeats ? "完成" : "管理"}</span>
-            </button>
-          )}
-        </div>
+        <span className="room-online-count" aria-label={`${count} 人在线`}>
+          <b>{count}</b> 在线
+        </span>
       </header>
       <ol
         className="seat-list"
@@ -345,37 +329,31 @@ export function AudienceSeats({
                 member.present ? (speaking ? "发言中" : "在线") : "离线",
                 status.detail,
                 sharing && "共享声音中",
-                locallyMuted && "我已将其静音",
-                !self && !managingSeats && `收听音量 ${volumeFor(member)}%`,
+                locallyMuted && "人声已静音",
+                !self && `收听音量 ${volumeFor(member)}%`,
               ]
                 .filter(Boolean)
                 .join(" · ")}
             >
-              {managingSeats ? (
-                avatar
-              ) : (
-                <button
-                  type="button"
-                  aria-expanded={activeId === member.id}
-                  aria-haspopup="dialog"
-                  aria-controls={
-                    activeId === member.id ? "room-seat-mixer" : undefined
-                  }
-                  aria-label={
-                    self
-                      ? "查看我的网络状态"
-                      : `调节 ${member.nickname} 收听音量`
-                  }
-                  aria-describedby={`seat-${member.id}`}
-                  className={self ? "seat-network-trigger" : "seat-mix-trigger"}
-                  onClick={(event) => {
-                    trigger.current = event.currentTarget;
-                    setSelected(activeId === member.id ? null : member.id);
-                  }}
-                >
-                  {avatar}
-                </button>
-              )}
+              <button
+                type="button"
+                aria-expanded={activeId === member.id}
+                aria-haspopup="dialog"
+                aria-controls={
+                  activeId === member.id ? "room-seat-mixer" : undefined
+                }
+                aria-label={
+                  self ? "查看我的网络状态" : `调节 ${member.nickname} 收听音量`
+                }
+                aria-describedby={`seat-${member.id}`}
+                className={self ? "seat-network-trigger" : "seat-mix-trigger"}
+                onClick={(event) => {
+                  trigger.current = event.currentTarget;
+                  setSelected(activeId === member.id ? null : member.id);
+                }}
+              >
+                {avatar}
+              </button>
               <strong className="room-seat-name" id={`seat-${member.id}`}>
                 {locallyMuted && (
                   <span className="seat-local-mute" aria-hidden="true">
@@ -389,21 +367,9 @@ export function AudienceSeats({
                   {member.present ? (speaking ? "，发言中" : "") : "，离线"}，
                   {status.detail}
                   {sharing ? "，共享声音中" : ""}
-                  {locallyMuted ? "，我已将其静音" : ""}
+                  {locallyMuted ? "，人声已静音" : ""}
                 </span>
               </strong>
-              {isHost && member.hasSeat && !self && managingSeats && (
-                <button
-                  type="button"
-                  className="room-remove"
-                  title={`移出 ${member.nickname}`}
-                  aria-label={`移出 ${member.nickname}`}
-                  aria-haspopup="dialog"
-                  onClick={() => onRemove(member.id)}
-                >
-                  <span aria-hidden="true" />
-                </button>
-              )}
             </li>
           );
         })}
@@ -414,6 +380,11 @@ export function AudienceSeats({
           member={active}
           self={active.id === memberId}
           detail={activeStatus.detail}
+          compactDetail={
+            activeStatus.network === "good" &&
+            active.online &&
+            !!selectedSeat.participant?.connected
+          }
           volume={volumeFor(active)}
           previous={
             active.accountId
@@ -422,6 +393,24 @@ export function AudienceSeats({
           }
           onChange={(value) => change(active, value)}
           onDismiss={dismiss}
+          actions={
+            isHost && active.id !== memberId ? (
+              <MemberActions
+                name={active.nickname}
+                account={active.accountId ?? null}
+                identity={selectedSeat?.participant?.identity}
+                removeVoice={onRemoveVoice}
+                removeSeat={
+                  active.hasSeat
+                    ? () => {
+                        dismiss();
+                        onRemove(active.id);
+                      }
+                    : undefined
+                }
+              />
+            ) : null
+          }
           sharedLevel={
             active.accountId &&
             share?.senders.some((p) => p.accountId === active.accountId) ? (
@@ -480,19 +469,23 @@ export function AudienceSeats({
 }
 
 export function SeatMixer({
+  actions,
   sharedLevel,
   member,
   self = false,
   detail,
+  compactDetail,
   volume,
   previous,
   onChange,
   onDismiss,
 }: {
+  actions?: React.ReactNode;
   sharedLevel?: React.ReactNode;
   member: Member;
   self?: boolean;
   detail: string;
+  compactDetail?: boolean;
   volume: number;
   previous: number | undefined;
   onChange(this: void, value: number): void;
@@ -518,7 +511,11 @@ export function SeatMixer({
   }, [self]);
   const { nickname } = member;
   const muted = volume === 0;
-  const muteLabel = muted ? `恢复 ${nickname} 声音` : `静音 ${nickname}`;
+  const muteLabel = sharedLevel
+    ? `${muted ? "恢复" : "静音"} ${nickname} 的人声`
+    : muted
+      ? `恢复 ${nickname} 声音`
+      : `静音 ${nickname}`;
   const resetLabel = `重置 ${nickname} 收听音量为 100%`;
   return (
     <div
@@ -533,7 +530,7 @@ export function SeatMixer({
         <div className="seat-mixer-title">
           <strong>{self ? "我的网络" : nickname}</strong>
           {!self && (muted || !member.accountId) && (
-            <span>{muted ? "已静音" : "音量仅本场有效"}</span>
+            <span>{muted ? "人声已静音" : "音量仅本场有效"}</span>
           )}
         </div>
         {!self && (
@@ -570,13 +567,18 @@ export function SeatMixer({
           <Icon name="x" size={18} />
         </button>
       </div>
-      <div id="seat-link-detail" className="seat-link-detail">
+      <div
+        id="seat-link-detail"
+        className={compactDetail && !self ? "sr-only" : "seat-link-detail"}
+      >
         {detail}
       </div>
       {!self && (
         <AudioLevelControl
           id="seat-volume"
-          label={`${nickname} 收听音量`}
+          label={
+            sharedLevel ? `${nickname} 的人声音量` : `${nickname} 收听音量`
+          }
           inline
           value={volume}
           maximum={500}
@@ -585,6 +587,7 @@ export function SeatMixer({
         />
       )}
       {sharedLevel}
+      {!self && actions}
     </div>
   );
 }

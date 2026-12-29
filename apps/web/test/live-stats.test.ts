@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { classifyViewerHealth, LiveStatsSampler } from "../src/live-stats.js";
+import {
+  classifyViewerHealth,
+  LiveStatsSampler,
+  liveDisplayChanged,
+} from "../src/live-stats.js";
 import { livePlaybackFields } from "../src/live-report.js";
 
 function report(
@@ -56,6 +60,116 @@ function context(
 }
 
 describe("live statistics windows", () => {
+  it("refreshes every visible badge transition, not every byte or millisecond", async () => {
+    const reader = new LiveStatsSampler();
+    const sample = (await reader.sample(
+      { getStats: () => Promise.resolve(report(0)) },
+      context(0),
+    ))!;
+    expect(liveDisplayChanged(null, sample)).toBe(true);
+    const prev = {
+      ...sample,
+      rttMs: 40,
+      packetLossPercent: 0,
+      freezes: 0,
+      health: "good" as const,
+    };
+    expect(
+      liveDisplayChanged(prev, { ...prev, rttMs: 42, bitrateMbps: 6 }),
+    ).toBe(false);
+    for (const next of [
+      { rttMs: 250 },
+      { packetLossPercent: 0.1 },
+      { freezes: 1 },
+      { health: "degraded" as const },
+    ]) {
+      expect(liveDisplayChanged(prev, { ...prev, ...next })).toBe(true);
+      expect(liveDisplayChanged({ ...prev, ...next }, prev)).toBe(true);
+    }
+  });
+
+  it("measures uneven frame spacing independently of average FPS and JS callbacks", async () => {
+    const sampler = new LiveStatsSampler();
+    let at = 0;
+    const peer = {
+      getStats: () =>
+        Promise.resolve(
+          report(at, {
+            jitterBufferTargetDelay: 40 + at * 0.00144,
+            totalDecodeTime: 2 + at * 0.000096,
+            // 25 pairs of 10/30 ms native intervals, not the page's 24 frames.
+            framesRendered: 200 + at * 0.05,
+            totalInterFrameDelay: 10 + at / 1000,
+            totalSquaredInterFrameDelay: 2 + at * 0.000025,
+          }),
+        ),
+    };
+    const cadence = {
+      takeCadence: vi.fn(() => ({
+        intervals: 22,
+        medianMs: 40,
+        maxMs: 85,
+        longGaps: 1,
+        skippedCallbacks: 1,
+      })),
+    };
+    const sample = (nativeSurface = false) =>
+      sampler.sample(peer, { ...context(at), cadence, nativeSurface });
+    expect(await sample()).toMatchObject({
+      cadence: null,
+      targetBufferMs: null,
+      decodeMs: null,
+      interFrameStdDevMs: null,
+    });
+    at = 500;
+    expect(await sample()).toBeNull();
+    expect(cadence.takeCadence).toHaveBeenCalledTimes(1);
+    at = 1000;
+    const result = await sample();
+    expect(result?.targetBufferMs).toBeCloseTo(60);
+    expect(result?.decodeMs).toBeCloseTo(4);
+    expect(result?.interFrameStdDevMs).toBeCloseTo(10);
+    expect(result?.cadence).toMatchObject({ longGaps: 1, skippedCallbacks: 1 });
+    const sent = livePlaybackFields(result, 0, true, 0, true).liveStats;
+    expect(sent).not.toHaveProperty("cadence");
+    expect(sent).not.toHaveProperty("targetBufferMs");
+    at = 2000;
+    expect(await sample(true)).toMatchObject({
+      cadence: null,
+      interFrameStdDevMs: null,
+    });
+    at = 3000;
+    expect(await sample()).toMatchObject({
+      cadence: null,
+      interFrameStdDevMs: null,
+    });
+    at = 4000;
+    expect((await sample())?.interFrameStdDevMs).toBeCloseTo(10);
+  });
+
+  it("keeps the normal stats usable when optional counters are absent or roll back", async () => {
+    const sampler = new LiveStatsSampler();
+    const peer = {
+      getStats: vi
+        .fn()
+        .mockResolvedValueOnce(
+          report(0, { jitterBufferTargetDelay: 12, totalDecodeTime: 3 }),
+        )
+        .mockResolvedValueOnce(
+          report(1000, { jitterBufferTargetDelay: 1, totalDecodeTime: 1 }),
+        ),
+    };
+    await sampler.sample(peer, context(0));
+    expect(await sampler.sample(peer, context(1000))).toMatchObject({
+      targetBufferMs: null,
+      decodeMs: null,
+      interFrameStdDevMs: null,
+      cadence: null,
+      renderedFramesPerSecond: 24,
+      health: "good",
+    });
+  });
+
   it.each([
     ["video/H265", "H265"],
     ["video/HEVC", "H265"],

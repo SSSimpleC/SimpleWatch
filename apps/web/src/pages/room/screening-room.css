@@ -294,6 +294,12 @@
   gap: 10px;
   font-size: 15px;
 }
+@media (max-width: 630px) {
+  .audience-monitor dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    font-size: 14px;
+  }
+}
 .audience-monitor dt {
   color: var(--room-quiet);
 }
@@ -630,7 +636,6 @@
 .room-shell .room-exit,
 .room-shell .room-roster-toggle,
 .room-shell .room-light-action,
-.room-shell .room-remove,
 .room-shell .room-reconnect,
 .room-shell .room-source-action,
 .room-shell .room-join {
@@ -687,8 +692,7 @@
   background: rgb(245 123 135 / 9%);
   border-color: rgb(248 156 169 / 17%);
 }
-.room-shell .room-light-action,
-.room-shell .room-remove {
+.room-shell .room-light-action {
   display: inline-flex;
   padding: 0 8px;
   font-size: 14px;
@@ -700,7 +704,6 @@
 .room-shell
   :is(
     .room-tool,
-    .room-remove,
     .room-join,
     .room-reconnect,
     .room-source-action,
@@ -738,7 +741,7 @@
     color: var(--paper);
     background: rgb(212 233 255 / 13%);
   }
-  .room-shell :is(.room-exit, .room-remove, .room-danger-link):hover {
+  .room-shell :is(.room-exit, .room-danger-link):hover {
     color: #ffbebe;
     background: rgb(253 107 128 / 15%);
   }
@@ -1358,21 +1361,6 @@
 .room-shell .room-roster {
   padding-bottom: 17px;
 }
-.room-seat-actions {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-.room-shell .room-manage-seats {
-  min-height: 44px;
-  padding: 0 6px;
-  margin: -8px -4px -8px 0;
-  color: var(--accent);
-  font-size: 14px;
-}
-.room-shell .room-manage-seats[aria-pressed="true"] {
-  color: var(--paper);
-}
 .room-shell .room-online-count,
 .room-queue-count {
   color: var(--room-quiet);
@@ -1431,6 +1419,12 @@
   right: -3px;
   color: var(--paper);
 }
+.room-seat-mic[data-on="false"] {
+  color: #a9bbcd;
+}
+.room-seat-mic[data-on="true"] {
+  color: var(--accent);
+}
 .room-seat-mic .sw-icon {
   stroke-width: 2.6;
 }
@@ -1452,43 +1446,6 @@
 }
 .room-shell .seat-list li[data-online="false"] .room-avatar {
   filter: saturate(0.35);
-}
-.room-shell .seat-list .room-remove {
-  position: absolute;
-  inset: 0 0 auto;
-  margin-inline: auto;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  color: #fcfbff;
-  background: transparent;
-}
-.room-remove > span {
-  display: grid;
-  position: absolute;
-  right: -2px;
-  top: -2px;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: 2px solid #182334;
-  background: #d43f50;
-  animation: sw-appear 0.28s var(--spring);
-  transition:
-    background 0.18s,
-    transform 0.25s var(--room-shift);
-}
-.room-remove > span::before {
-  content: "";
-  width: 8px;
-  height: 2px;
-  background: currentColor;
-  border-radius: 1px;
-}
-.room-remove:is(:hover, :focus-visible, :active) > span {
-  background: #cf445a;
-  transform: scale(1.12);
 }
 .room-shell .host-controls {
   display: flex;
@@ -2126,6 +2083,27 @@
 
   .room-shell.room-compact .room-picture {
     max-height: max(330px, calc(100svh - 255px));
+  }
+}
+/* Only the viewer's film standby has the free space to center the
+   projector. Preserve the natural player/diagnostics flow when expanded. */
+@media (max-width: 960px) and (orientation: portrait) {
+  .room-shell[data-immersive="false"][data-host="false"]
+    .screen-layout:has(.blank-screen[data-standby="true"]) {
+    min-height: calc(
+      100svh - var(--tray-height) - 110px - env(safe-area-inset-top)
+    );
+    align-content: center;
+  }
+  .room-shell[data-immersive="false"][data-host="false"]
+    .room-player[data-watching="false"]
+    .room-picture:has(.blank-screen[data-standby="true"]) {
+    --standby-height: max(
+      144px,
+      calc(100svh - var(--tray-height) - 178px - env(safe-area-inset-top))
+    );
+    min-height: min(var(--standby-height), 49svh);
+    max-height: var(--standby-height);
   }
 }
 @media (max-width: 710px) {

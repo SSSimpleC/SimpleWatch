@@ -977,7 +977,7 @@ test("host source switch, OBS setup and empty live exit work without affecting v
     await press("下载配置包");
     const zip = await download;
     expect(zip.suggestedFilename()).toMatch(
-      /^SimpleWatch-AppleVT-900p30-5100-[0-9A-F]{6}\.zip$/,
+      /^SimpleWatch-AppleVT-900p60-5100-[0-9A-F]{6}\.zip$/,
     );
     const payload = await readFile(await zip.path());
     expect(payload.subarray(0, 4).toString("hex")).toBe("504b0304");

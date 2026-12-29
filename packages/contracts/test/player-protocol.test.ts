@@ -84,6 +84,42 @@ describe("additive player protocol contracts", () => {
       minimumBufferMs: 60_000,
     });
     expect(playbackStatusSchema.parse(valid)).toEqual(valid);
+    const liveMotion = {
+      seconds: 15,
+      medianMs: 17,
+      p99Ms: 54,
+      doubles: 14,
+      longGaps: 13,
+    };
+    expect(playbackStatusSchema.parse({ ...valid, liveMotion })).toMatchObject({
+      liveMotion,
+    });
+    for (const change of [
+      { seconds: 5 },
+      { seconds: 31 },
+      { medianMs: 0 },
+      { p99Ms: 3 },
+      { p99Ms: 1201 },
+      { doubles: -1 },
+      { longGaps: 3.2 },
+      { doubles: 4800, longGaps: 1 },
+      { raw: "rejected" },
+    ])
+      expect(
+        playbackStatusSchema.safeParse({
+          ...valid,
+          liveMotion: { ...liveMotion, ...change },
+        }).success,
+      ).toBe(false);
+    for (const change of [
+      { mode: "vod" },
+      { state: "paused" },
+      { liveStats: undefined },
+    ])
+      expect(
+        playbackStatusSchema.safeParse({ ...valid, liveMotion, ...change })
+          .success,
+      ).toBe(false);
     for (const invalid of [
       { frames: [sample] },
       { receivedFps: -1 },

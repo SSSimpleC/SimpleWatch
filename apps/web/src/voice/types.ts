@@ -1,4 +1,5 @@
 import type { ConnectionQuality } from "livekit-client";
+import type { MicRate } from "./microphone-rate.js";
 import type { VoiceSinkState } from "./audio-graph.js";
 
 export type VoiceMode = "dialogue" | "original" | "system";
@@ -64,9 +65,15 @@ export type VoiceMicrophoneState =
   | "transmitting"
   | "error";
 // Orthogonal to ownership: a blocked sender still has a closable microphone.
-export type VoiceMicrophoneIssue = "recovering" | "interrupted" | "unpublished";
+export type VoiceMicrophoneIssue =
+  | "connecting"
+  | "recovering"
+  | "interrupted"
+  | "unpublished";
 
 export interface VoiceParticipantState {
+  /** Current RTC lease only. Never put this in preferences or diagnostics. */
+  identity?: string;
   sharingAudio?: boolean;
   memberId: string;
   accountId: string | null;
@@ -82,11 +89,9 @@ export interface VoiceParticipantState {
 
 export interface VoiceSessionState {
   inputProcessing?: InputProcessing | null;
-  audioShare?: "selecting" | "preview" | "publishing" | "live" | "idle";
+  audioShare?: "selecting" | "publishing" | "live" | "idle";
   audioShareSource?: ShareSource | null;
   audioShareError?: string | null;
-  shareLevel?: number;
-  shareHasSignal?: boolean;
   noiseState?: NoiseState;
   temporaryMicGain?: number;
   connection: VoiceConnectionState;
@@ -118,7 +123,7 @@ export interface VoiceDiagnostics {
   output: VoiceOutputState;
   microphone: VoiceMicrophoneState;
   mode: VoiceMode;
-  targetBitrateKbps: 96;
+  targetBitrateKbps: MicRate;
   captureChannels: 1 | 2 | null;
   captureChannelsConfirmed: boolean;
   contextState: string;

@@ -6,6 +6,7 @@ import {
   stopFixturePageActivity,
 } from "./cleanup.js";
 import {
+  closeVoiceSettings,
   enableVoiceOutput,
   expectRemoteLevel,
   expectVoiceJoined,
@@ -24,6 +25,7 @@ interface CaptureEvidence {
 interface NegotiationWindow extends Window {
   voiceNegotiation: {
     peers: RTCPeerConnection[];
+    packets: { mono: number; stereo: number; initial?: number };
     captures: CaptureEvidence[];
     setSilent(silent: boolean): void;
   };
@@ -37,17 +39,66 @@ async function instrument(
   await context.addInitScript(
     ({ channels, generatedMono }) => {
       const peers: RTCPeerConnection[] = [];
+      const packets = { mono: 0, stereo: 0, initial: 0 };
+      // Chromium needs the passthrough transform when creating the sender,
+      // before the first frame. The local test publisher sends only one mic.
+      // RFC 7587 stereo is a preference, so count actual Opus TOC S bits.
+      const observe = (sender: RTCRtpSender) => {
+        if (sender.track?.kind !== "audio" || sender.transform) return;
+        packets.initial = sender.track.getSettings().channelCount ?? 0;
+        const script = new Blob(
+          [
+            `self.onrtctransform=({transformer})=>{
+          let mono=0,stereo=0;
+          transformer.readable.pipeThrough(new TransformStream({
+            transform(frame,controller){
+              if(frame.data.byteLength>2){
+                if(new Uint8Array(frame.data)[0]&4) stereo++;
+                else mono++;
+                if((mono+stereo)%10===0) self.postMessage({mono,stereo});
+              }
+              controller.enqueue(frame);
+            }
+          })).pipeTo(transformer.writable);
+        };`,
+          ],
+          { type: "application/javascript" },
+        );
+        const url = URL.createObjectURL(script);
+        const worker = new Worker(url);
+        URL.revokeObjectURL(url);
+        worker.onmessage = (
+          event: MessageEvent<{ mono: number; stereo: number }>,
+        ) => {
+          packets.mono = event.data.mono;
+          packets.stereo = event.data.stereo;
+        };
+        sender.transform = new RTCRtpScriptTransform(worker);
+      };
       const NativePeer = window.RTCPeerConnection;
       window.RTCPeerConnection = class extends NativePeer {
         constructor(configuration?: RTCConfiguration) {
           super(configuration);
           peers.push(this);
         }
+        override addTransceiver(
+          ...args: Parameters<RTCPeerConnection["addTransceiver"]>
+        ) {
+          const result = super.addTransceiver(...args);
+          observe(result.sender);
+          return result;
+        }
+        override addTrack(...args: Parameters<RTCPeerConnection["addTrack"]>) {
+          const result = super.addTrack(...args);
+          observe(result);
+          return result;
+        }
       };
       const controls = new Set<(silent: boolean) => void>();
       const captures: CaptureEvidence[] = [];
       (window as unknown as NegotiationWindow).voiceNegotiation = {
         peers,
+        packets,
         captures,
         setSilent(silent) {
           for (const control of controls) control(silent);
@@ -204,6 +255,7 @@ async function encodingEvidence(page: Page) {
       at: number;
       senderMaxBitrate: number | null;
       senderEnabled: boolean;
+      senderChannels: number | null;
       answerDtx: boolean;
       answerStereo: boolean;
       answerContainsRed: boolean;
@@ -264,6 +316,8 @@ async function encodingEvidence(page: Page) {
           senderMaxBitrate:
             transceiver.sender.getParameters().encodings[0]?.maxBitrate ?? null,
           senderEnabled: transceiver.sender.track.enabled,
+          senderChannels:
+            transceiver.sender.track.getSettings().channelCount ?? null,
           answerDtx: parameters.usedtx === "1",
           answerStereo: parameters.stereo === "1",
           answerContainsRed: /^a=rtpmap:\d+ red\/48000/im.test(section),
@@ -298,7 +352,7 @@ function rates(
 
 const matrix = [
   { mode: "dialogue", channels: 1, dtx: true, red: true },
-  { mode: "dialogue", channels: 2, dtx: false, red: true },
+  { mode: "dialogue", channels: 2, dtx: true, red: true },
   { mode: "original", channels: 1, dtx: false, red: false },
   // Independent coverage of the encoder and receiver, not a fallback that
   // could turn an unmet native-microphone precondition into a passing test.
@@ -317,7 +371,7 @@ for (const scenario of matrix) {
   const label = generatedMono
     ? "generated mono transport"
     : "actual Opus negotiation";
-  test(`${label}: ${scenario.mode}/${scenario.channels}ch, DTX=${scenario.dtx}, RED requested=${scenario.red} with existing Opus-only SFU fallback`, async ({
+  test(`${label}: ${scenario.mode}/${scenario.channels}ch input to mono, DTX=${scenario.dtx}, RED requested=${scenario.red} with existing Opus-only SFU fallback`, async ({
     browser,
   }, testInfo) => {
     const contexts: BrowserContext[] = [];
@@ -345,11 +399,30 @@ for (const scenario of matrix) {
         ignoreHTTPSErrors: true,
       });
       contexts.push(viewerContext);
+      const duplex = scenario.channels === 2 && scenario.mode === "original";
+      if (duplex) await instrument(viewerContext, 2, false);
       const viewer = await viewerContext.newPage();
       await login(viewer, "Simple");
       await expect(viewer).toHaveURL(host.url());
       await expectVoiceJoined(host);
       await expectVoiceJoined(viewer);
+      if (duplex) {
+        // Pin the regression to a real receive-first call. Earlier builds
+        // could carry the receiver's stereo preference into the mic encoder.
+        const remotePanel = await openVoiceSettings(viewer);
+        await remotePanel
+          .getByLabel("麦克风处理模式", { exact: true })
+          .selectOption("original");
+        await remotePanel
+          .getByRole("button", { name: "打开麦克风", exact: true })
+          .click();
+        await expect(
+          remotePanel.getByRole("button", { name: "关闭麦克风", exact: true }),
+        ).toBeVisible();
+        await closeVoiceSettings(viewer);
+        await enableVoiceOutput(host);
+        await expectRemoteLevel(host, "Simple");
+      }
       const hostPanel = await openVoiceSettings(host);
       await hostPanel
         .getByLabel("麦克风处理模式", { exact: true })
@@ -416,12 +489,17 @@ for (const scenario of matrix) {
         () =>
           (window as unknown as NegotiationWindow).voiceNegotiation.captures,
       );
+      const toc = await host.evaluate(
+        () => (window as unknown as NegotiationWindow).voiceNegotiation.packets,
+      );
       await testInfo.attach("negotiated-audio-policy", {
         body: JSON.stringify({
           scenario,
           effectiveMode,
           captures,
+          duplex,
           accepted: active,
+          encodedOpus: toc,
           published: {
             disableDtx: track.disableDtx,
             disableRed: track.disableRed,
@@ -433,23 +511,25 @@ for (const scenario of matrix) {
           redStatus:
             "Existing SFU enabled_codecs is Opus-only: client RED request is retained, but negotiated and active RTP fallback must be Opus. This is not a RED-enabled pass.",
           caveat: generatedMono
-            ? "Web Audio 48kHz mono input, actual channel count. Checks transport, not native mono microphone capture. 96k is a cap."
-            : "Local Chromium/SFU only. Mono uses native fake exact:1, without overriding getSettings; raw.enabled=false supplies digital zero while processed sender stays enabled and SFU publication unmuted. Stereo uses known tones. 96k is an encoder cap, not constant traffic; DTX accepted flags and silence packet behavior are distinct from SDP hints.",
+            ? "Web Audio 48kHz mono input, actual channel count. Checks transport, not native mono microphone capture. 128k is a cap."
+            : "Local Chromium/SFU only. Mono uses native fake exact:1, without overriding getSettings; raw.enabled=false supplies digital zero while processed sender stays enabled and SFU publication unmuted. Stereo uses known tones. 128k is an encoder cap, not constant traffic; DTX accepted flags and silence packet behavior are distinct from SDP hints.",
         }),
         contentType: "application/json",
       });
       expect(effectiveMode).toBe(scenario.mode);
       expect(captures).toHaveLength(1);
       expect(captures[0]?.channels).toBe(scenario.channels);
-      expect(active.senderMaxBitrate).toBe(96_000);
+      expect(active.senderMaxBitrate).toBe(128_000);
       expect(active.senderEnabled).toBe(true);
       expect(track.muted).toBe(false);
-      expect(active.answerStereo).toBe(scenario.channels === 2);
+      expect(active.senderChannels).toBe(1);
+      expect(toc.mono, JSON.stringify(toc)).toBeGreaterThan(60);
+      expect(toc.stereo, JSON.stringify(toc)).toBe(0);
       expect(active.answerContainsRed).toBe(false);
       expect(active.codec).toBe("audio/opus");
       expect(track.disableDtx).toBe(!scenario.dtx);
       expect(track.disableRed).toBe(!scenario.red);
-      expect(track.stereo).toBe(scenario.channels === 2);
+      expect(track.stereo).toBe(false);
       expect(speech.packetsPerSecond).toBeGreaterThan(20);
       if (scenario.dtx)
         expect(silence.packetsPerSecond).toBeLessThan(

@@ -45,7 +45,19 @@ describe("bounded local playback report", () => {
         },
         { event: secret, actionReason: secret },
       ],
-      live: { protocol: secret, sdp: secret, ice: secret, rttMs: 63 },
+      live: {
+        protocol: secret,
+        sdp: secret,
+        ice: secret,
+        rttMs: 63,
+        motion: {
+          p99Ms: 52,
+          sourceP99Ms: 20,
+          arrivalP99Ms: 46,
+          receiveTime: secret,
+          history: [secret],
+        },
+      },
     });
     expect(text).not.toContain(secret);
     expect(text).not.toMatch(
@@ -53,6 +65,7 @@ describe("bounded local playback report", () => {
     );
     expect(JSON.parse(text)).toMatchObject({
       buildId,
+      live: { motion: { p99Ms: 52, sourceP99Ms: 20, arrivalP99Ms: 46 } },
       program: {
         playbackRate: 1.05,
         bufferedAheadSec: 15,

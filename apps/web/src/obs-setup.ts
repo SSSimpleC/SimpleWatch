@@ -44,6 +44,7 @@ export interface ObsChoice {
   /** Existing v1 preferences without a codec use H.264. */
   codec?: ObsCodec;
   preset: ObsPresetId;
+  fps: 30 | 60;
   rate: number;
 }
 export const obsRateRange = { min: 1500, max: 12000, step: 50 };
@@ -86,6 +87,9 @@ export function savedChoice(value: string | null, platform: string): ObsChoice {
           ? { codec: "hevc" }
           : {}),
         preset: parsed.preset as ObsPresetId,
+        // Old records only stored a bitrate; don't treat a former hardcoded
+        // 30 fps export as an explicit choice. Keep a deliberate 30 fps.
+        fps: "fps" in parsed && parsed.fps === 30 ? 30 : 60,
         rate: parsed.rate,
       };
   } catch {
@@ -98,6 +102,7 @@ export function savedChoice(value: string | null, platform: string): ObsChoice {
         ? "vaapi"
         : "nvidia",
     preset: "balanced",
+    fps: 60,
     rate: obsPresets.balanced.rate,
   };
 }
@@ -175,7 +180,13 @@ export function setupSteps(choice: ObsChoice): ObsStep[] {
                 "双三次插值(锐化缩放, 16 个样本)",
               ),
             ]),
-        ini("常用帧率", "Video.FPSCommon", "30", "30", "左侧先选「常用帧率」"),
+        ini(
+          "常用帧率",
+          "Video.FPSCommon",
+          String(choice.fps),
+          String(choice.fps),
+          "左侧先选「常用帧率」",
+        ),
       ],
       note:
         height === 1080
@@ -291,14 +302,18 @@ function values(choice: ObsChoice) {
 }
 
 export function profileFiles(choice: ObsChoice, suffix: string) {
-  if (!validRate(choice.rate) || !/^[0-9A-F]{6}$/.test(suffix))
+  if (
+    !validRate(choice.rate) ||
+    (choice.fps !== 30 && choice.fps !== 60) ||
+    !/^[0-9A-F]{6}$/.test(suffix)
+  )
     throw new Error("OBS 配置参数无效");
   const { hardware, preset, rate } = choice;
   const name = [
     "SimpleWatch",
     hardwareCodes[hardware],
     ...(choice.codec === "hevc" ? ["H265"] : []),
-    obsPresets[preset].height + "p30",
+    obsPresets[preset].height + "p" + choice.fps,
     rate,
     suffix,
   ].join("-");

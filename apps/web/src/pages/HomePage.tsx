@@ -1,13 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  type FormEvent,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { CinemaLight, type LightTone } from "../components/CinemaLight.js";
+import { VoiceAvatar } from "../components/VoicePanel.js";
 import { Brand, Icon } from "../components/Prism.js";
 import "./admission.css";
 
@@ -60,7 +55,6 @@ export function HomePage() {
   const [lobbyState, setLobbyState] = useState<
     "listening" | "reconnecting" | "closed"
   >("listening");
-  const [helpOpen, setHelpOpen] = useState(false);
   const [tone, setTone] = useState<LightTone>("tide");
   const [paused, setPaused] = useState(false);
   const sourceRef = useRef<EventSource | null>(null);
@@ -239,6 +233,10 @@ export function HomePage() {
           password: data.get("password"),
         }),
       });
+      // Let WebKit dismiss the software keyboard before replacing the form.
+      const field = document.activeElement;
+      if (field instanceof HTMLInputElement && form.contains(field))
+        field.blur();
       form.reset();
       if (generation === currentSessionGeneration() && mountedRef.current) {
         newLogin();
@@ -315,22 +313,9 @@ export function HomePage() {
     (destination.reason === "no-room" || queued);
   return (
     <main className="entry" data-tone={tone}>
-      <CinemaLight paused={paused || helpOpen} tone={tone} />
+      <CinemaLight paused={paused} tone={tone} />
       <header className="entry-top">
         <Brand />
-        <button
-          className="entry-help"
-          type="button"
-          aria-haspopup="dialog"
-          onClick={(event) => {
-            event.currentTarget.focus({ preventScroll: true });
-            setShowPassword(false);
-            setHelpOpen(true);
-          }}
-        >
-          <Icon name="help" size={19} />
-          <span>帮助</span>
-        </button>
       </header>
       <div className="entry-stage">
         {checking ? (
@@ -364,7 +349,7 @@ export function HomePage() {
             aria-atomic="true"
           >
             <div className="entry-account">
-              <span>{account.username.slice(0, 1).toUpperCase()}</span>
+              <VoiceAvatar name={account.username} size={42} />
               {account.username}
             </div>
             <h1>{waitingCopy.title}</h1>
@@ -384,25 +369,26 @@ export function HomePage() {
                 重新连接
               </button>
             )}
-            {listening && lobbyState !== "closed" && (
-              <div
-                className="entry-queue"
-                data-offline={lobbyState === "reconnecting" || undefined}
-              >
-                {lobbyState === "reconnecting" ? (
-                  <Icon name="refresh" size={19} />
-                ) : (
-                  <ReelPulse />
-                )}
-                <span>
-                  {lobbyState === "reconnecting"
-                    ? "连接中断，正在重连…"
-                    : queued && destination.position
-                      ? `观影排位 ${destination.position}`
-                      : "等待开场"}
-                </span>
-              </div>
-            )}
+            {listening &&
+              lobbyState !== "closed" &&
+              (lobbyState === "reconnecting" ||
+                (queued && !!destination.position)) && (
+                <div
+                  className="entry-queue"
+                  data-offline={lobbyState === "reconnecting" || undefined}
+                >
+                  {lobbyState === "reconnecting" ? (
+                    <Icon name="refresh" size={19} />
+                  ) : (
+                    <ReelPulse />
+                  )}
+                  <span>
+                    {lobbyState === "reconnecting"
+                      ? "连接中断，正在重连…"
+                      : `观影排位 ${destination.position}`}
+                  </span>
+                </div>
+              )}
             {destination.state === "taken-over" && (
               <button
                 type="button"
@@ -562,7 +548,6 @@ export function HomePage() {
           </button>
         ))}
       </div>
-      {helpOpen && <AdmissionHelp onClose={() => setHelpOpen(false)} />}
     </main>
   );
 }
@@ -580,77 +565,6 @@ function ReelPulse() {
       <i />
       <i />
     </span>
-  );
-}
-
-function AdmissionHelp({ onClose }: { onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    dialog.showModal();
-    return () => dialog.close();
-  }, []);
-  return (
-    <dialog
-      className="entry-guide glass"
-      ref={ref}
-      aria-labelledby="entry-guide-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className="entry-guide__body">
-        <header>
-          <h2 id="entry-guide-title">观影帮助</h2>
-          <button
-            className="icon-button"
-            type="button"
-            onClick={onClose}
-            aria-label="关闭帮助"
-          >
-            <Icon name="x" size={18} />
-          </button>
-        </header>
-        <div>
-          <Icon name="user" />
-          <section>
-            <h3>如何登录？</h3>
-            <p>使用主持人分配的账户和密码。忘记密码时，请联系主持人重置。</p>
-          </section>
-        </div>
-        <div>
-          <Icon name="film" />
-          <section>
-            <h3>怎样加入放映？</h3>
-            <p>
-              登录后会自动加入语音频道。放映室开场时自动进入，点「跟随播放」或「观看直播」就能一起看。
-            </p>
-          </section>
-        </div>
-        <div>
-          <Icon name="headphones" />
-          <section>
-            <h3>听不到声音？</h3>
-            <p>
-              先检查节目和通话各自的音量。浏览器拦截声音时，点「启用语音收听」。
-            </p>
-            <p>
-              首次登录默认关麦。关闭放映室不结束通话，可在语音频道中单独退出。
-            </p>
-          </section>
-        </div>
-        <Link className="button-quiet" to="/diagnostics" state="login-help">
-          <Icon name="activity" size={19} />
-          连接诊断
-          <Icon name="chevron-right" size={16} />
-        </Link>
-      </div>
-    </dialog>
   );
 }
 

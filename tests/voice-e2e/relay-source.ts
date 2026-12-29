@@ -23,22 +23,43 @@ export async function publishFixture(page: Page, config: PublishConfig) {
       canvas.height = 540;
       document.body.append(canvas);
       const draw = canvas.getContext("2d")!;
-      const timer = setInterval(() => {
+      let timer = 0;
+      const drawFrame = () => {
         draw.fillStyle = "#152033";
         draw.fillRect(0, 0, 960, 540);
         draw.fillStyle = "#ffa541";
         draw.fillRect(((performance.now() / 4) % 1060) - 100, 175, 100, 100);
-      }, 1000 / 30);
-      const stream = canvas.captureStream(30);
+        timer = requestAnimationFrame(drawFrame);
+      };
+      drawFrame();
+      const stream = canvas.captureStream(60);
       const audio = new AudioContext({ sampleRate: 48_000 });
       const peer = new RTCPeerConnection({
         iceServers: [],
         bundlePolicy: "max-bundle",
       });
+      // Never expose SDP, credentials or device details in CI output.
+      Object.assign(window, {
+        readFixtureVideo: async () => {
+          const report = await peer.getStats();
+          for (const raw of report.values()) {
+            const row = raw as RTCOutboundRtpStreamStats;
+            if (row.type === "outbound-rtp" && row.kind === "video")
+              return {
+                fps: row.framesPerSecond,
+                sent: row.framesSent,
+                width: row.frameWidth,
+                height: row.frameHeight,
+                limit: row.qualityLimitationReason,
+              };
+          }
+          return null;
+        },
+      });
       window.addEventListener(
         "pagehide",
         () => {
-          clearInterval(timer);
+          cancelAnimationFrame(timer);
           peer.close();
           stream.getTracks().forEach((track) => track.stop());
           void audio.close();
@@ -66,13 +87,19 @@ export async function publishFixture(page: Page, config: PublishConfig) {
           (entry) => entry.mimeType.toLowerCase() === mime,
         );
         if (!codecs?.length) throw new Error("H264/Opus required");
-        peer
-          .addTransceiver(track, {
-            direction: "sendonly",
-            streams: [stream],
-            sendEncodings: [{ maxBitrate: video ? 3_200_000 : 192_000 }],
-          })
-          .setCodecPreferences(codecs);
+        const transceiver = peer.addTransceiver(track, {
+          direction: "sendonly",
+          streams: [stream],
+          sendEncodings: [{ maxBitrate: video ? 3_200_000 : 192_000 }],
+        });
+        transceiver.setCodecPreferences(codecs);
+        if (video) {
+          // This fixture, unlike the real tab publisher, models a fixed
+          // 960×540 OBS output. Keep the receiver resolution assertion strict.
+          const params = transceiver.sender.getParameters();
+          params.degradationPreference = "maintain-resolution";
+          await transceiver.sender.setParameters(params);
+        }
       }
       const offer = await peer.createOffer();
       const opus = /^a=rtpmap:(\d+) opus\/48000\/2/im.exec(offer.sdp ?? "");

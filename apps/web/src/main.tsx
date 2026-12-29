@@ -175,8 +175,7 @@ function Screens() {
   // history navigation. Mount a fresh form, without another session restore.
   if (
     signedOut &&
-    (location.pathname !== "/" || location.search || location.hash) &&
-    !(location.pathname === "/diagnostics" && location.state === "login-help")
+    (location.pathname !== "/" || location.search || location.hash)
   )
     return <Navigate to="/" replace />;
   const tools = (

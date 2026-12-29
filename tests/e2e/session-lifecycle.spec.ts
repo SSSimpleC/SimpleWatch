@@ -63,7 +63,7 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
     return route.fulfill({ status: 401 });
   });
   await page.goto("/", { waitUntil: "networkidle" });
-  await expect(page.getByText("等待开场")).toBeVisible();
+  await expect(page.getByText("主持人开场后自动进入放映室。")).toBeVisible();
   await send("disconnect");
   await expect(page.getByText("连接中断，正在重连…")).toBeVisible();
   await send(
@@ -87,7 +87,7 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
     await expect(page.getByText("连接中断，正在重连…")).toHaveCount(0);
     const previous = checks;
     await retry.click();
-    await expect(page.getByText("等待开场")).toBeVisible();
+    await expect(page.getByText("主持人开场后自动进入放映室。")).toBeVisible();
     expect(checks).toBe(previous + 1);
   }
   await page.getByRole("button", { name: "退出账户" }).click();

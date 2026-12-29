@@ -722,8 +722,11 @@ test("channel continuity keeps microphones and PTT across tools and admin close"
         expect(processed.receivedBytes).toBeGreaterThan(silent.receivedBytes);
         const control = await openVoiceSettings(page);
         await control
-          .getByRole("button", { name: "降噪：系统", exact: true })
+          .getByRole("button", { name: "降噪：基础", exact: true })
           .click();
+        await expect(
+          control.getByRole("slider", { name: "降噪强度" }),
+        ).toHaveValue("1");
         await closeVoiceSettings(page);
         const restored = await receivedAudio(listener, speaker);
         expect(restored.rms).toBeGreaterThan(initial.rms * 0.7);

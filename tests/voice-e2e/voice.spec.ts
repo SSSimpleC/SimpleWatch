@@ -250,7 +250,7 @@ async function audioEvidence(page: Page) {
     let receivedBytes = 0;
     let sentBytes = 0;
     let audioReceivers = 0;
-    let cap96k = false;
+    let cap128k = false;
     let incomingEnergy: number | null = null;
     let sourceEnergy = 0;
     for (const peer of (window as unknown as InstrumentedWindow)
@@ -258,13 +258,13 @@ async function audioEvidence(page: Page) {
       if (peer.connectionState === "closed") continue;
       for (const sender of peer.getSenders()) {
         if (sender.track?.kind === "audio") {
-          cap96k ||= sender
+          cap128k ||= sender
             .getParameters()
-            .encodings.some((encoding) => encoding.maxBitrate === 96_000);
+            .encodings.some((encoding) => encoding.maxBitrate === 128_000);
         }
       }
       // Return only the encoding limit, never raw SDP, ICE or credentials.
-      cap96k ||= /maxaveragebitrate=96000(?:;|\r?\n)/.test(
+      cap128k ||= /maxaveragebitrate=128000(?:;|\r?\n)/.test(
         peer.localDescription?.sdp ?? "",
       );
       const stats = await peer.getStats();
@@ -298,7 +298,7 @@ async function audioEvidence(page: Page) {
       receivedBytes,
       sentBytes,
       audioReceivers,
-      cap96k,
+      cap128k,
       incomingEnergy,
       sourceEnergy,
       receivers: (window as unknown as InstrumentedWindow).voicePeerObservations
@@ -716,7 +716,7 @@ test("six authenticated seats auto-join receive-only, then each publish one micr
       await expectSilentDecoderBridges(page, 1);
     }
     await expect
-      .poll(async () => (await audioEvidence(host.page)).cap96k)
+      .poll(async () => (await audioEvidence(host.page)).cap128k)
       .toBe(true);
     await testInfo.attach("actual-rtc-audio-summary", {
       body: JSON.stringify(
@@ -750,7 +750,7 @@ test("six authenticated seats auto-join receive-only, then each publish one micr
               receivers: sample.audioReceivers,
               receiving: sample.receivedBytes > baseline.receivedBytes,
               sending: sample.sentBytes > baseline.sentBytes,
-              cap96k: sample.cap96k,
+              cap128k: sample.cap128k,
               contexts: sample.activeContexts,
               fixtures: sample.activeFixtureContexts,
             };
@@ -759,7 +759,7 @@ test("six authenticated seats auto-join receive-only, then each publish one micr
             receivers: 5,
             receiving: true,
             sending: true,
-            cap96k: true,
+            cap128k: true,
             contexts: 1,
             fixtures: nativeFake ? 0 : 1,
           });
@@ -1291,7 +1291,7 @@ test("program playback and Host seek remain stable while a known-tone voice chan
   }
 });
 
-test("real stereo capture survives the production processor, Opus SFU and remote receiver", async ({
+test("stereo microphone input keeps both tones on one mono channel through the Opus SFU", async ({
   browser,
 }, testInfo) => {
   const host = await client(browser);
@@ -1360,14 +1360,17 @@ test("real stereo capture survives the production processor, Opus SFU and remote
     await expect
       .poll(async () => (await audioEvidence(viewer.page)).receivedBytes)
       .toBeGreaterThan(1_000);
-    await testInfo.attach("stereo-published-track-state", {
+    const published = (await participants()).find(
+      (participant) => participant.name === "Host",
+    )?.tracks;
+    expect(published).toHaveLength(1);
+    expect(published![0]!.stereo).toBe(false);
+    await testInfo.attach("mono-published-track-state", {
       body: JSON.stringify(
-        (await participants()).map((participant) => ({
-          tracks: participant.tracks.map((track) => ({
-            muted: track.muted,
-            type: track.type,
-            stereo: track.stereo,
-          })),
+        published!.map((track) => ({
+          muted: track.muted,
+          type: track.type,
+          stereo: track.stereo,
         })),
       ),
       contentType: "application/json",
@@ -1404,64 +1407,49 @@ test("real stereo capture survives the production processor, Opus SFU and remote
       );
       const splitter = context.createChannelSplitter(2);
       source.connect(splitter);
-      const meters = [0, 1].map((channel) => {
-        const analyser = context.createAnalyser();
-        analyser.fftSize = 16384;
-        analyser.smoothingTimeConstant = 0;
-        splitter.connect(analyser, channel);
-        return analyser;
-      });
-      const frequencies: number[][] = [[], []];
-      const levels: number[][] = [[], []];
-      const separations: number[][] = [[], []];
+      // Inspect one decoded channel before any local speaker mix. A stereo
+      // pass-through or dropping either input side must fail this test.
+      const meter = context.createAnalyser();
+      meter.fftSize = 16384;
+      meter.smoothingTimeConstant = 0;
+      splitter.connect(meter, 0);
+      const binHz = context.sampleRate / meter.fftSize;
+      const samples = new Float32Array(meter.fftSize);
+      const spectrum = new Float32Array(meter.frequencyBinCount);
+      const tone = (frequency: number) => {
+        const center = Math.round(frequency / binHz);
+        let peak = center;
+        for (let i = center - 10; i <= center + 10; i++)
+          if (spectrum[i]! > spectrum[peak]!) peak = i;
+        return { hz: peak * binHz, db: spectrum[peak]! };
+      };
+      const windows = [];
       try {
         // Fill a whole FFT window after starting the independent observation
         // graph. The production graph must already be decoding on its own.
         await new Promise((resolve) => setTimeout(resolve, 400));
         for (let iteration = 0; iteration < 20; iteration += 1) {
           await new Promise((resolve) => setTimeout(resolve, 50));
-          for (const [channel, meter] of meters.entries()) {
-            const samples = new Float32Array(meter.fftSize);
-            meter.getFloatTimeDomainData(samples);
-            let sum = 0;
-            for (const sample of samples) sum += sample ** 2;
-            const spectrum = new Float32Array(meter.frequencyBinCount);
-            meter.getFloatFrequencyData(spectrum);
-            const binHz = context.sampleRate / meter.fftSize;
-            let dominantBin = Math.ceil(200 / binHz);
-            for (
-              let bin = dominantBin;
-              bin <= Math.floor(700 / binHz);
-              bin += 1
-            )
-              if (spectrum[bin]! > spectrum[dominantBin]!) dominantBin = bin;
-            const tonePeak = (frequency: number) => {
-              const center = Math.round(frequency / binHz);
-              return Math.max(...spectrum.slice(center - 2, center + 3));
-            };
-            frequencies[channel]!.push(dominantBin * binHz);
-            separations[channel]!.push(
-              tonePeak(channel === 0 ? 330 : 550) -
-                tonePeak(channel === 0 ? 550 : 330),
-            );
-            levels[channel]!.push(Math.sqrt(sum / samples.length));
-          }
+          meter.getFloatTimeDomainData(samples);
+          let sum = 0;
+          for (const sample of samples) sum += sample ** 2;
+          meter.getFloatFrequencyData(spectrum);
+          windows.push({
+            rms: Math.sqrt(sum / samples.length),
+            left: tone(330),
+            right: tone(550),
+            background: tone(440),
+          });
         }
-        const average = (values: number[]) =>
-          values.reduce((total, value) => total + value, 0) / values.length;
-        return {
-          frequencies: frequencies.map(average),
-          rms: levels.map(average),
-          separationDb: separations.map(average),
-        };
+        return windows;
       } finally {
         source.disconnect();
         splitter.disconnect();
-        meters.forEach((meter) => meter.disconnect());
+        meter.disconnect();
         await context.close();
       }
     });
-    await testInfo.attach("real-stereo-rtc-spectrum", {
+    await testInfo.attach("stereo-input-mono-rtc-spectrum", {
       body: JSON.stringify({
         result,
         sender: await audioEvidence(host.page),
@@ -1469,13 +1457,15 @@ test("real stereo capture survives the production processor, Opus SFU and remote
       }),
       contentType: "application/json",
     });
-    expect(result.frequencies[0]).toBeGreaterThan(324);
-    expect(result.frequencies[0]).toBeLessThan(336);
-    expect(result.frequencies[1]).toBeGreaterThan(544);
-    expect(result.frequencies[1]).toBeLessThan(556);
-    expect(result.rms.every((value) => value > 0.01)).toBe(true);
-    expect(result.separationDb.every((value) => value > 10)).toBe(true);
-    expect((await audioEvidence(host.page)).cap96k).toBe(true);
+    expect(result).toHaveLength(20);
+    for (const { left, right, background, rms } of result) {
+      expect(rms).toBeGreaterThan(0.01);
+      expect(Math.abs(left.hz - 330)).toBeLessThan(6);
+      expect(Math.abs(right.hz - 550)).toBeLessThan(6);
+      expect(Math.abs(left.db - right.db)).toBeLessThan(6);
+      expect(Math.min(left.db, right.db) - background.db).toBeGreaterThan(15);
+    }
+    expect((await audioEvidence(host.page)).cap128k).toBe(true);
     await closeRoom(host.page);
   } finally {
     await disposeClient(viewer.context);
@@ -1554,7 +1544,7 @@ test("optional sustained six-seat voice and VOD capacity gate", async ({
         expect(observation.audioReceivers).toBe(5);
         expect(observation.activeContexts).toBe(1);
         expect(observation.activeFixtureContexts).toBe(nativeFake ? 0 : 1);
-        expect(observation.cap96k).toBe(true);
+        expect(observation.cap128k).toBe(true);
         await expectSilentDecoderBridges(clients[index]!.page, 5);
         expect(await liveCaptureCount(clients[index]!.page)).toBe(1);
         const rendered = playback[index]!;

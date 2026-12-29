@@ -496,6 +496,134 @@ describe("voice identity and lifecycle authorization", () => {
     expect(queuedRtcIdentities()).toEqual([identity]);
   });
 
+  it("lets a host without a seat remove only voice, blocking reconnect until a manual join", async () => {
+    const host = await login("Host");
+    const viewer = await joinViewer();
+    const seat = built.roomService.authenticate(viewer.sessionToken);
+    const { identity } = await credential(viewer.sessionToken);
+    connected.set(identity, "PA_viewer");
+    const gate = pauseNextProvision();
+    const retry = credential(viewer.sessionToken, identity);
+    await gate.started;
+    const target = { accountId: viewer.account.id, identity };
+    const result = await voiceRequest(
+      host,
+      target,
+      "remove",
+      built.authService.voiceCsrf(host.session),
+    );
+    gate.resume();
+    await expect(retry).rejects.toMatchObject({ code: "VOICE_REPLACED" });
+    expect(result.statusCode).toBe(204);
+    await vi.waitFor(() => expect(connected.has(identity)).toBe(false));
+    expect(queuedRtcIdentities()).toEqual([identity]);
+    expect(
+      built.voice.invalidRtcIdentities(VOICE_CHANNEL_ID, [identity]),
+    ).toEqual([identity]);
+    expect(built.roomService.authenticate(viewer.sessionToken)).toEqual(seat);
+    expect(
+      (await voiceRequest(viewer, { previousIdentity: identity })).statusCode,
+    ).toBe(409);
+    const joined = await voiceRequest(viewer);
+    expect(joined.statusCode).toBe(200);
+    const next = joined.json<{ identity: string }>().identity;
+    expect(next).not.toBe(identity);
+    expect((await voiceRequest(host, target, "remove")).statusCode).toBe(409);
+    expect(built.voice.invalidRtcIdentities(VOICE_CHANNEL_ID, [next])).toEqual(
+      [],
+    );
+    expect(queuedRtcIdentities()).toEqual([identity]);
+  });
+
+  it("requires a current host session, same origin, CSRF and a different target account", async () => {
+    const host = await login("Host");
+    const viewer = await login();
+    const self = {
+      accountId: host.account.id,
+      identity: (await credential(host.sessionToken)).identity,
+    };
+    const target = {
+      accountId: viewer.account.id,
+      identity: (await credential(viewer.sessionToken)).identity,
+    };
+    expect((await voiceRequest(viewer, self, "remove")).statusCode).toBe(403);
+    expect((await voiceRequest(host, self, "remove")).statusCode).toBe(403);
+    expect(
+      (await voiceRequest(host, target, "remove", "stale")).statusCode,
+    ).toBe(401);
+    const crossOrigin = await built.app.inject({
+      method: "POST",
+      url: "/api/v1/voice/remove",
+      headers: {
+        origin: "https://other.example.test",
+        cookie: `__Host-sw_session=${host.sessionToken}`,
+        "x-csrf-token": host.csrfToken,
+      },
+      payload: target,
+    });
+    expect(crossOrigin.statusCode).toBe(403);
+    expect(
+      (await voiceRequest(host, { accountId: target.accountId }, "remove"))
+        .statusCode,
+    ).toBe(400);
+    expect(queuedRtcIdentities()).toEqual([]);
+    built.authService.logout(host.sessionToken);
+    expect((await voiceRequest(host, target, "remove")).statusCode).toBe(401);
+    expect(queuedRtcIdentities()).toEqual([self.identity]);
+  });
+
+  it("rejects stale moderation after a handoff and limits attempts separately from joins", async () => {
+    const host = await login("Host");
+    const a = await login();
+    const b = await login();
+    const old = await credential(a.sessionToken);
+    const current = await credential(b.sessionToken);
+    const target = { accountId: b.account.id, identity: current.identity };
+    connected.set(current.identity, "PA_winner");
+    const mismatched = await voiceRequest(
+      host,
+      { ...target, accountId: uuidv7() },
+      "remove",
+    );
+    expect(mismatched.statusCode).toBe(409);
+    for (let i = 1; i < 20; i++) {
+      const stale = await voiceRequest(
+        host,
+        { ...target, identity: old.identity },
+        "remove",
+      );
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toMatchObject({
+        error: { code: "VOICE_TARGET_CHANGED" },
+      });
+    }
+    expect((await voiceRequest(host, target, "remove")).statusCode).toBe(429);
+    expect((await voiceRequest(host)).statusCode).toBe(200);
+    expect(queuedRtcIdentities()).toEqual([old.identity]);
+    expect(connected.has(current.identity)).toBe(true);
+    now += 61_000;
+    expect((await voiceRequest(host, target, "remove")).statusCode).toBe(204);
+    await vi.waitFor(() => expect(connected.has(current.identity)).toBe(false));
+  });
+
+  it("revokes and queues the exact target even if LiveKit cannot remove it immediately", async () => {
+    const host = await login("Host");
+    const viewer = await login();
+    const { identity } = await credential(viewer.sessionToken);
+    connected.set(identity, "PA_old");
+    rtcRequest.mockRejectedValueOnce(new Error("remove timed out"));
+    const target = { accountId: viewer.account.id, identity };
+    expect((await voiceRequest(host, target, "remove")).statusCode).toBe(204);
+    expect(queuedRtcIdentities()).toEqual([identity]);
+    expect(
+      built.voice.invalidRtcIdentities(VOICE_CHANNEL_ID, [identity]),
+    ).toEqual([identity]);
+    await vi.waitFor(() => expect(rtcRequest).toHaveBeenCalledTimes(3));
+    expect(connected.has(identity)).toBe(true);
+    expect((await voiceRequest(viewer)).statusCode).toBe(200);
+    expect(connected.has(identity)).toBe(false);
+  });
+
   it("never releases the winning lease on a late takeover response", async () => {
     const a = await login();
     const b = await login();

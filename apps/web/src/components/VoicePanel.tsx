@@ -45,10 +45,7 @@ export interface ShareControls {
   stage: NonNullable<VoiceSessionState["audioShare"]>;
   error: string | null;
   source: ShareSource | null;
-  level: number;
-  hasSignal: boolean;
-  start(this: void, source: ShareSource): void;
-  confirm(this: void): void;
+  start(this: void): void;
   cancelPending(this: void): void;
   stop(this: void): void;
   senders: readonly VoiceParticipantState[];
@@ -123,6 +120,7 @@ const microphoneText: Record<VoicePanelProps["microphone"], string> = {
 };
 
 const sendState = {
+  connecting: { title: "发言连接中", detail: "正在连接麦克风上行" },
   recovering: { title: "发言恢复中", detail: "正在核验麦克风连接" },
   interrupted: { title: "输入中断", detail: "麦克风仍开启，音频暂时中断" },
   unpublished: {
@@ -278,7 +276,6 @@ export function SharedLevel({
   controls: ShareControls;
 }) {
   const id = useId();
-  const muted = preferences.participantVolumes[account] === 0;
   return (
     <div className="share-level">
       <AudioLevelControl
@@ -286,8 +283,6 @@ export function SharedLevel({
         label={name + " 的共享音量"}
         value={preferences.sharedVolumes?.[account] ?? 35}
         maximum={100}
-        disabled={muted}
-        hint={muted ? "已静音该成员，恢复成员声音后可调节。" : undefined}
         onChange={(volume) => controls.adjust(account, volume)}
       />
     </div>
@@ -298,9 +293,7 @@ function shareStatus({ source, stage }: ShareControls) {
   const what = source === "application" ? "应用声音" : "标签页声音";
   switch (stage) {
     case "selecting":
-      return "正在选择" + what;
-    case "preview":
-      return "本机预检中，共享音轨尚未发送";
+      return "正在选择声音来源";
     case "publishing":
       return "正在连接频道";
     case "live":
@@ -337,9 +330,7 @@ export function ShareStop({
             : "声音共享中"
           : controls.stage === "selecting"
             ? "正在选源"
-            : controls.stage === "preview"
-              ? "本机预检"
-              : "正在连接"}
+            : "正在连接"}
       </span>
       <b>{live ? "停止" : "取消"}</b>
     </button>
@@ -348,25 +339,18 @@ export function ShareStop({
 
 function ShareSettings({
   controls,
-  preferences,
   connected,
-  micActive,
 }: {
   controls: ShareControls;
-  preferences: AudioPreferences;
   connected: boolean;
-  micActive: boolean;
 }) {
-  const [choice, choose] = useState<ShareSource>("tab");
   const supported = supportsTabAudio();
   const active = controls.stage !== "idle";
   const live = controls.stage === "live";
-  const preview = controls.stage === "preview";
-  const application = (controls.source ?? choice) === "application";
-  const hint = useId();
   const owner = useRef(controls);
   owner.current = controls;
   useEffect(() => () => owner.current.cancelPending(), []);
+  if (!supported && !active && !controls.error) return null;
   return (
     <section
       className="voice-option-group share-options"
@@ -375,110 +359,33 @@ function ShareSettings({
       <div className="share-line">
         <span>
           <Icon name="tab-audio" size={19} />
-          {live
-            ? application
-              ? "应用声音共享中"
-              : "标签页共享中"
-            : preview
-              ? "本机预检"
-              : "频道音频"}
+          {active ? shareStatus(controls) : "共享声音"}
         </span>
-        {(supported || active) && (
-          <button
-            className="share-action"
-            type="button"
-            data-active={active}
-            disabled={!connected && !active}
-            aria-describedby={hint}
-            onClick={active ? controls.stop : () => controls.start(choice)}
-          >
-            {live
-              ? "停止共享声音"
-              : active
-                ? "取消共享"
-                : application
-                  ? "选择应用窗口"
-                  : "共享标签页声音"}
-          </button>
-        )}
-      </div>
-      {!active && supportsApplicationAudio() && (
-        <div className="share-source" role="group" aria-label="声音来源">
-          <button
-            type="button"
-            aria-pressed={!application}
-            onClick={() => choose("tab")}
-          >
-            网页标签页
-          </button>
-          <button
-            type="button"
-            aria-pressed={application}
-            onClick={() => choose("application")}
-          >
-            应用声音（试用）
-          </button>
-        </div>
-      )}
-      <div id={hint} className="share-hint">
-        <p>
-          {preview
-            ? "共享音轨尚未发送。请确认选的是独立播放器，不是浏览器或通话软件。整个应用的声音（含提醒）将发给全频道。30 秒内未确认将停止。"
+        <button
+          className="share-action"
+          type="button"
+          data-active={active}
+          disabled={!active && (!connected || !supported)}
+          onClick={active ? controls.stop : controls.start}
+          title={
+            active
+              ? undefined
+              : "仅共享声音，不共享画面。应用的其他窗口及通知声也可能被听到。"
+          }
+        >
+          {live
+            ? "停止共享声音"
             : active
-              ? controls.stage === "selecting"
-                ? application
-                  ? "选播放器窗口并勾选应用音频，不要选系统音频。"
-                  : "选另一个播放标签页并勾选共享音频。"
-                : "关麦、关房不会停止共享。换内容前请先停止；同时开麦建议戴耳机。"
-              : !supported
-                ? "本机可收听。发起共享请使用桌面版 Chrome 或 Edge。"
-                : application
-                  ? "仅选独立播放器，勾选应用音频。包括其他窗口和通知声。不要选浏览器、通话软件或系统音频。"
-                  : "选普通窗口中的独立播放页，勾选共享音频。之后该页的声音全频道可听。不发画面，勿选本站或正直播的内容。"}
-        </p>
-        {micActive && supported && !live && (
-          <p className="share-mic-note">
-            开麦时外放声仍可能传出，请先关麦或戴耳机。
-          </p>
-        )}
+              ? "取消共享"
+              : supportsApplicationAudio()
+                ? "选择应用窗口"
+                : "选择网页标签页"}
+        </button>
       </div>
-      {preview && (
-        <>
-          <div className="share-preview">
-            <AudioMeter label="应用声音输入电平" level={controls.level} />
-            <span role="status">
-              {controls.hasSignal
-                ? "已检测到声音"
-                : "请播放声音；受保护的内容可能无声"}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="share-confirm"
-            disabled={!controls.hasSignal || !connected}
-            aria-describedby={hint}
-            onClick={controls.confirm}
-          >
-            确认共享应用声音
-          </button>
-        </>
-      )}
       {controls.error && (
         <p className="dock-tip" role="status">
           {controls.error}
         </p>
-      )}
-      {controls.senders.map(
-        (sender) =>
-          sender.accountId && (
-            <SharedLevel
-              key={sender.accountId}
-              name={sender.nickname}
-              account={sender.accountId}
-              preferences={preferences}
-              controls={controls}
-            />
-          ),
       )}
     </section>
   );
@@ -495,6 +402,30 @@ export function VoicePanel(props: VoicePanelProps) {
   const root = useRef<HTMLDivElement>(null);
   const dismissTimer = useRef(0);
   const focusGain = useRef<StripKey | null>(null);
+  useLayoutEffect(() => {
+    const body = drawer.current?.querySelector<HTMLElement>(
+      ".voice-option-scroll",
+    );
+    if (!expanded || !body) return;
+    const indicateOverflow = () => {
+      body.toggleAttribute(
+        "data-more-below",
+        body.scrollHeight - body.scrollTop - body.clientHeight > 2,
+      );
+    };
+    indicateOverflow();
+    const resize =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(indicateOverflow);
+    resize?.observe(body);
+    for (const group of body.children) resize?.observe(group);
+    body.addEventListener("scroll", indicateOverflow);
+    return () => {
+      body.removeEventListener("scroll", indicateOverflow);
+      resize?.disconnect();
+    };
+  }, [expanded]);
   useLayoutEffect(() => {
     const control = root.current?.querySelector<HTMLElement>(
       '.dock-control[data-expanded="true"]',
@@ -533,6 +464,10 @@ export function VoicePanel(props: VoicePanelProps) {
   const known = isRememberableMicrophoneDevice(device);
   const temporary = !known && capturing && Boolean(props.onTemporaryGain);
   const savedMute = temporary && getMicrophoneGain(p) === 0;
+  const cannotAdjustMic = (!known && !temporary) || savedMute;
+  useLayoutEffect(() => {
+    if (active === "mic" && cannotAdjustMic) setActive(null);
+  }, [active, cannotAdjustMic]);
   const gain = temporary
     ? (props.temporaryGain ?? 100)
     : getMicrophoneGain(p, device);
@@ -617,11 +552,24 @@ export function VoicePanel(props: VoicePanelProps) {
   );
   useEffect(() => {
     if (!active) return;
+    const roster = root.current
+      ?.closest(".audience-panel")
+      ?.querySelector<HTMLElement>(".room-roster");
+    // The bottom tray places the avatar row between the button and its
+    // slider. Extend the grace period during transit without eating clicks.
+    const crossRoster = (event: PointerEvent) => {
+      if (event.pointerType === "mouse" && !root.current?.matches(":hover"))
+        hide();
+    };
     const close = (e: PointerEvent) => {
       if (!root.current?.contains(e.target as Node)) show(null);
     };
+    roster?.addEventListener("pointermove", crossRoster);
     document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
+    return () => {
+      roster?.removeEventListener("pointermove", crossRoster);
+      document.removeEventListener("pointerdown", close);
+    };
   }, [active]);
   function open(event: { currentTarget: HTMLButtonElement }) {
     show(null);
@@ -638,20 +586,20 @@ export function VoicePanel(props: VoicePanelProps) {
     const maximum = mic ? 200 : 100;
     const off = mic ? !capturing : value === 0;
     const change = mic ? gainChange : volumeChange;
-    const blocked = mic && ((!known && !temporary) || savedMute);
+    const blocked = mic && cannotAdjustMic;
     return (
       <div
         className="dock-control"
-        data-expanded={active === key}
+        data-expanded={!blocked && active === key}
         onPointerEnter={(event) => {
-          if (event.pointerType !== "mouse") return;
+          if (event.pointerType !== "mouse" || blocked) return;
           // Opening a member's mixer is deliberate; passing over a voice
           // button en route to the slider must not open a second mixer.
           if (
             event.currentTarget
               .closest(".audience-panel")
               ?.querySelector(
-                ".company-strip .seat-mixer, .viewer-readiness[open], .seat-dock-content",
+                ".seat-mixer, .viewer-readiness[open], .seat-dock-content",
               )
           )
             return;
@@ -699,14 +647,13 @@ export function VoicePanel(props: VoicePanelProps) {
           data-mic={mic}
           aria-pressed={mic ? capturing : off}
           disabled={mic && disabled}
-          onFocus={(e) => {
-            if (e.currentTarget.matches(":focus-visible")) show(key);
+          onPointerDown={(event) => {
+            if (event.pointerType !== "mouse") show(null);
           }}
-          onClick={() =>
-            mic
-              ? props.onToggleMicrophone()
-              : volumeChange(off ? p.previousCallVolume || 50 : 0)
-          }
+          onClick={() => {
+            if (mic) props.onToggleMicrophone();
+            else volumeChange(off ? p.previousCallVolume || 50 : 0);
+          }}
           onKeyDown={(e) => {
             if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !blocked) {
               e.preventDefault();
@@ -734,42 +681,37 @@ export function VoicePanel(props: VoicePanelProps) {
             size={21}
           />
         </button>
-        <div className="fader-bubble" hidden={active !== key}>
-          <strong>{label}</strong>
-          {blocked ? (
-            <span>{savedMute ? "所选设备增益为 0%" : "开麦后调节"}</span>
-          ) : (
-            <>
-              <output>{value}%</output>
-              <input
-                type="range"
-                className="dock-gain"
-                aria-label={label}
-                aria-orientation="vertical"
-                style={
-                  { "--fill": (100 * value) / maximum + "%" } as CSSProperties
-                }
-                min={0}
-                max={maximum}
-                step={1}
-                value={value}
-                aria-valuetext={value + "%"}
-                onChange={(e) => change(Number(e.target.value))}
-                onPointerUp={hide}
-                onPointerCancel={hide}
-              />
-              <button
-                className="dock-reset"
-                aria-label={label + "重置为" + (mic ? "100%" : "50%")}
-                type="button"
-                onClick={() => change(mic ? 100 : 50)}
-              >
-                <Icon name="refresh" size={15} />
-                {mic ? "100%" : "50%"}
-              </button>
-            </>
-          )}
-        </div>
+        {!blocked && (
+          <div className="fader-bubble" hidden={active !== key}>
+            <strong>{label}</strong>
+            <output>{value}%</output>
+            <input
+              type="range"
+              className="dock-gain"
+              aria-label={label}
+              aria-orientation="vertical"
+              style={
+                { "--fill": (100 * value) / maximum + "%" } as CSSProperties
+              }
+              min={0}
+              max={maximum}
+              step={1}
+              value={value}
+              aria-valuetext={value + "%"}
+              onChange={(e) => change(Number(e.target.value))}
+              onPointerUp={hide}
+              onPointerCancel={hide}
+            />
+            <button
+              className="dock-reset"
+              aria-label={label + "重置为" + (mic ? "100%" : "50%")}
+              type="button"
+              onClick={() => change(mic ? 100 : 50)}
+            >
+              <Icon name="refresh" size={17} />
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -881,7 +823,6 @@ export function VoicePanel(props: VoicePanelProps) {
               </span>
             </span>
           </button>
-          {!props.immersive && props.channel}
           {control("listen")}
           {control("mic")}
           <button
@@ -900,7 +841,7 @@ export function VoicePanel(props: VoicePanelProps) {
                 : sharing
                   ? shareStatus(props.share!) + " · 语音设置"
                   : shared
-                    ? "共享音量 · 语音设置"
+                    ? "正在接收共享声音 · 语音设置"
                     : "语音设置"
             }
             aria-haspopup="dialog"
@@ -909,27 +850,37 @@ export function VoicePanel(props: VoicePanelProps) {
           >
             <Icon name={sharing || shared ? "tab-audio" : "dots"} size={22} />
           </button>
+          {!props.immersive && props.channel}
         </div>
-        {p.pushToTalk && capturing && !issue && (
-          <PushToTalkButton
-            onPress={props.onPushToTalk}
-            transmitting={transmitting}
-          />
-        )}
+        {p.pushToTalk &&
+          capturing &&
+          (!issue || props.microphoneIssue === "connecting") && (
+            <PushToTalkButton
+              onPress={props.onPushToTalk}
+              transmitting={transmitting}
+            />
+          )}
       </div>
       <dialog
         className="voice-panel__drawer voice-options"
         ref={drawer}
         id={id + "-sheet"}
         aria-labelledby={id + "-heading"}
-        onClose={() => {
+        onClose={(event) => {
+          const sheet = event.currentTarget;
+          if (sheet.open) return;
           props.share?.cancelPending();
           setExpanded(false);
           const origin = returnFocus.current;
-          (origin?.getClientRects().length ? origin : opener.current)?.focus({
-            preventScroll: true,
-          });
           returnFocus.current = null;
+          // close is queued. A quick tap may already have focused a roster
+          // slider or another dialog. Do not dismiss it by stealing focus.
+          const focus = document.activeElement;
+          if (!focus || focus === document.body || sheet.contains(focus)) {
+            (origin?.getClientRects().length ? origin : opener.current)?.focus({
+              preventScroll: true,
+            });
+          }
         }}
         onClick={(e) => {
           if (e.target === e.currentTarget) {
@@ -996,8 +947,6 @@ export function VoicePanel(props: VoicePanelProps) {
           {props.share && (
             <ShareSettings
               controls={props.share}
-              micActive={capturing || pending}
-              preferences={p}
               connected={connection === "connected"}
             />
           )}
@@ -1050,7 +999,7 @@ export function VoicePanel(props: VoicePanelProps) {
               id={id + "-gain"}
               value={gain}
               maximum={200}
-              disabled={(!known && !temporary) || savedMute}
+              disabled={cannotAdjustMic}
               hint={
                 savedMute
                   ? "所选设备已静音，请先在声音与设备调高增益"
@@ -1094,7 +1043,7 @@ export function VoicePanel(props: VoicePanelProps) {
           </section>
           <section className="voice-option-group">
             <VoiceSwitch
-              label="加入频道和开关麦提示音"
+              label="进出频道和开关麦提示音"
               checked={p.soundCues !== false}
               onChange={(soundCues) => update({ soundCues })}
             />
@@ -1124,7 +1073,7 @@ export function VoicePanel(props: VoicePanelProps) {
               <Icon name="chevron-down" size={17} />
             </summary>
             <div className="voice-panel__fold">
-              <p>{connectionText[connection]} · Opus 96 kbps 目标</p>
+              <p>{connectionText[connection]} · Opus</p>
               <p>
                 {props.channels === 2
                   ? "当前采集：双声道"
@@ -1132,7 +1081,6 @@ export function VoicePanel(props: VoicePanelProps) {
                     ? "当前采集：单声道"
                     : "采集声道尚未确认"}
               </p>
-              <p>不在本机回放自己的麦克风</p>
               {p.mode !== "system" && (
                 <InputReport processing={props.inputProcessing} />
               )}
@@ -1551,8 +1499,9 @@ export function SystemAudioHelp() {
           暂时静音。语音音量不变。
         </p>
         <p>
-          <strong>音质</strong> 麦克风以 Opus 96 kbps
-          为目标，系统优先和对话模式偏重人声，原声模式保留峰值保护。频道共享声音单独传输。
+          <strong>音质</strong> 人声单声道，最高 128 kbps。共享时人声降到 80
+          kbps，不支持切换时优先用 96 kbps。共享声音独立传输，立体声最高 128
+          kbps。
         </p>
         <p>
           <strong>Apple</strong> 开麦后，在 iPhone、iPad 的控制中心或 Mac

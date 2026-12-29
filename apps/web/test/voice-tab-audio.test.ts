@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  captureTabAudio,
-  captureApplicationAudio,
+  captureChannelAudio,
   supportsApplicationAudio,
   supportsTabAudio,
   tabAudioErrorMessage,
@@ -31,6 +30,7 @@ function setup() {
   const video = new FakeTrack("video");
   const audio = new FakeTrack("audio");
   audio.label = "Tab audio";
+  audio.settings = { channelCount: 2 };
   const tracks = [video, audio];
   const stream = { getTracks: () => tracks.slice() };
   const devices = {
@@ -45,7 +45,7 @@ function setup() {
   vi.stubGlobal("window", { isSecureContext: true });
   vi.stubGlobal("location", { origin: "https://watch.invalid" });
   const controller = new AbortController();
-  const start = () => captureTabAudio(controller.signal);
+  const start = () => captureChannelAudio(controller.signal);
   return { start, controller, tracks, video, audio, devices, activation };
 }
 
@@ -60,7 +60,7 @@ describe("dedicated playback tab audio", () => {
     async (label) => {
       const { start, audio, video } = setup();
       audio.label = label;
-      await expect(start()).rejects.toThrow(/专用音频/);
+      await expect(start()).rejects.toThrow(/专用音频|整机/);
       expect(video.readyState).toBe("ended");
       expect(audio.readyState).toBe("ended");
     },
@@ -80,7 +80,7 @@ describe("dedicated playback tab audio", () => {
         surfaceSwitching: "exclude",
       },
     ]);
-    expect(await pending).toBe(audio);
+    expect(await pending).toEqual({ audio, source: "tab" });
     expect(video.readyState).toBe("ended");
     expect(audio.readyState).toBe("live");
     expect(devices.getUserMedia).not.toHaveBeenCalled();
@@ -102,12 +102,12 @@ describe("dedicated playback tab audio", () => {
     expect(devices.getDisplayMedia).not.toHaveBeenCalled();
   });
 
-  it.each(["window", "monitor", "unknown"])(
+  it.each(["monitor", "unknown"])(
     "rejects %s even with audio",
     async (surface) => {
       const { start, video, audio } = setup();
       video.settings = surface === "unknown" ? {} : { displaySurface: surface };
-      await expect(start()).rejects.toThrow(/浏览器标签页/);
+      await expect(start()).rejects.toThrow(/整个屏幕/);
       expect(video.readyState).toBe("ended");
       expect(audio.readyState).toBe("ended");
     },
@@ -162,28 +162,35 @@ describe("dedicated playback tab audio", () => {
     expect(audio.readyState).toBe("ended");
   });
 
-  it.each(["disabled", "muted", "ended"])(
-    "refuses %s audio",
-    async (condition) => {
+  it.each(["disabled", "ended"])("refuses %s audio", async (condition) => {
+    const { start, video, audio } = setup();
+    if (condition === "disabled") audio.enabled = false;
+    if (condition === "ended") audio.readyState = "ended";
+    await expect(start()).rejects.toThrow(/中断/);
+    expect(video.readyState).toBe("ended");
+    expect(audio.readyState).toBe("ended");
+  });
+
+  it("accepts initially muted audio and keeps it until explicitly stopped", async () => {
+    const { start, audio, controller } = setup();
+    audio.muted = true;
+    expect((await start()).audio).toBe(audio);
+    audio.dispatchEvent(new Event("mute"));
+    expect(audio.readyState).toBe("live");
+    controller.abort();
+    expect(audio.readyState).toBe("ended");
+  });
+
+  it.each([{}, { channelCount: 1 }, { channelCount: 6 }])(
+    "refuses unconfirmed stereo: %o",
+    async (settings) => {
       const { start, video, audio } = setup();
-      if (condition === "disabled") audio.enabled = false;
-      if (condition === "muted") audio.muted = true;
-      if (condition === "ended") audio.readyState = "ended";
-      await expect(start()).rejects.toThrow(/中断/);
+      audio.settings = settings;
+      await expect(start()).rejects.toThrow(/双声道/);
       expect(video.readyState).toBe("ended");
       expect(audio.readyState).toBe("ended");
     },
   );
-
-  it("fails closed when audio becomes muted", async () => {
-    const { start, audio } = setup();
-    const track = await start();
-    const interrupted = vi.fn();
-    track.addEventListener("mute", interrupted);
-    audio.dispatchEvent(new Event("mute"));
-    expect(interrupted).toHaveBeenCalledOnce();
-    expect(audio.readyState).toBe("ended");
-  });
 
   it("redacts picker, capture and SDK errors", async () => {
     const { start, video, devices, tracks } = setup();
@@ -195,14 +202,14 @@ describe("dedicated playback tab audio", () => {
       throw new Error("private");
     };
     await expect(start()).rejects.toThrow(
-      /^未能共享标签页声音，请检查浏览器权限后重试。$/,
+      /^未能共享音频，请检查浏览器和系统权限后重试。$/,
     );
     expect(tabAudioErrorMessage(new Error("private"))).not.toContain("private");
     for (const track of tracks) expect(track.readyState).toBe("ended");
   });
 });
 
-describe("desktop Chromium application audio (opt in)", () => {
+describe("single browser picker on desktop Chromium", () => {
   const win =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/149.0.0.0 Edg/149.0.0.0";
   const mac =
@@ -216,7 +223,7 @@ describe("desktop Chromium application audio (opt in)", () => {
       expect(supportsApplicationAudio()).toBe(true);
       video.settings = { displaySurface: "window" };
       audio.label = "Application Audio";
-      const source = await captureApplicationAudio(controller.signal);
+      const source = await captureChannelAudio(controller.signal);
       expect(devices.getDisplayMedia.mock.calls[0]).toMatchObject([
         {
           video: { displaySurface: "window" },
@@ -227,7 +234,7 @@ describe("desktop Chromium application audio (opt in)", () => {
           monitorTypeSurfaces: "exclude",
         },
       ]);
-      expect(source).toBe(audio);
+      expect(source).toEqual({ audio, source: "application" });
       expect(video.readyState).toBe("ended");
       expect(devices.getUserMedia).not.toHaveBeenCalled();
       controller.abort();
@@ -250,8 +257,8 @@ describe("desktop Chromium application audio (opt in)", () => {
       Object.assign(navigator, { userAgent: win });
       video.settings = { displaySurface: surface };
       audio.label = label;
-      const pending = captureApplicationAudio(controller.signal);
-      await expect(pending).rejects.toThrow(/应用|整机/);
+      const pending = captureChannelAudio(controller.signal);
+      await expect(pending).rejects.toThrow(/应用|整机|标签页/);
       expect(await pending.catch(tabAudioErrorMessage)).not.toContain(
         "Unverified player name",
       );
@@ -259,16 +266,34 @@ describe("desktop Chromium application audio (opt in)", () => {
       expect(video.readyState).toBe("ended");
     },
   );
+  it("allows picking a tab from the same window-first prompt", async () => {
+    const { start, devices, audio, video } = setup();
+    Object.assign(navigator, { userAgent: mac });
+    expect(await start()).toEqual({ audio, source: "tab" });
+    expect(devices.getDisplayMedia).toHaveBeenCalledOnce();
+    expect(devices.getDisplayMedia.mock.calls[0]).toMatchObject([
+      {
+        video: { displaySurface: "window" },
+        windowAudio: "window",
+        audio: { channelCount: { ideal: 2 } },
+      },
+    ]);
+    expect(video.readyState).toBe("ended");
+  });
+
   it.each(["", mac.replace("Chrome", "Version"), "Chrome/150 Android Mobile"])(
     "does not request a window from an unsupported platform: %s",
     async (ua) => {
-      const { controller, devices } = setup();
+      const { start, devices } = setup();
       Object.assign(navigator, { userAgent: ua });
       expect(supportsApplicationAudio()).toBe(false);
-      await expect(captureApplicationAudio(controller.signal)).rejects.toThrow(
-        /试用/,
-      );
-      expect(devices.getDisplayMedia).not.toHaveBeenCalled();
+      expect((await start()).source).toBe("tab");
+      expect(devices.getDisplayMedia.mock.calls[0]).toMatchObject([
+        {
+          video: { displaySurface: "browser" },
+          windowAudio: "exclude",
+        },
+      ]);
     },
   );
 });

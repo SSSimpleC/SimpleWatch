@@ -1,7 +1,7 @@
 import { v7 as uuidv7 } from "uuid";
 
 import type { AppDatabase } from "../database.js";
-import { AppError, conflict, unauthorized } from "../errors.js";
+import { AppError, conflict, forbidden, unauthorized } from "../errors.js";
 import type { AccountSession } from "./auth-service.js";
 import type { OutboxService } from "./outbox-service.js";
 import type { TransportService } from "./transport-service.js";
@@ -134,6 +134,18 @@ export class AccountVoice {
     const lease = this.slots.get(session.account_id)?.lease;
     if (lease?.identity === identity && lease.deviceId === session.device_id)
       this.release(lease);
+  }
+
+  public remove(session: AccountSession, accountId: string, identity: string) {
+    if (session.role !== "host") throw forbidden("只有主持人可以移出语音成员");
+    if (session.account_id === accountId) throw forbidden("不能移出自己");
+
+    // Compare and release without yielding: a stale menu must never target
+    // the same account's next connection, even on the same device.
+    const lease = this.slots.get(accountId)?.lease;
+    if (lease?.identity !== identity)
+      throw conflict("VOICE_TARGET_CHANGED", "对方已离开或更换了语音连接");
+    this.release(lease);
   }
 
   // Also called by the outbox poller: CLI password changes and natural

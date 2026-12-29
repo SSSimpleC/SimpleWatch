@@ -33,7 +33,6 @@ import {
   type VoiceDiagnostics,
   type VoiceMember,
   type VoiceSessionState,
-  type ShareSource,
 } from "./voice/types.js";
 
 interface VoiceMix {
@@ -259,6 +258,7 @@ export function useAccountVoice(
     const id = latest.current.accountId;
     if (!id || useSession.getState().account?.id !== id) return;
     const identity = releaseOwnership();
+    entryCues.reset();
     setChannelIntent(id, "left");
     setReleasedFor({ id, left: true });
     void session.current?.disconnect();
@@ -502,7 +502,7 @@ export function useAccountVoice(
 
   useEffect(() => {
     session.current?.updateSettings(settings());
-  }, [mixKey, state.activeInputDeviceId]);
+  }, [mixKey, state.activeInputDeviceId, options.preferences.soundCues]);
 
   useEffect(() => {
     if (appliedPtt.current === options.preferences.pushToTalk) return;
@@ -696,7 +696,7 @@ export function useAccountVoice(
       void session.current?.enableAudio();
     },
     toggleMicrophone,
-    startAudioShare: (source: ShareSource) => {
+    startAudioShare: () => {
       const { accountId, enabled } = latest.current;
       if (
         !enabled ||
@@ -706,19 +706,7 @@ export function useAccountVoice(
         released
       )
         return;
-      void session.current?.startAudioShare(source);
-    },
-    confirmAudioShare: () => {
-      const { accountId, enabled } = latest.current;
-      if (
-        !enabled ||
-        !accountId ||
-        useSession.getState().account?.id !== accountId ||
-        useSession.getState().signedOut ||
-        released
-      )
-        return;
-      session.current?.confirmAudioShare();
+      void session.current?.startAudioShare();
     },
     cancelPendingShare: () => session.current?.cancelPendingShare(),
     stopAudioShare: () => session.current?.stopAudioShare(),
@@ -770,6 +758,32 @@ export function useAccountVoice(
       releaseOwnership();
       setChannelIntent(accountId, null);
       void owner.takeOverTab();
+    },
+    removeParticipant: async (target: string, identity: string) => {
+      const auth = useSession.getState();
+      if (
+        !accountId ||
+        auth.account?.id !== accountId ||
+        auth.account.role !== "host" ||
+        target === accountId
+      )
+        throw new Error("主持账号已变化");
+      const current = () =>
+        session.current
+          ?.getState()
+          .participants.some(
+            (p) =>
+              p.connected && p.accountId === target && p.identity === identity,
+          )
+          ? channelContext()
+          : null;
+      if (!current()) throw new Error("对方的语音连接已变化");
+      // Keep the captured identity: a rapid rejoin must not change the target.
+      await requestChannel(
+        accountId,
+        { action: "remove", accountId: target, identity },
+        channelContext,
+      );
     },
     disconnect: () => leaveChannel(true),
   };

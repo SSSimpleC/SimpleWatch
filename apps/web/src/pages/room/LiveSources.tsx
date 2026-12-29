@@ -124,7 +124,7 @@ export function LiveSources({
       : phase === "connecting"
         ? "正在连接直播服务…"
         : phase === "live"
-          ? "只在共享所选标签页。通话仍在独立语音频道。"
+          ? "正在共享节目标签页"
           : sourceState === "online" || sourceType === "obs"
             ? "已有推流。切换来源前请先停止当前推流。"
             : !supported
@@ -132,8 +132,8 @@ export function LiveSources({
               : !eligible
                 ? "正在确认房间连接…"
                 : sourceState !== "offline" || sourceType === "tab"
-                  ? "正在确认直播信号…"
-                  : "选择另一个节目标签页并共享音频，通话声不会混入。";
+                  ? null
+                  : "选另一个节目标签页，勾选共享音频。";
 
   return (
     <section className="publish-config relay-source" aria-label="直播来源">
@@ -165,7 +165,7 @@ export function LiveSources({
           )
         )}
       </header>
-      {(!notice || !ready) && (
+      {note && (!notice || !ready) && (
         <p className="relay-note" role="status">
           {note}
         </p>

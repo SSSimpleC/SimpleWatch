@@ -141,12 +141,27 @@ export function seatStatus({
   ]
     .filter(Boolean)
     .join(" · ");
-  return { network, mic, label, detail };
+  const muted = Boolean(
+    connected &&
+    rating !== "poor" &&
+    !mic &&
+    (self
+      ? voice.microphone === "off" || voice.microphone === "armed"
+      : participant && (!participant.microphoneEnabled || participant.muted)),
+  );
+  return {
+    network,
+    mic,
+    muted,
+    label,
+    detail: muted ? detail + " · 已闭麦" : detail,
+  };
 }
 
 export function SeatIndicators({
   network,
   mic,
+  muted,
 }: ReturnType<typeof seatStatus>) {
   const { bars } = ratings[network];
   return (
@@ -181,9 +196,9 @@ export function SeatIndicators({
           )}
         </svg>
       </span>
-      {mic && (
-        <span className="room-seat-mic">
-          <Icon name="mic" size={13} />
+      {(mic || muted) && (
+        <span className="room-seat-mic" data-on={mic}>
+          <Icon name={mic ? "mic" : "mic-off"} size={12} />
         </span>
       )}
     </span>

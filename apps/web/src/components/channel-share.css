@@ -41,50 +41,6 @@
 .share-line svg {
   color: var(--accent);
 }
-.share-source {
-  display: grid;
-  grid-template-columns: 0.9fr 1.1fr;
-  padding: 3px;
-  gap: 2px;
-  background: var(--ink);
-  border-radius: 17px;
-}
-.voice-options .share-source button,
-.voice-options .share-confirm {
-  min-height: 44px;
-  padding: 4px;
-  border: 0;
-  border-radius: 14px;
-  font: 560 15px/1.36 var(--sans);
-  color: var(--muted);
-  background: none;
-}
-.voice-options .share-source button[aria-pressed="true"] {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
-  box-shadow: var(--glass-edge);
-}
-.voice-options .share-confirm {
-  color: var(--accent-ink);
-  background: var(--accent);
-}
-.voice-options .share-confirm:disabled {
-  opacity: 0.52;
-}
-.share-preview {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  color: var(--accent);
-  font: 550 14px/1.45 var(--sans);
-}
-.voice-options .share-hint {
-  display: grid;
-  gap: 6px;
-}
-.voice-options .share-hint .share-mic-note {
-  color: var(--warning);
-}
 .voice-options .share-line .share-action,
 .channel-dock .channel-share-stop,
 .room-shell .channel-share-stop {

@@ -25,7 +25,7 @@ class CheckRecorder extends FakeAudioNode {
 }
 
 class CheckContext extends FakeAudioContext {
-  readonly sampleRate = 48_000;
+  readonly sampleRate: number = 48_000;
   readonly audioWorklet = { addModule: vi.fn(() => Promise.resolve()) };
   recorder!: CheckRecorder;
   readonly player = Object.assign(new FakeAudioNode(), {
@@ -121,7 +121,6 @@ describe("local microphone check", () => {
         autoGainControl: true,
         noiseSuppression: true,
         channelCount: { ideal: 1 },
-        sampleRate: { ideal: 48_000 },
         voiceIsolation: { ideal: true },
       },
     });
@@ -352,6 +351,29 @@ describe("local microphone check", () => {
       data: [new Float32Array(ctx.sampleRate * 4)],
     });
     expect(states.at(-1)).toMatchObject({ step: "saved", anonymous: true });
+  });
+
+  it("checks stereo devices through the same mono path at the local graph rate", async () => {
+    class DeviceContext extends CheckContext {
+      override readonly sampleRate = 44_100;
+    }
+    browser.window.AudioContext = DeviceContext;
+    vi.stubGlobal("AudioContext", DeviceContext);
+    Object.assign(track.settings, { channelCount: 2, sampleRate: 48_000 });
+    const ctx = await record();
+    expect(ctx.sampleRate).toBe(44_100);
+    expect(ctx.destinations[0]).toMatchObject({
+      channelCount: 1,
+      channelCountMode: "explicit",
+      channelInterpretation: "speakers",
+    });
+    ctx.recorder.port.onmessage?.({
+      data: [new Float32Array(ctx.sampleRate * 4).fill(0.1)],
+    });
+    expect(states.at(-1)?.step).toBe("saved");
+    check.play();
+    expect(ctx.player.buffer?.numberOfChannels).toBe(1);
+    expect(ctx.player.buffer?.getChannelData(0)).toHaveLength(44_100 * 4);
   });
 
   it("stops capture before local playback and wipes the in-memory recording on close", async () => {

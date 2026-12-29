@@ -58,7 +58,6 @@ describe("voice policy", () => {
     expect(captureConstraints(settings)).toEqual({
       ...standard,
       channelCount: { ideal: 1 },
-      sampleRate: { ideal: 48000 },
       voiceIsolation: { ideal: true },
     });
     expect(captureConstraints(settings, true)).toEqual(standard);
@@ -79,8 +78,8 @@ describe("voice policy", () => {
       mode: "system",
       noiseLevel: 1,
     });
-    expect(voicePublishOptions("system", 1)).toEqual(
-      voicePublishOptions("dialogue", 1),
+    expect(voicePublishOptions("system")).toEqual(
+      voicePublishOptions("dialogue"),
     );
   });
 
@@ -166,8 +165,7 @@ describe("voice policy", () => {
       noiseSuppression: true,
       autoGainControl: true,
       deviceId: { exact: "mic" },
-      channelCount: { ideal: 2 },
-      sampleRate: { ideal: 48000 },
+      channelCount: { ideal: 1 },
     });
     expect(dialogue).not.toHaveProperty("voiceIsolation");
     expect(
@@ -179,7 +177,20 @@ describe("voice policy", () => {
     });
   });
 
-  it("does not turn unknown or mono capture into pretend stereo", () => {
+  it("requests mono without setting the original microphone sample rate or enabling DSP", () => {
+    const original = captureConstraints({
+      mode: "original",
+      inputDeviceId: "",
+    });
+    expect(original).toEqual({
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: { ideal: 1 },
+    });
+  });
+
+  it("reports the physical input independently from the mono publication", () => {
     expect(captureChannels({})).toEqual({ channels: 1, confirmed: false });
     expect(captureChannels({ channelCount: 1 })).toEqual({
       channels: 1,
@@ -189,20 +200,18 @@ describe("voice policy", () => {
       channels: 2,
       confirmed: true,
     });
-    expect(voicePublishOptions("dialogue", 1)).toMatchObject({
-      audioPreset: { maxBitrate: 96000 },
+    expect(voicePublishOptions("dialogue", 128).audioPreset?.maxBitrate).toBe(
+      128_000,
+    );
+    expect(voicePublishOptions("dialogue")).toEqual({
+      audioPreset: { maxBitrate: 96_000, priority: "high" },
       forceStereo: false,
       dtx: true,
       red: true,
     });
-    expect(voicePublishOptions("dialogue", 2)).toMatchObject({
-      forceStereo: true,
-      dtx: false,
-      red: true,
-    });
-    expect(voicePublishOptions("original", 2)).toMatchObject({
-      audioPreset: { maxBitrate: 96000 },
-      forceStereo: true,
+    expect(voicePublishOptions("original")).toEqual({
+      audioPreset: { maxBitrate: 96_000, priority: "high" },
+      forceStereo: false,
       dtx: false,
       red: false,
     });

@@ -291,7 +291,11 @@ test("six accounts share one channel before, during and after a full six-person 
     await expect(
       host.page.locator(".seat-list li[data-voice=true]"),
     ).toHaveCount(6);
-    await expect(host.page.locator(".room-online-count")).toHaveCount(0);
+    await expect(host.page.locator(".room-online-count")).toHaveAttribute(
+      "aria-label",
+      "6 人在线",
+    );
+    await expect(host.page.locator(".channel-attendance")).toHaveCount(0);
     const full = await connections();
     expect(full).toEqual(
       expect.arrayContaining([
@@ -309,17 +313,17 @@ test("six accounts share one channel before, during and after a full six-person 
     expect(
       (await participants()).every((entry) => entry.tracks.length === 0),
     ).toBe(true);
+    await expect(host.page.locator(".seat-list li")).toHaveCount(6);
     await host.page
-      .getByRole("button", { name: "语音频道，6 人", exact: true })
+      .getByRole("button", { name: "调节 Lorrence 收听音量" })
       .click();
-    const roster = host.page.getByRole("dialog", { name: "语音频道成员" });
-    await expect(roster.locator(".channel-member")).toHaveCount(6);
+    const roster = host.page.getByRole("dialog", { name: "Lorrence 收听音量" });
     const sixthVolume = roster.getByRole("slider", {
       name: "Lorrence 收听音量",
     });
     await sixthVolume.fill("75");
     await expect(sixthVolume).toHaveValue("75");
-    await roster.getByRole("button", { name: "关闭语音频道成员" }).click();
+    await roster.getByRole("button", { name: "关闭收听音量" }).click();
     await sixth
       .getByRole("button", { name: "打开麦克风", exact: true })
       .click();
@@ -617,11 +621,13 @@ test("Host kick removes only the screening seat; the microphone and channel surv
     await voiceJoined(remaining.page);
     const remainingParticipant = await participant("FJ233");
 
-    await host.page.getByRole("button", { name: "管理同场成员" }).click();
-    const kick = host.page
-      .locator(".seat-list li")
-      .filter({ hasText: "Simple" })
-      .getByRole("button", { name: "移出 Simple", exact: true });
+    await host.page
+      .getByRole("button", { name: "调节 Simple 收听音量", exact: true })
+      .click();
+    const kick = host.page.getByRole("button", {
+      name: "移出 Simple",
+      exact: true,
+    });
     await expect(kick).toBeVisible();
     await kick.click();
     await host.page

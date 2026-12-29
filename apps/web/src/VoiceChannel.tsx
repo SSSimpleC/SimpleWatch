@@ -3,6 +3,8 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -25,6 +27,21 @@ type ChannelValue = {
   embed: (active: boolean) => void;
 };
 const Context = createContext<ChannelValue | null>(null);
+
+// The player consumes only program-impacting state, never the 10 Hz voice
+// meters or detailed diagnostics. The roster subscribes to the full mixer.
+type PlayerAudio = {
+  embedded: boolean;
+  embed: ChannelValue["embed"];
+  joined: boolean;
+  talking: boolean;
+  sharing: boolean;
+  connection: ChannelValue["voice"]["state"]["connection"];
+  output: ChannelValue["voice"]["state"]["output"];
+  sink: ChannelValue["voice"]["state"]["sink"];
+  enableAudio(): void;
+};
+const PlayerContext = createContext<PlayerAudio | null>(null);
 
 export function useVoiceChannel() {
   const channel = useContext(Context);
@@ -90,11 +107,8 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     share: {
       stage: voice.state.audioShare ?? "idle",
       source: voice.state.audioShareSource ?? null,
-      level: voice.state.shareLevel ?? 0,
-      hasSignal: voice.state.shareHasSignal ?? false,
       error: voice.state.audioShareError ?? null,
       start: voice.startAudioShare,
-      confirm: voice.confirmAudioShare,
       cancelPending: voice.cancelPendingShare,
       stop: voice.stopAudioShare,
       senders: voice.state.participants.filter(
@@ -132,7 +146,13 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     microphoneError: voice.state.microphoneError,
     diagnostics: voice.diagnostics
       ? [
-          { label: "编码目标", value: "Opus 96 kbps" },
+          {
+            label: "麦克风上限",
+            value: `${voice.diagnostics.targetBitrateKbps} kbps · 单声道`,
+          },
+          ...(voice.state.audioShare === "live"
+            ? [{ label: "共享上限", value: "128 kbps · 立体声" }]
+            : []),
           {
             label: "麦克风发送",
             value: `${voice.diagnostics.sendBitrateKbps?.toFixed(1) ?? "—"} kbps`,
@@ -179,6 +199,7 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     joined: voice.joined,
     onJoin: voice.retry,
     onLeave: voice.disconnect,
+    ...(account?.role === "host" && { onRemoveVoice: voice.removeParticipant }),
     onParticipantVolumeChange(id, value) {
       if (
         !accountId ||
@@ -194,16 +215,40 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     },
   };
 
+  const enable = useRef(voice.enableAudio);
+  useLayoutEffect(() => {
+    enable.current = voice.enableAudio;
+  });
+  const { connection, output, sink } = voice.state;
+  const { joined } = voice;
+  const talking = preferences.autoDuck && voice.anyoneSpeaking;
+  const sharing = !!panel.share && panel.share.stage !== "idle";
+  const player = useMemo<PlayerAudio>(
+    () => ({
+      embed,
+      embedded,
+      joined,
+      talking,
+      sharing,
+      connection,
+      output,
+      sink,
+      enableAudio: () => enable.current(),
+    }),
+    [embedded, joined, talking, sharing, connection, output, sink],
+  );
+
   return (
     <Context.Provider value={{ voice, dock, embed, embedded }}>
-      {children}
+      <PlayerContext.Provider value={player}>{children}</PlayerContext.Provider>
       {account && !embedded && <ChannelDock key={account.id} {...dock} />}
     </Context.Provider>
   );
 }
 
 export function usePlayerChannel(visible: boolean) {
-  const channel = useVoiceChannel();
+  const channel = useContext(PlayerContext);
+  if (!channel) throw new Error("语音频道尚未初始化");
   const { embed } = channel;
   useLayoutEffect(() => {
     if (!visible) return;
@@ -219,7 +264,7 @@ export function usePlayerChannel(visible: boolean) {
       const selector =
         target instanceof HTMLElement && target.matches(".voice-options")
           ? ".dock-more[aria-label='语音设置']"
-          : ".channel-peers";
+          : ".dock-more";
       frame = requestAnimationFrame(() => {
         if (document.activeElement === document.body)
           document
@@ -234,6 +279,6 @@ export function usePlayerChannel(visible: boolean) {
       surface?.removeEventListener("close", place, true);
       embed(false);
     };
-  }, [visible, embed, channel.dock.joined]);
+  }, [visible, embed, channel.joined]);
   return channel;
 }

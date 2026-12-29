@@ -5,6 +5,7 @@ import {
   getMicrophoneGain,
   isRememberableMicrophoneDevice,
 } from "../preferences.js";
+import { MemberActions, type RemoveVoice } from "./MemberActions.js";
 import { Icon } from "./Prism.js";
 import {
   AudioLevelControl,
@@ -25,6 +26,7 @@ export interface ChannelDockProps {
   joined: boolean;
   onJoin(this: void): void;
   onLeave(this: void): void;
+  onRemoveVoice?: RemoveVoice;
   onParticipantVolumeChange(this: void, memberId: string, value: number): void;
 }
 
@@ -67,6 +69,7 @@ function members({
   return [
     {
       id: null,
+      identity: undefined,
       name: panel.selfName,
       connected,
       mic,
@@ -88,6 +91,7 @@ function members({
       return {
         id,
         name,
+        identity: p?.identity,
         connected: !!p,
         sharing: !!p?.sharingAudio,
         mic,
@@ -110,7 +114,7 @@ function status(person: Person) {
   return [
     mic,
     person.sharing && "共享声音中",
-    person.volume === 0 && "我已静音",
+    person.volume === 0 && "人声已静音",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -151,7 +155,11 @@ function Portrait({ person }: { person: Person }) {
   );
 }
 
-function MembershipButton({ joined, onLeave, onJoin }: ChannelDockProps) {
+export function MembershipButton({
+  joined,
+  onLeave,
+  onJoin,
+}: Pick<ChannelDockProps, "joined" | "onLeave" | "onJoin">) {
   const label = joined ? "退出语音频道" : "加入语音频道";
   return (
     <button
@@ -175,7 +183,7 @@ function MemberList({
   dismiss,
 }: {
   people: Person[];
-  target: string | null;
+  target: string;
   props: ChannelDockProps;
   dismiss(this: void): void;
 }) {
@@ -225,138 +233,115 @@ function MemberList({
         </button>
       </header>
       <div className="channel-list">
-        {people.map((person, index) => {
-          const { name, id: memberId, volume } = person;
-          const muted = volume === 0;
-          const muteLabel = muted ? `恢复 ${name} 声音` : `静音 ${name}`;
-          const change = (value: number) => {
-            if (memberId !== null)
-              props.onParticipantVolumeChange(memberId, value);
-          };
-          return (
-            <section
-              className="channel-member"
-              key={memberId ?? "self"}
-              data-target={
-                (memberId !== null && memberId === target) || undefined
-              }
-            >
-              <div className="channel-member-row">
-                <Portrait person={person} />
-                <div>
-                  <strong>
-                    {name}
-                    {memberId === null && "（我）"}
-                  </strong>
-                  <span>{status(person)}</span>
+        {people
+          .filter((person) => person.id === target)
+          .map((person, index) => {
+            const { name, id: memberId, volume } = person;
+            const muted = volume === 0;
+            const muteLabel = person.sharing
+              ? `${muted ? "恢复" : "静音"} ${name} 的人声`
+              : muted
+                ? `恢复 ${name} 声音`
+                : `静音 ${name}`;
+            const change = (value: number) => {
+              if (memberId !== null)
+                props.onParticipantVolumeChange(memberId, value);
+            };
+            return (
+              <section
+                className="channel-member"
+                key={memberId ?? "self"}
+                data-target={
+                  (memberId !== null && memberId === target) || undefined
+                }
+              >
+                <div className="channel-member-row">
+                  <Portrait person={person} />
+                  <div>
+                    <strong>
+                      {name}
+                      {memberId === null && "（我）"}
+                    </strong>
+                    <span>{status(person)}</span>
+                  </div>
+                  {memberId !== null && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label={muteLabel}
+                        title={muteLabel}
+                        aria-pressed={muted}
+                        onClick={() => change(muted ? person.previous : 0)}
+                      >
+                        <Icon
+                          name={muted ? "volume-off" : "volume"}
+                          size={19}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`重置 ${name} 收听音量为 100%`}
+                        title="重置到 100%"
+                        onClick={() => change(100)}
+                      >
+                        <Icon name="refresh" size={17} />
+                      </button>
+                    </>
+                  )}
                 </div>
                 {memberId !== null && (
-                  <>
-                    <button
-                      type="button"
-                      aria-label={muteLabel}
-                      title={muteLabel}
-                      aria-pressed={muted}
-                      onClick={() => change(muted ? person.previous : 0)}
-                    >
-                      <Icon name={muted ? "volume-off" : "volume"} size={19} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`重置 ${name} 收听音量为 100%`}
-                      title="重置到 100%"
-                      onClick={() => change(100)}
-                    >
-                      <Icon name="refresh" size={17} />
-                    </button>
-                  </>
+                  <AudioLevelControl
+                    inline
+                    id={id + "-" + index}
+                    label={
+                      person.sharing ? `${name} 的人声音量` : `${name} 收听音量`
+                    }
+                    value={volume}
+                    maximum={500}
+                    onChange={change}
+                  />
                 )}
-              </div>
-              {memberId !== null && (
-                <AudioLevelControl
-                  inline
-                  id={id + "-" + index}
-                  label={`${name} 收听音量`}
-                  value={volume}
-                  maximum={500}
-                  onChange={change}
-                />
-              )}
-              {memberId !== null && person.sharing && props.panel.share && (
-                <SharedLevel
+                {memberId !== null && person.sharing && props.panel.share && (
+                  <SharedLevel
+                    name={name}
+                    account={memberId}
+                    controls={props.panel.share}
+                    preferences={props.panel.preferences}
+                  />
+                )}
+                <MemberActions
                   name={name}
                   account={memberId}
-                  controls={props.panel.share}
-                  preferences={props.panel.preferences}
+                  identity={person.identity}
+                  removeVoice={props.onRemoveVoice}
                 />
-              )}
-            </section>
-          );
-        })}
+              </section>
+            );
+          })}
       </div>
-      <footer>
-        <MembershipButton
-          {...props}
-          onJoin={() => {
-            dialog.current?.close();
-            dismiss();
-            props.onJoin();
-          }}
-          onLeave={() => {
-            dialog.current?.close();
-            dismiss();
-            props.onLeave();
-          }}
-        />
-      </footer>
     </dialog>
   );
 }
 
 /** The screening room has its own local controls and viewer seats. */
-export function ChannelPeers(
-  props: ChannelDockProps & { showAvatars?: boolean },
-) {
-  const [selection, select] = useState<string | null | undefined>();
+function ChannelPeers(props: ChannelDockProps) {
+  const [selection, select] = useState<string>();
   const people = members(props);
-  const listeners = people.filter((p) => p.connected).length;
-  const directoryOnly = props.showAvatars && !props.joined;
-  const label = directoryOnly
-    ? "查看在线成员"
-    : !props.joined
-      ? "加入语音频道"
-      : listeners
-        ? `语音频道，${listeners} 人`
-        : "语音频道，尚未连接";
+  useLayoutEffect(() => {
+    if (selection && !people.some((person) => person.id === selection))
+      select(undefined);
+  }, [people, selection]);
   return (
     <>
-      <button
-        type="button"
-        className="channel-peers"
-        aria-label={label}
-        title={label}
-        aria-haspopup={props.joined || directoryOnly ? "dialog" : undefined}
-        data-connected={listeners > 0}
-        onClick={() =>
-          props.joined || directoryOnly ? select(null) : props.onJoin()
-        }
+      <span
+        className="channel-attendance"
+        aria-label={`${people.length} 人在线`}
       >
-        {directoryOnly ? (
-          <VoiceAvatar name={props.panel.selfName} size={30} />
-        ) : (
-          <Icon name={props.joined ? "waveform" : "headphones"} size={18} />
-        )}
-        {props.showAvatars && (
-          <span className="channel-caption">
-            {directoryOnly ? "在线成员" : "语音频道"}
-          </span>
-        )}
-        {!props.joined && !directoryOnly && (
-          <span className="channel-rejoin-label">加入语音</span>
-        )}
-        {!directoryOnly && <b>{props.joined ? listeners || "–" : "+"}</b>}
-      </button>
-      {props.showAvatars && people.length > 1 && (
+        <Icon name="users" size={17} />
+        {people.length}
+        <span> 在线</span>
+      </span>
+      {people.length > 1 && (
         <div className="channel-portraits">
           {people.slice(1).map((person) => (
             <button
@@ -367,7 +352,7 @@ export function ChannelPeers(
               aria-label={`调节 ${person.name} 收听音量`}
               aria-description={status(person)}
               title={`${person.name} · ${status(person)} · 收听音量 ${person.volume}%`}
-              onClick={() => select(person.id)}
+              onClick={() => select(person.id ?? undefined)}
             >
               <Portrait person={person} />
             </button>
@@ -392,13 +377,29 @@ export function ChannelDock(props: ChannelDockProps) {
     const element = dock.current;
     if (!element) return;
     const style = document.documentElement.style;
-    const measure = () =>
+    const viewport = window.visualViewport;
+    const measure = () => {
       style.setProperty("--channel-dock-height", element.offsetHeight + "px");
+      // On iPad the software keyboard can change the visible bottom without
+      // sending a layout resize. Do not chase pinch zoom or move other routes.
+      if (viewport && viewport.scale === 1 && viewport.height > 0) {
+        style.setProperty(
+          "--lobby-height",
+          Math.min(window.innerHeight, viewport.height) + "px",
+        );
+      } else style.removeProperty("--lobby-height");
+    };
     measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
+    const observer =
+      typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    observer?.observe(element);
+    window.addEventListener("resize", measure);
+    viewport?.addEventListener("resize", measure);
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      viewport?.removeEventListener("resize", measure);
+      style.removeProperty("--lobby-height");
       style.removeProperty("--channel-dock-height");
     };
   }, []);
@@ -407,7 +408,7 @@ export function ChannelDock(props: ChannelDockProps) {
       <ShareStop controls={props.panel.share} />
       <div className="channel-console glass" data-joined={props.joined}>
         <div className="channel-roster">
-          <ChannelPeers {...props} showAvatars />
+          <ChannelPeers {...props} />
         </div>
         {props.joined && <VoicePanel {...props.panel} />}
         <MembershipButton {...props} />

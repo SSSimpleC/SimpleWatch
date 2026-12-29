@@ -102,6 +102,33 @@ describe("account voice without a screening", () => {
     ).rejects.toMatchObject({ code: "SESSION_CHANGED" });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+  it("removes only the selected lease, not the acting host or a replacement", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(error("CSRF_INVALID"))
+      .mockResolvedValueOnce(
+        Response.json({ account: { id: accountId }, csrfToken: "renewed" }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const target = "v3:" + other + ":" + accountId;
+    await requestChannel(
+      accountId,
+      { action: "remove", accountId: other, identity: target },
+      ctx,
+    );
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+      "/api/v1/voice/remove",
+      "/api/v1/voice/session",
+      "/api/v1/voice/remove",
+    ]);
+    for (const i of [0, 2]) {
+      const body = fetch.mock.calls[i]![1]?.body;
+      if (typeof body !== "string")
+        throw new Error("Expected JSON request body");
+      expect(JSON.parse(body)).toEqual({ accountId: other, identity: target });
+    }
+  });
   it("leaves only the specific generation, not the whole account or a screening room", async () => {
     const fetch = vi
       .fn()

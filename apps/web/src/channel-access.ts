@@ -37,7 +37,8 @@ export function setChannelIntent(accountId: string, value: string | null) {
 
 export type ChannelCommand =
   | { action: "credentials"; previousIdentity?: string }
-  | { action: "leave"; identity: string };
+  | { action: "leave"; identity: string }
+  | { action: "remove"; accountId: string; identity: string };
 
 // No room bootstrap, automatic seating or rotation of the playback CSRF.
 // Retry only a definite CSRF rejection, never an uncertain grant.
@@ -46,7 +47,7 @@ export async function requestChannel<C extends ChannelCommand>(
   command: C,
   current: () => Context | null,
   signal?: AbortSignal,
-): Promise<C extends { action: "leave" } ? void : ChannelGrant> {
+): Promise<C extends { action: "credentials" } ? ChannelGrant : void> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   const timeout = setTimeout(cancel, 10_000);
@@ -82,11 +83,13 @@ export async function requestChannel<C extends ChannelCommand>(
       live();
       try {
         const result = await api<
-          C extends { action: "leave" } ? void : ChannelGrant
+          C extends { action: "credentials" } ? ChannelGrant : void
         >("/api/v1/voice/" + action, {
           method: "POST",
           headers: { "x-csrf-token": csrf },
-          body: JSON.stringify({ accountId, ...body }),
+          body: JSON.stringify(
+            action === "remove" ? body : { accountId, ...body },
+          ),
           signal: controller.signal,
           keepalive: action === "leave",
         });

@@ -8,6 +8,9 @@ import {
 
 export { noiseLevelFor };
 
+// Capture is a preference. The processor enforces mono even on stereo devices.
+export const MICROPHONE_CHANNELS = 1;
+
 export function volumeGain(
   value: number,
   maximum: number,
@@ -57,12 +60,7 @@ export function captureConstraints(
     ...(settings.inputDeviceId
       ? { deviceId: { exact: settings.inputDeviceId } }
       : {}),
-    ...(!relaxed
-      ? {
-          channelCount: { ideal: system ? 1 : 2 },
-          sampleRate: { ideal: 48_000 },
-        }
-      : {}),
+    ...(!relaxed ? { channelCount: { ideal: MICROPHONE_CHANNELS } } : {}),
   };
 }
 
@@ -129,12 +127,12 @@ export function concreteInputDeviceId(
 
 export function voicePublishOptions(
   mode: VoiceMode,
-  channels: 1 | 2,
+  initial: 128 | 96 = 96,
 ): TrackPublishOptions {
   return {
-    audioPreset: { maxBitrate: 96_000, priority: "high" },
-    forceStereo: channels === 2,
-    dtx: mode !== "original" && channels === 1,
+    audioPreset: { maxBitrate: initial * 1000, priority: "high" },
+    forceStereo: false,
+    dtx: mode !== "original",
     red: mode !== "original",
   };
 }

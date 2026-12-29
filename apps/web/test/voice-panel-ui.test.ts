@@ -175,6 +175,7 @@ describe("voice mixer UI contract", () => {
   });
 
   it.each([
+    ["connecting", "发言连接中"],
     ["recovering", "发言恢复中"],
     ["interrupted", "输入中断"],
     ["unpublished", "发送中断"],
@@ -190,7 +191,9 @@ describe("voice mixer UI contract", () => {
       });
       expect(html).toContain(summary);
       expect(html).not.toContain("正在发送");
-      expect(html).not.toContain("按住说话，松开停止发送");
+      if (issue === "connecting")
+        expect(html).toContain("按住说话，松开停止发送");
+      else expect(html).not.toContain("按住说话，松开停止发送");
       expect(html).toMatch(
         /<button class="dock-orb"[^>]*aria-label="关闭麦克风"[^>]*data-issue="true"/,
       );
@@ -222,7 +225,8 @@ describe("voice mixer UI contract", () => {
     expect(html).toContain("网页不能替你选择或确认这些模式");
     expect(html).toContain("当前采集：单声道");
     expect(html).not.toContain('<option value="voice-isolation"');
-    expect(html).toContain("96 kbps 目标");
+    expect(html).toContain("共享时人声降到 80 kbps");
+    expect(html).toContain("共享声音独立传输，立体声最高 128 kbps");
   });
 
   it("keeps a distinct explicit cross-tab takeover action and a mobile dialog", () => {

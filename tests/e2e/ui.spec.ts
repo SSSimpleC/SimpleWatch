@@ -83,7 +83,7 @@ test("a disrupted restore retries the session check and never resubmits credenti
   expect(loginCount).toBe(0);
 });
 
-test("entry light is optional and help re-hides the password without losing form input", async ({
+test("entry has no help overlay and the password toggle keeps the input", async ({
   page,
 }) => {
   await page.route("**/api/v1/auth/session", (route) =>
@@ -98,7 +98,9 @@ test("entry light is optional and help re-hides the password without losing form
   await page.goto("/");
   const username = page.getByLabel("账户名称");
   const password = page.getByLabel("账户密码");
-  const help = page.getByRole("button", { name: "帮助", exact: true });
+  await expect(
+    page.getByRole("button", { name: "帮助", exact: true }),
+  ).toHaveCount(0);
   await username.fill("Simple");
   await password.fill("test-only");
   await page.getByRole("button", { name: "显示密码" }).click();
@@ -108,19 +110,8 @@ test("entry light is optional and help re-hides the password without losing form
     "aria-pressed",
     "true",
   );
-  await help.focus();
-  await help.press("Enter");
-  await expect(page.getByRole("dialog", { name: "观影帮助" })).toBeVisible();
-  await expect(page.locator("#sw-password")).toHaveAttribute(
-    "type",
-    "password",
-  );
-  await expect(page.locator(".cinema-light")).toHaveAttribute(
-    "data-paused",
-    "true",
-  );
-  await page.keyboard.press("Escape");
-  await expect(help).toBeFocused();
+  await page.getByRole("button", { name: "隐藏密码" }).click();
+  await expect(password).toHaveAttribute("type", "password");
   await expect(password).toHaveValue("test-only");
   await page.getByRole("button", { name: "暂停背景动画" }).click();
   await expect(page.locator(".cinema-light")).toHaveAttribute(
@@ -227,7 +218,7 @@ const soundSession = {
   csrfToken: "voice-only-test",
 };
 
-test("login help opens local diagnostics without rejoining a session", async ({
+test("direct link opens local diagnostics without rejoining a session", async ({
   page,
 }) => {
   let voiceRequests = 0;
@@ -238,9 +229,7 @@ test("login help opens local diagnostics without rejoining a session", async ({
     voiceRequests++;
     return route.abort();
   });
-  await page.goto("/");
-  await page.getByRole("button", { name: "帮助", exact: true }).click();
-  await page.getByRole("link", { name: "连接诊断" }).click();
+  await page.goto("/diagnostics");
   await expect(page.getByRole("heading", { name: "连接诊断" })).toBeVisible();
   await page.getByText("查看脱敏报告").click();
   await expect(page.getByLabel("脱敏报告原文")).toBeVisible();

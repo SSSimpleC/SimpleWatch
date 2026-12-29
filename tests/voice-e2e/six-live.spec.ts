@@ -21,6 +21,7 @@ const args = [
   "--disable-background-networking",
   "--no-proxy-server",
   "--mute-audio",
+  "--enable-gpu",
   "--autoplay-policy=no-user-gesture-required",
   "--disable-features=MediaRouter",
   "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
@@ -224,15 +225,97 @@ test("one independent WHIP publisher, five WHEP viewers and six uninterrupted vo
     await Promise.all(viewers.map((page) => button(page, "观看直播").click()));
     await expect.poll(relayCount).toBe(6);
     const snapshot = () => Promise.all(viewers.map(frames));
-    await expect
-      .poll(async () => Math.min(...(await snapshot())))
-      .toBeGreaterThan(15);
+    const videoEvidence = () =>
+      source.evaluate(() =>
+        (
+          window as unknown as { readFixtureVideo(): Promise<unknown> }
+        ).readFixtureVideo(),
+      );
+    try {
+      await expect
+        .poll(async () => Math.min(...(await snapshot())))
+        .toBeGreaterThan(15);
+    } catch (cause) {
+      const evidence = await Promise.all(
+        viewers.map((page) =>
+          page.evaluate(() => {
+            const v = document.querySelector<HTMLVideoElement>(
+              'video[aria-label="直播画面"]',
+            );
+            return v
+              ? {
+                  w: v.videoWidth,
+                  h: v.videoHeight,
+                  ready: v.readyState,
+                  paused: v.paused,
+                  total: v.getVideoPlaybackQuality().totalVideoFrames,
+                  dropped: v.getVideoPlaybackQuality().droppedVideoFrames,
+                  tracks:
+                    v.srcObject instanceof MediaStream
+                      ? v.srcObject
+                          .getTracks()
+                          .map((t) => [t.kind, t.readyState, t.muted])
+                      : [],
+                }
+              : null;
+          }),
+        ),
+      );
+      throw new Error(
+        "Missing full-resolution fixture " +
+          JSON.stringify({ source: await videoEvidence(), evidence }),
+        { cause },
+      );
+    }
     const before = await snapshot();
     await expect
       .poll(async () =>
         Math.min(...(await snapshot()).map((n, i) => n - before[i]!)),
       )
       .toBeGreaterThan(65);
+    // Do not judge throughput by startup packets. Wait for a full
+    // compositor sample from each viewer, without a second RTC session.
+    const monitor = host.locator(".audience-monitor");
+    const measured = monitor.getByText("帧间隔 · 中位 / P99", { exact: true });
+    await expect(measured).toHaveCount(5, { timeout: 26_000 });
+    await host.setViewportSize({ width: 390, height: 844 });
+    const disclosure = monitor.locator("details").first();
+    await disclosure.locator("summary").click();
+    await expect(disclosure.getByText(/双帧 \/ 长帧/)).toBeVisible();
+    await expect
+      .poll(() =>
+        host.evaluate(() => {
+          const row = document.querySelector(".audience-monitor details[open]");
+          const tray = document.querySelector(".room-roster");
+          if (!row || !tray) return false;
+          return (
+            row.getBoundingClientRect().bottom <=
+            tray.getBoundingClientRect().top + 1
+          );
+        }),
+      )
+      .toBe(true);
+    await host.setViewportSize({ width: 1360, height: 950 });
+    const viewerRates = await Promise.all(
+      viewers.map((p) =>
+        p.evaluate(() => {
+          const report = JSON.parse(
+            sessionStorage.getItem("simplewatch.live-diagnostics") ?? "{}",
+          ) as {
+            renderedFramesPerSecond?: number;
+            decodedFramesPerSecond?: number;
+          };
+          return [
+            report.decodedFramesPerSecond,
+            report.renderedFramesPerSecond,
+          ];
+        }),
+      ),
+    );
+    console.info(
+      "Local relay stats",
+      JSON.stringify({ source: await videoEvidence(), viewerRates }),
+    );
     expect(Object.fromEntries(whep)).toEqual(
       Object.fromEntries(names.map((name) => [name, [201]])),
     );
@@ -250,7 +333,9 @@ test("one independent WHIP publisher, five WHEP viewers and six uninterrupted vo
     await expect(
       host.locator(".channel-dock .channel-portraits button"),
     ).toHaveCount(5);
-    await expect(button(host, "语音频道，6 人")).toBeVisible();
+    await expect(
+      host.locator(".channel-dock .channel-attendance"),
+    ).toHaveAttribute("aria-label", "6 人在线");
     await expect(button(speaker, "关闭麦克风")).toBeVisible();
     await expect(bridge).toHaveCount(1);
     expect(await connections()).toEqual(seats);

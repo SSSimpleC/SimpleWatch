@@ -11,7 +11,12 @@ import {
   type ObsChoice,
 } from "../src/obs-setup.js";
 
-const choice: ObsChoice = { hardware: "intel", preset: "motion", rate: 5250 };
+const choice: ObsChoice = {
+  hardware: "intel",
+  preset: "motion",
+  fps: 30,
+  rate: 5250,
+};
 const { files } = profileFiles(choice, "ABC123");
 const basic = files["basic.ini"];
 const encoder = files["streamEncoder.json"];
@@ -76,14 +81,18 @@ describe("credential-free OBS exports", () => {
 
   for (const [id, code, plugin, options] of hardware) {
     for (const [preset, width, height, rate] of presets) {
-      it(
-        "round-trips " + id + " / " + preset + " with the expected OBS types",
-        () => {
+      it.each([30, 60] as const)(
+        "round-trips " +
+          id +
+          " / " +
+          preset +
+          " at %i fps with the expected OBS types",
+        (fps) => {
           expect(obsPresets[preset]).toMatchObject({ width, height, rate });
-          const selected = { hardware: id, preset, rate };
+          const selected = { hardware: id, preset, rate, fps };
           const { name, files: output } = profileFiles(selected, "01ABCD");
           expect(name).toBe(
-            ["SimpleWatch", code, height + "p30", rate, "01ABCD"].join("-"),
+            ["SimpleWatch", code, height + "p" + fps, rate, "01ABCD"].join("-"),
           );
           expect(Object.keys(output).sort()).toEqual([
             "basic.ini",
@@ -122,7 +131,7 @@ describe("credential-free OBS exports", () => {
               "OutputCX=" + width,
               "OutputCY=" + height,
               "FPSType=0",
-              "FPSCommon=30",
+              "FPSCommon=" + fps,
               "ColorFormat=NV12",
               "ColorSpace=709",
               "ColorRange=Partial",
@@ -153,6 +162,9 @@ describe("credential-free OBS exports", () => {
             ...options,
           });
           const rows = setupSteps(selected).flatMap((step) => step.rows);
+          expect(rows.find((row) => row.key === "Video.FPSCommon")?.value).toBe(
+            String(fps),
+          );
           expect(rows.filter((row) => row.copy).map((row) => row.copy)).toEqual(
             ["address", "token"],
           );
@@ -233,10 +245,14 @@ describe("OBS 33.0.3 opt-in HEVC hardware exports", () => {
   for (const [id, code, avc] of hardware) {
     const [encoderId, options] = hevc[id];
     for (const [preset, , height, rate] of presets) {
-      it(
-        "changes only codec settings and name for " + id + " / " + preset,
-        () => {
-          const base = { hardware: id, preset, rate };
+      it.each([30, 60] as const)(
+        "changes only codec settings and name for " +
+          id +
+          " / " +
+          preset +
+          " at %i fps",
+        (fps) => {
+          const base = { hardware: id, preset, rate, fps };
           const selected: ObsChoice = { ...base, codec: "hevc" };
           const reference = profileFiles(base, "123ABC");
           expect(profileFiles({ ...base, codec: "h264" }, "123ABC")).toEqual(
@@ -244,9 +260,14 @@ describe("OBS 33.0.3 opt-in HEVC hardware exports", () => {
           );
           const { name, files: output } = profileFiles(selected, "123ABC");
           expect(name).toBe(
-            ["SimpleWatch", code, "H265", height + "p30", rate, "123ABC"].join(
-              "-",
-            ),
+            [
+              "SimpleWatch",
+              code,
+              "H265",
+              height + "p" + fps,
+              rate,
+              "123ABC",
+            ].join("-"),
           );
           expect(output["service.json"]).toBe(reference.files["service.json"]);
           const ini = output["basic.ini"];
@@ -287,6 +308,16 @@ describe("OBS 33.0.3 opt-in HEVC hardware exports", () => {
 });
 
 describe("OBS profile inspection", () => {
+  it("detects a stale 30 fps export after changing only the frame rate", () => {
+    const selected: ObsChoice = { ...choice, fps: 60 };
+    const { name, files: updated } = profileFiles(selected, "ABC123");
+    expect(name).toBe("SimpleWatch-QSV-900p60-5250-ABC123");
+    expect(updated["streamEncoder.json"]).toBe(encoder);
+    expect(compareProfile(selected, basic, encoder).issues).toEqual([
+      { step: 1, label: "常用帧率", value: "60", missing: false },
+    ]);
+  });
+
   it("accepts either file order, UTF-8 BOM and LF, up to 256 KiB per file", async () => {
     const ini = new File([basic.padEnd(256 * 1024, " ")], "basic.ini");
     const json = new File([encoder], "streamEncoder.json");
@@ -413,6 +444,21 @@ describe("OBS profile inspection", () => {
 });
 
 describe("OBS preferences", () => {
+  it("defaults to 60 fps without overwriting explicit 30 fps preferences", () => {
+    const legacy = { hardware: "intel", preset: "motion", rate: 5250 };
+    expect(savedChoice(null, "MacIntel")).toMatchObject({
+      fps: 60,
+      preset: "balanced",
+    });
+    for (const fps of [undefined, 30, "60", 120]) {
+      expect(
+        savedChoice(JSON.stringify({ ...legacy, fps }), "MacIntel"),
+      ).toEqual({ ...choice, fps: fps === 30 ? 30 : 60 });
+    }
+    const selected = { ...choice, fps: 60, codec: "hevc" };
+    expect(savedChoice(JSON.stringify(selected), "MacIntel")).toEqual(selected);
+  });
+
   it("enforces integer steps and both bitrate limits on export", () => {
     for (const rate of [1500, 1550, 11950, 12000]) {
       expect(validRate(rate)).toBe(true);
@@ -449,6 +495,7 @@ describe("OBS preferences", () => {
       expect(savedChoice(saved, "Linux x86_64")).toEqual({
         hardware: "vaapi",
         preset: "balanced",
+        fps: 60,
         rate: 5500,
       });
     }

@@ -5,6 +5,7 @@ import {
   advanceTrends,
   type ListenerTrends,
   currentListeners,
+  hostMotion,
   listenerCondition,
   livePlaybackFields,
   pipelineAdvice,
@@ -85,6 +86,40 @@ describe("live audience pipeline", () => {
     expect(listenerCondition(rows[2]!, trends)).toBe("呈现偏慢");
   });
 
+  it("flags repeated long intervals at high fps without equating regular double frames to stalls", () => {
+    const rows = [
+      sample(0, 60, 60, 59),
+      sample(1, 60, 60, 59),
+      sample(2, 50, 50, 50),
+    ];
+    for (const row of rows)
+      row.liveMotion = {
+        seconds: 20,
+        medianMs: 17,
+        p99Ms: 50,
+        doubles: 30,
+        longGaps: 18,
+      };
+    rows[2]!.liveMotion = {
+      seconds: 20,
+      medianMs: 17,
+      p99Ms: 33,
+      doubles: 200,
+      longGaps: 2,
+    };
+    let trends: ListenerTrends = new Map();
+    for (const at of [10000, 12000, 14000]) {
+      expect(pipelineAdvice(rows, trends)).toBeNull();
+      for (const row of rows) row.receivedAtMs = at;
+      trends = advanceTrends(trends, rows);
+    }
+    expect(pipelineAdvice(rows, trends)).toContain("2 人");
+    expect(listenerCondition(rows[0]!, trends)).toBe("帧间隔不均");
+    expect(listenerCondition(rows[2]!, trends)).toBe("播放中");
+    rows[0]!.liveStats!.freezes = 1;
+    expect(listenerCondition(rows[0]!, trends)).toBe("画面停顿");
+  });
+
   it("separates reception, decode, presentation, loss, and excess buffering", () => {
     const rows = [
       sample(0, 30, 10, 10),
@@ -113,6 +148,141 @@ describe("live audience pipeline", () => {
     rows[3]!.receivedAtMs += 2000;
     trends = advanceTrends(trends, rows);
     expect(pipelineAdvice(rows, trends)).toBeNull();
+  });
+});
+
+describe("local live presentation cadence", () => {
+  it("detects two short hitches despite 60 fps without RTP or server calibration", () => {
+    const clock = new LiveFrameClock();
+    let at = 0;
+    clock.observe(undefined, at, at, 1);
+    for (let frame = 1; frame <= 60; frame++) {
+      // Keep the window exactly one second by catching up after each hitch.
+      at +=
+        (1000 / 60) *
+        ([10, 40].includes(frame)
+          ? 2
+          : [11, 12, 41, 42].includes(frame)
+            ? 0.5
+            : 1);
+      clock.observe(undefined, at, at + (frame % 3), frame + 1);
+    }
+    expect(at).toBeCloseTo(1000);
+    const window = clock.takeCadence();
+    expect(window).toMatchObject({
+      intervals: 60,
+      longGaps: 2,
+      skippedCallbacks: 0,
+    });
+    expect(window?.medianMs).toBeCloseTo(1000 / 60);
+    expect(window?.maxMs).toBeCloseTo(1000 / 30);
+    expect(clock.motion(at)).toMatchObject({
+      doubleIntervals: 2,
+      longGaps: 0,
+      skipped: 0,
+    });
+    expect(clock.takeCadence()).toBeNull();
+  });
+
+  it("keeps the boundary interval, ignores missed callbacks and accepts 24p on 60Hz", () => {
+    const clock = new LiveFrameClock();
+    clock.observe(0, 0, 0, 1);
+    for (let i = 1; i <= 24; i++) {
+      const at = (Math.floor(i * 2.5) * 1000) / 60;
+      clock.observe(i * 3750, at, at, i + 1);
+    }
+    expect(clock.takeCadence()).toMatchObject({ intervals: 24, longGaps: 0 });
+    clock.observe(93750, 1100, 1100, 26);
+    clock.observe(108750, 1300, 1300, 30);
+    expect(clock.takeCadence()).toEqual({
+      intervals: 1,
+      medianMs: 100,
+      maxMs: 100,
+      longGaps: null,
+      skippedCallbacks: 3,
+    });
+    clock.observe(123750, 1500, 1500, 34);
+    expect(clock.takeCadence()).toMatchObject({
+      maxMs: null,
+      skippedCallbacks: 3,
+    });
+  });
+
+  it("does not bridge a reset, a clock reversal, a long suspension or invalid timestamps", () => {
+    const clock = new LiveFrameClock();
+    clock.observe(undefined, 60, 60, 30);
+    clock.observe(undefined, 90, 90, 31);
+    clock.observe(undefined, 120, 120, 1);
+    expect(clock.takeCadence()).toBeNull();
+    clock.observe(undefined, 100, 100, 2);
+    clock.observe(undefined, 3000, 3000, 3);
+    clock.observe(undefined, NaN, 3040, 4);
+    clock.observe(undefined, 3080, 3080, 5);
+    expect(clock.takeCadence()).toBeNull();
+    clock.clear();
+    clock.observe(undefined, 3120, 3120, 6);
+    expect(clock.takeCadence()).toBeNull();
+  });
+
+  it("reports rolling presentation, RTP step and arrival gaps without mistaking callback loss for stalls", () => {
+    const clock = new LiveFrameClock();
+    let at = 0;
+    let rtp = 0xfffff000;
+    for (let i = 0; i <= 600; i++) {
+      if (i > 0) at += i % 30 === 0 ? 50 : 1000 / 60;
+      if (i !== 100) clock.observe(rtp, at, at, i + 1, at - 10);
+      rtp = (rtp + 1500) >>> 0;
+      if (i % 60 === 0) clock.takeCadence();
+    }
+    const report = clock.motion(at);
+    expect(report).toMatchObject({
+      skipped: 1,
+      longGaps: 20,
+      intervals: 598,
+      sourceGaps: 0,
+      arrivalGaps: 20,
+    });
+    expect(hostMotion(report)).toEqual({
+      seconds: Math.floor(report!.seconds),
+      medianMs: 17,
+      p99Ms: 50,
+      doubles: 0,
+      longGaps: 20,
+    });
+    expect(hostMotion({ ...report!, skipped: 250 })).toBeUndefined();
+    expect(hostMotion({ ...report!, seconds: 5.9 })).toBeUndefined();
+    expect(hostMotion({ ...report!, p99Ms: NaN })).toBeUndefined();
+    expect(report?.sourceP99Ms).toBeCloseTo(1000 / 60);
+    expect(report?.arrivalP99Ms).toBeCloseTo(50);
+    expect(report?.p99Ms).toBeCloseTo(50);
+    for (let i = 601; i <= 2450; i++) {
+      at += 1000 / 60;
+      clock.observe(rtp, at, at, i + 1);
+      rtp = (rtp + 1500) >>> 0;
+    }
+    expect(clock.motion(at)).toMatchObject({
+      seconds: 30,
+      longGaps: 0,
+      skipped: 0,
+      arrivalP99Ms: null,
+    });
+    expect(clock.motion(at + 1400)).toBeNull();
+    clock.observe(rtp, at + 1500, at + 1500, 2452);
+    expect(clock.motion(at + 1500)).toBeNull();
+  });
+
+  it("does not disturb shared RTP landmarks if only the local presentation counter rolls back", () => {
+    const clock = new LiveFrameClock();
+    clock.calibrate(10, 0);
+    clock.observe(9000, 100, 100, 440);
+    clock.observe(31500, 350, 350, 1);
+    clock.observe(31500, 360, 360, 1);
+    clock.observe(35100, 390, 390, 2);
+    expect(clock.takeCadence()).toMatchObject({ intervals: 1, maxMs: 40 });
+    expect(clock.report(400, 1400).frames).toEqual([
+      { rtp: 9000, atMs: 1100 },
+      { rtp: 31500, atMs: 1350 },
+    ]);
   });
 });
 

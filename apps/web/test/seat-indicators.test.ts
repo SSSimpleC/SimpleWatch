@@ -94,7 +94,7 @@ it("separates voice quality from the local sync RTT", () => {
     "语音网络未知",
   );
   expect(seatStatus({ ...seat, online: false }).detail).toBe(
-    "观影离线 · 语音已连接",
+    "观影离线 · 语音已连接 · 已闭麦",
   );
 });
 
@@ -218,7 +218,12 @@ it.each(["off", "requesting", "armed", "error", "transmitting"] as const)(
   (microphone) => {
     const status = seatStatus({ ...seat, voice: { ...voice, microphone } });
     const html = renderToStaticMarkup(createElement(SeatIndicators, status));
-    expect(html.includes("room-seat-mic")).toBe(microphone === "transmitting");
+    expect(html.includes('class="room-seat-mic" data-on="true"')).toBe(
+      microphone === "transmitting",
+    );
+    expect(html.includes('class="room-seat-mic" data-on="false"')).toBe(
+      microphone === "off" || microphone === "armed",
+    );
     expect(html).toContain('data-network="unknown"');
     expect(
       seatStatus({

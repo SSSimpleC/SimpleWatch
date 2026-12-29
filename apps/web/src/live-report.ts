@@ -39,6 +39,32 @@ export function livePlaybackFields(
 
 type Listener = PlaybackStatusSummary["reports"][number];
 
+/** No raw timing reports; ignore incomplete windows and heavily throttled callbacks. */
+export function hostMotion(
+  m: LiveViewerStats["motion"],
+): Listener["liveMotion"] {
+  if (!m || m.seconds < 6 || m.intervals < 100 || m.skipped > m.intervals / 4)
+    return;
+  const values = {
+    seconds: Math.min(30, Math.floor(m.seconds)),
+    medianMs: Math.round(m.medianMs),
+    p99Ms: Math.round(m.p99Ms),
+    doubles: m.doubleIntervals,
+    longGaps: m.longGaps,
+  };
+  if (
+    !Object.values(values).every(Number.isSafeInteger) ||
+    values.medianMs < 1 ||
+    values.medianMs > values.p99Ms ||
+    values.p99Ms > 1200 ||
+    values.doubles < 0 ||
+    values.longGaps < 0 ||
+    values.doubles + values.longGaps > 4800
+  )
+    return;
+  return values;
+}
+
 export function currentListeners(
   summary: PlaybackStatusSummary | null | undefined,
   revision: number | undefined,
@@ -58,7 +84,12 @@ export function currentListeners(
   );
 }
 
-function pipelineReading({ report, liveStats, livePipeline }: Listener) {
+function pipelineReading({
+  report,
+  liveStats,
+  livePipeline,
+  liveMotion,
+}: Listener) {
   if (report.state !== "playing" || !liveStats) return null;
   const { decodedFps, packetLossPercent, jitterBufferMs } = liveStats;
   const received = livePipeline?.receivedFps;
@@ -70,9 +101,10 @@ function pipelineReading({ report, liveStats, livePipeline }: Listener) {
       : "缓冲偏高";
   if (report.fps == null || decodedFps == null) return null;
   if (decodedFps >= 12 && report.fps < decodedFps * 0.75) return "呈现偏慢";
-  if (received == null) return null;
-  if (received >= 12 && decodedFps < received * 0.75) return "解码偏慢";
+  if (received != null && received >= 12 && decodedFps < received * 0.75)
+    return "解码偏慢";
   if (
+    received != null &&
     received > 0 &&
     received < 18 &&
     decodedFps > 0 &&
@@ -82,6 +114,13 @@ function pipelineReading({ report, liveStats, livePipeline }: Listener) {
     (liveStats.bitrateMbps ?? 0) > 0
   )
     return "接收低帧";
+  // A 50/60 Hz mismatch or occasional double interval alone is not an outage.
+  if (
+    liveMotion &&
+    liveMotion.p99Ms >= Math.max(40, 1.9 * liveMotion.medianMs) &&
+    liveMotion.longGaps >= liveMotion.seconds * 0.75
+  )
+    return "帧间隔不均";
   return null;
 }
 
@@ -155,6 +194,9 @@ export function pipelineAdvice(listeners: Listener[], trends: ListenerTrends) {
   const low = conditions.filter((condition) => condition === "接收低帧").length;
   if (low >= 2)
     return `${low}/${playing.length} 人接收持续低于 18 fps。若画面在动，请核对推流输出和上行。`;
+  const irregular = conditions.filter((v) => v === "帧间隔不均").length;
+  if (irregular >= 2)
+    return `${irregular} 人有连续长帧，请对照原画面、OBS 采集和上行。`;
   const delayed = conditions.filter(
     (condition) => condition === "缓冲积压",
   ).length;

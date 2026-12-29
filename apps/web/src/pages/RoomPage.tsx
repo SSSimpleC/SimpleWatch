@@ -30,6 +30,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type CSSProperties,
 } from "react";
 import { Link, useNavigate, useParams } from "react-router";
@@ -45,7 +46,11 @@ import {
 } from "../api.js";
 import { adminQueryKeys, hasHostControls } from "../admin-data.js";
 import { decideProgramTrack, replaceRetryTimer } from "../live-program.js";
-import { LiveStatsSampler, type LiveViewerStats } from "../live-stats.js";
+import {
+  LiveStatsSampler,
+  liveDisplayChanged,
+  type LiveViewerStats,
+} from "../live-stats.js";
 import {
   hasUndecodedHevc,
   hevcNotice,
@@ -56,8 +61,18 @@ import {
 } from "../live-video.js";
 import { LiveFreezeRecovery } from "../live-playback.js";
 import { ProgramOutput } from "../program-output.js";
-import { currentListeners, livePlaybackFields } from "../live-report.js";
+import {
+  currentListeners,
+  hostMotion,
+  livePlaybackFields,
+} from "../live-report.js";
 import { declaredHevc, receiverReport } from "../live-receiver.js";
+import {
+  changePlayout,
+  supportsPlayout,
+  smoothTargetMs,
+  type Playout,
+} from "../live-playout.js";
 import { LiveFrameClock } from "../live-frame-clock.js";
 import { RoomCommandQueue } from "../room-command-queue.js";
 import {
@@ -88,9 +103,9 @@ import {
   withParticipantVolume,
 } from "../preferences.js";
 import { useAudioPreferences } from "../use-audio-preferences.js";
-import { usePlayerChannel } from "../VoiceChannel.js";
+import { usePlayerChannel, useVoiceChannel } from "../VoiceChannel.js";
 import { channelSessionPath } from "../channel-access.js";
-import { ChannelPeers } from "../components/ChannelDock.js";
+import { MembershipButton } from "../components/ChannelDock.js";
 import {
   requestShareCredential,
   type ScreeningBootstrap,
@@ -174,6 +189,51 @@ export function liveCloseCopy(source: LiveStatus["sourceType"]) {
   };
 }
 
+type SeatsProps = Omit<
+  ComponentProps<typeof AudienceSeats>,
+  | "online"
+  | "voice"
+  | "diagnostics"
+  | "onAccountVolumeChange"
+  | "onRemoveVoice"
+  | "share"
+>;
+function RoomPeople(props: SeatsProps) {
+  const { voice, dock } = useVoiceChannel();
+  return (
+    <AudienceSeats
+      {...props}
+      share={dock.panel.share}
+      online={dock.online}
+      onAccountVolumeChange={dock.onParticipantVolumeChange}
+      onRemoveVoice={dock.onRemoveVoice}
+      voice={voice.state}
+      diagnostics={voice.diagnostics}
+    />
+  );
+}
+function RoomShareStop() {
+  const { dock } = useVoiceChannel();
+  return <ShareStop controls={dock.panel.share} />;
+}
+function RoomVoiceControls({ immersive }: { immersive: boolean }) {
+  const { dock } = useVoiceChannel();
+  return dock.joined ? (
+    <VoicePanel
+      {...dock.panel}
+      channel={<MembershipButton {...dock} />}
+      immersive={immersive}
+    />
+  ) : (
+    <div className="voice-panel channel-rejoin">
+      <MembershipButton {...dock} />
+    </div>
+  );
+}
+function CompactCount({ fallback }: { fallback: number }) {
+  const { dock } = useVoiceChannel();
+  return <span>{dock.online.length || fallback}</span>;
+}
 export function RoomPage() {
   const { roomId = "" } = useParams();
   const navigate = useNavigate();
@@ -217,7 +277,6 @@ export function RoomPage() {
   const [connected, setConnected] = useState(false);
   const [reclaimingSync, setReclaimingSync] = useState(false);
   const [compactAudience, setCompactAudience] = useState(false);
-  const [managingSeats, setManagingSeats] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // In system PiP the document can be hidden while the viewer is watching.
@@ -240,6 +299,9 @@ export function RoomPage() {
   } | null>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
   const liveTracksRef = useRef(new Map<"audio" | "video", MediaStreamTrack>());
+  const playoutIntent = useRef<Playout>("auto");
+  const [playout, setPlayout] = useState<Playout | null>(null);
+  const [playoutFailed, setPlayoutFailed] = useState(false);
   const liveReaderGenerationRef = useRef(0);
   const liveRetryTimerRef = useRef(0);
   const rejectedLiveTracksRef = useRef(0);
@@ -253,6 +315,8 @@ export function RoomPage() {
   const liveHasFrameRef = useRef(false);
   const stalledNoticeSent = useRef(false);
   const liveStateRef = useRef<LivePlaybackPhase>("idle");
+  const inspectorRef = useRef<HTMLDetailsElement | null>(null);
+  const lastLiveStoreAt = useRef(-Infinity);
   const liveStatsRef = useRef<LiveViewerStats | null>(null);
   const liveSampleAtRef = useRef(-Infinity);
   const latestLiveSource = useRef<LiveStatus | undefined>(undefined);
@@ -383,18 +447,18 @@ export function RoomPage() {
     snapshot?.roomId === roomId &&
     snapshot.status === "active" &&
     snapshot.members.some((entry) => entry.id === memberId);
-  const { voice, dock, embedded } = usePlayerChannel(joined && !away);
-  const shareReminder =
-    dock.panel.share && dock.panel.share.stage !== "idle"
-      ? "频道声音共享不会停止，请单独停止。"
-      : "";
-  const voiceState = voice.state.connection;
-  const routeWarning = sinkWarning[voice.state.sink ?? "default"];
+  const channel = usePlayerChannel(joined && !away);
+  const { embedded } = channel;
+  const shareReminder = channel.sharing
+    ? "频道声音共享不会停止，请单独停止。"
+    : "";
+  const voiceState = channel.connection;
+  const routeWarning = sinkWarning[channel.sink ?? "default"];
   const interruptedAudio =
     voiceState === "connected" &&
-    (voice.state.output === "interrupted" || voice.state.output === "failed");
+    (channel.output === "interrupted" || channel.output === "failed");
   const hearingSuspended = Boolean(routeWarning) || interruptedAudio;
-  const anyoneSpeaking = voice.anyoneSpeaking;
+  const anyoneSpeaking = channel.talking;
   // Keyed video and control elements are replaced on a new film. The local
   // mix belongs to the listener, not the current media or the WHEP reader.
   const programMix = useRef({
@@ -672,7 +736,7 @@ export function RoomPage() {
           (programEnabled && vodStatus?.phase !== "autoplay-blocked")
         : liveProgramState === "playing" || liveProgramState === "paused"),
     canControl: hostControlsReady && isVod,
-    keyToTalk: dock.joined && preferences.pushToTalk,
+    keyToTalk: channel.joined && preferences.pushToTalk,
     onTogglePlayback: () => void toggleVodPlayback(),
     onSkip: (delta) => commitSeek(displayedPositionSec + delta),
   });
@@ -712,7 +776,6 @@ export function RoomPage() {
     setReportCopyState("");
     setReportText("");
     setCompactAudience(false);
-    setManagingSeats(false);
     closingRoomRef.current = false;
     setClosingRoom(false);
     setError("");
@@ -1402,6 +1465,8 @@ export function RoomPage() {
           metadata.rtpTimestamp,
           metadata.expectedDisplayTime,
           _now,
+          metadata.presentedFrames,
+          metadata.receiveTime,
         );
         if (!liveHasFrameRef.current)
           window.clearTimeout(firstFrameTimer.current);
@@ -1434,10 +1499,14 @@ export function RoomPage() {
 
   useEffect(() => {
     if (snapshot?.mode !== "live" || isHost || !programEnabled) return;
-    const update = () => void collectLiveStats();
+    // A setInterval tick a fraction early would miss the 1 s sampler gate.
+    let timer: number;
+    const update = () => {
+      timer = window.setTimeout(update, 1005);
+      void collectLiveStats();
+    };
     update();
-    const timer = window.setInterval(update, 1000);
-    return () => window.clearInterval(timer);
+    return () => window.clearTimeout(timer);
   }, [isHost, programEnabled, snapshot?.mode]);
 
   useEffect(() => {
@@ -1954,6 +2023,14 @@ export function RoomPage() {
       payload.fps = null;
       payload.liveStats.freezes = null;
     } else if (payload.liveStats && state === "playing") {
+      if (
+        current.capabilities.liveMotion &&
+        payload.fps != null &&
+        payload.fps > 0
+      ) {
+        const motion = hostMotion(liveStatsRef.current?.motion);
+        if (motion) payload.liveMotion = motion;
+      }
       Object.assign(
         payload.liveStats,
         liveClockRef.current.report(
@@ -2143,7 +2220,7 @@ export function RoomPage() {
   function preparePlay() {
     if (programEnabledRef.current) return;
     programOutput.unlock();
-    voice.enableAudio();
+    channel.enableAudio();
     programEnabledRef.current = true;
     setProgramEnabled(true);
   }
@@ -2551,6 +2628,15 @@ export function RoomPage() {
             stream.getVideoTracks().length !== 1
           )
             return;
+          const peer = liveReaderRef.current?.getPeerConnection() ?? null;
+          if (supportsPlayout(peer)) {
+            const failed =
+              playoutIntent.current === "smooth" &&
+              !changePlayout(peer, "smooth");
+            if (failed) playoutIntent.current = "auto";
+            setPlayoutFailed(failed);
+            setPlayout(playoutIntent.current);
+          } else setPlayout(null);
           if (requireH265 && !liveHasFrameRef.current)
             watchForLiveFrame(generation);
           void video
@@ -2690,6 +2776,7 @@ export function RoomPage() {
     liveSampleAtRef.current = -Infinity;
     pendingFreezesRef.current = null;
     liveSamplerRef.current.reset();
+    lastLiveStoreAt.current = -Infinity;
     liveStatsRef.current = null;
     setLiveStats(null);
   }
@@ -2715,6 +2802,8 @@ export function RoomPage() {
     liveRetryTimerRef.current = 0;
     liveReaderRef.current?.close();
     liveReaderRef.current = null;
+    setPlayout(null);
+    setPlayoutFailed(false);
     liveStreamRef.current?.getTracks().forEach((track) => track.stop());
     liveStreamRef.current = null;
     liveTracksRef.current.clear();
@@ -2735,6 +2824,24 @@ export function RoomPage() {
     setLiveNotice(stalledNotice);
   }
 
+  function selectPlayout(mode: Playout) {
+    const peer = liveReaderRef.current?.getPeerConnection() ?? null;
+    const ok = changePlayout(peer, mode);
+    setPlayoutFailed(!ok);
+    if (!ok) return;
+    playoutIntent.current = mode;
+    setPlayout(mode);
+    liveClockRef.current.resetMotion();
+    if (liveStatsRef.current) {
+      liveStatsRef.current = {
+        ...liveStatsRef.current,
+        motion: null,
+        cadence: null,
+      };
+      setLiveStats(liveStatsRef.current);
+    }
+  }
+
   async function collectLiveStats() {
     const peer = liveReaderRef.current?.getPeerConnection();
     const generation = liveReaderGenerationRef.current;
@@ -2746,6 +2853,7 @@ export function RoomPage() {
     const sample = await liveSamplerRef.current.sample(peer, {
       generation,
       atMs: sampleAt,
+      cadence: liveClockRef.current,
       nativeSurface: !seesPageFrames(),
       renderedFrames: frameRef.current?.presentedFrames ?? null,
     });
@@ -2762,6 +2870,7 @@ export function RoomPage() {
       pendingFreezesRef.current =
         (pendingFreezesRef.current ?? 0) + sample.freezes;
     const codecChanged = liveStatsRef.current?.videoCodec !== sample.videoCodec;
+    const statusChanged = liveDisplayChanged(liveStatsRef.current, sample);
     liveStatsRef.current = sample;
     undecodedWindows.current =
       !liveHasFrameRef.current &&
@@ -2778,15 +2887,25 @@ export function RoomPage() {
       )
         confirmLegacyLivePlayback(videoRef.current);
     }
-    setLiveStats(sample);
-    try {
-      sessionStorage.setItem(
-        "simplewatch.live-diagnostics",
-        JSON.stringify({ updatedAt: new Date().toISOString(), ...sample }),
+    const inspecting = !!inspectorRef.current?.open;
+    if (inspecting || statusChanged) setLiveStats(sample);
+    else if (sampleAt - lastLiveStoreAt.current >= 2000) {
+      setLiveStats((prev) =>
+        Math.round(prev?.rttMs ?? 0) === Math.round(sample.rttMs ?? 0)
+          ? prev
+          : sample,
       );
-    } catch {
-      /* Optional diagnostics cannot interrupt a stream. */
     }
+    if (statusChanged || sampleAt - lastLiveStoreAt.current >= 2000)
+      try {
+        lastLiveStoreAt.current = sampleAt;
+        sessionStorage.setItem(
+          "simplewatch.live-diagnostics",
+          JSON.stringify({ updatedAt: new Date().toISOString(), ...sample }),
+        );
+      } catch {
+        /* Optional diagnostics cannot interrupt a stream. */
+      }
     const source = latestLiveSource.current;
     const disconnected = peer.connectionState === "disconnected";
     // A browser may keep delivering real audio/video to its native PiP
@@ -2956,7 +3075,7 @@ export function RoomPage() {
     setLiveNotice("");
     // Unlock the independent voice graph within the same explicit gesture.
     // This never opens the microphone or changes the VOD timing controller.
-    voice.enableAudio();
+    channel.enableAudio();
     programEnabledRef.current = true;
     setProgramEnabled(true);
     setError("");
@@ -3382,7 +3501,6 @@ export function RoomPage() {
       );
       if (current()) {
         acceptRoomSnapshot(result);
-        setManagingSeats(false);
       }
     } catch (reason) {
       if (current())
@@ -3912,15 +4030,11 @@ export function RoomPage() {
         data-host={isHost}
         data-picking={picking && isHost}
       >
-        {embedded && !away && immersive && (
-          <ShareStop controls={dock.panel.share} />
-        )}
+        {embedded && !away && immersive && <RoomShareStop />}
         <header className="room-header">
           <span className="room-brand">
             <Brand />
-            {embedded && !away && !immersive && (
-              <ShareStop controls={dock.panel.share} />
-            )}
+            {embedded && !away && !immersive && <RoomShareStop />}
           </span>
           <span
             className="room-signal"
@@ -3964,12 +4078,13 @@ export function RoomPage() {
               aria-label={compactAudience ? "展开同场侧栏" : "收起同场侧栏"}
               title={compactAudience ? "展开同场侧栏" : "收起同场侧栏"}
               onClick={() => {
-                setManagingSeats(false);
                 setCompactAudience((value) => !value);
               }}
             >
               <Icon name="users" size={19} />
-              <span>{dock.online.length || onlinePlaybackEndpoints}</span>
+              {compactAudience && (
+                <CompactCount fallback={onlinePlaybackEndpoints} />
+              )}
             </button>
             <button
               type="button"
@@ -4486,7 +4601,11 @@ export function RoomPage() {
                   data-signal={isLive ? signalBadge.tone : undefined}
                 >
                   {isLive
-                    ? `LIVE / ${signalBadge.label}`
+                    ? isHost &&
+                      !picking &&
+                      (liveState === undefined || liveState === "unknown")
+                      ? "LIVE"
+                      : `LIVE / ${signalBadge.label}`
                     : isVod
                       ? "点播"
                       : "准备放映"}
@@ -4640,22 +4759,15 @@ export function RoomPage() {
             id="room-company"
             aria-label="同场成员与声音"
           >
-            <AudienceSeats
+            <RoomPeople
               signals={signals}
-              share={dock.panel.share}
               key={`${roomId}:${memberId}`}
               members={snapshot?.members ?? []}
               memberId={memberId}
               isHost={isHost}
-              online={dock.online}
-              onAccountVolumeChange={dock.onParticipantVolumeChange}
-              managingSeats={managingSeats}
-              onManage={() => setManagingSeats((value) => !value)}
               onRemove={(id) => void removeMember(id)}
               immersive={immersive}
               compact={compactAudience}
-              voice={voice.state}
-              diagnostics={voice.diagnostics}
               clockRttMs={connected ? clockRttMs : null}
               liveRttMs={
                 isLive && liveProgramState === "playing"
@@ -4677,22 +4789,19 @@ export function RoomPage() {
                   now={serverClockRef.current.serverNowMs()}
                 />
               )}
-            {embedded && dock.joined && !away ? (
-              <VoicePanel
-                {...dock.panel}
-                channel={<ChannelPeers {...dock} />}
-                immersive={immersive}
-              />
-            ) : embedded && !away ? (
-              <div className="voice-panel channel-rejoin">
-                <ChannelPeers {...dock} />
-              </div>
-            ) : null}
+            {embedded && !away && <RoomVoiceControls immersive={immersive} />}
           </aside>
           <div className="room-understage">
             {isVod && !picking && hostSelection}
             {!picking && (!startState || hasProgram) && programQueue()}
-            <details className="playback-diagnostics room-disclosure">
+            <details
+              ref={inspectorRef}
+              onToggle={(event) => {
+                if (event.currentTarget.open && isLive)
+                  setLiveStats(liveStatsRef.current);
+              }}
+              className="playback-diagnostics room-disclosure"
+            >
               <summary>
                 <Icon name="activity" size={19} />
                 <span>播放诊断</span>
@@ -4702,7 +4811,11 @@ export function RoomPage() {
                 <header>
                   <div>
                     <h2>当前播放报告</h2>
-                    <p>仅在本机生成，不自动上传。</p>
+                    <p>
+                      {isLive && !isHost
+                        ? "Host 可见播放指标，完整报告仅存本机。"
+                        : "仅在本机生成，不自动上传。"}
+                    </p>
                   </div>
                   <button
                     className="room-light-action"
@@ -4856,6 +4969,26 @@ export function RoomPage() {
                 )}
                 {isLive && !isHost && (
                   <>
+                    {playout && (
+                      <label className="room-compare">
+                        直播缓冲
+                        <select
+                          aria-label="直播缓冲"
+                          value={playout}
+                          onChange={(event) =>
+                            selectPlayout(event.target.value as Playout)
+                          }
+                        >
+                          <option value="auto">自动</option>
+                          <option value="smooth">
+                            平滑优先 · 目标 {smoothTargetMs} ms
+                          </option>
+                        </select>
+                      </label>
+                    )}
+                    {playoutFailed && (
+                      <p role="status">当前浏览器未能切换缓冲模式。</p>
+                    )}
                     <dl className="room-readings">
                       <div>
                         <dt>实收编码</dt>
@@ -4911,6 +5044,46 @@ export function RoomPage() {
                         <dd>
                           {liveStats?.jitterBufferMs?.toFixed(0) ?? "—"} ms
                         </dd>
+                      </div>
+                      {liveStats?.motion && (
+                        <>
+                          <div>
+                            <dt>帧间隔 · 中位 / P99</dt>
+                            <dd>
+                              {liveStats.motion.medianMs.toFixed(1)} /{" "}
+                              {liveStats.motion.p99Ms.toFixed(1)} ms
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>时间戳 / 到达间隔 P99</dt>
+                            <dd>
+                              {liveStats.motion.sourceP99Ms?.toFixed(1) ?? "—"}{" "}
+                              /{" "}
+                              {liveStats.motion.arrivalP99Ms?.toFixed(1) ?? "—"}{" "}
+                              ms
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>近 {liveStats.motion.seconds} 秒 · 最长</dt>
+                            <dd>{liveStats.motion.maxMs.toFixed(1)} ms</dd>
+                          </div>
+                          <div>
+                            <dt>双帧 / 长间隔 / 漏回调</dt>
+                            <dd>
+                              {liveStats.motion.doubleIntervals} /{" "}
+                              {liveStats.motion.longGaps} /{" "}
+                              {liveStats.motion.skipped}
+                            </dd>
+                          </div>
+                        </>
+                      )}
+                      <div>
+                        <dt>单帧解码</dt>
+                        <dd>{liveStats?.decodeMs?.toFixed(1) ?? "—"} ms</dd>
+                      </div>
+                      <div>
+                        <dt>接收抖动</dt>
+                        <dd>{liveStats?.jitterMs?.toFixed(1) ?? "—"} ms</dd>
                       </div>
                       <div>
                         <dt>协议</dt>
@@ -5035,6 +5208,18 @@ export function liveQualityExplanation(
     return "已解码但画面没有推进，请核对解码或渲染链路与浏览器播放状态。";
   if ((viewer?.jitterBufferMs ?? 0) >= 500)
     return "接收缓冲偏高，持续落后时可以重新连接节目。";
+  if (
+    viewer?.motion &&
+    viewer.motion.seconds >= 6 &&
+    viewer.motion.longGaps >= viewer.motion.seconds * 0.5
+  ) {
+    const m = viewer.motion;
+    if ((m.sourceGaps ?? 0) >= m.longGaps / 2)
+      return "帧间隔不均，视频时间戳也有跳步。请对照 OBS 采集帧率和丢包。";
+    if ((m.arrivalGaps ?? 0) >= m.longGaps / 2 && m.sourceGaps !== null)
+      return "帧间隔不均，收到视频帧的节奏也有波动。";
+    return "画面呈现间隔不均，请对照解码耗时和设备负载。";
+  }
   if ((viewer?.freezes ?? 0) > 0)
     return "本次采样检测到画面停顿，请对照其他观众的帧率排查。";
   if (

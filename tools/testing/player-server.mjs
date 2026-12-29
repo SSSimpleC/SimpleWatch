@@ -216,6 +216,7 @@ if (voiceGate) {
       resolve(repository, "tools/testing/voice-browser-harness.mjs"),
     ],
     outfile: harness,
+    loader: { ".wav": "dataurl" },
     bundle: true,
     platform: "browser",
     format: "esm",

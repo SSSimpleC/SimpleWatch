@@ -28,11 +28,15 @@ export function registerTransportRoutes(
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
 
-  const voiceSession = (request: FastifyRequest, accountId: string) => {
+  const authenticatedVoiceSession = (request: FastifyRequest) => {
     const session = authService.authenticate(
       request.cookies["__Host-sw_session"],
     );
     authService.requireVoiceCsrf(session, header(request, "x-csrf-token"));
+    return session;
+  };
+  const voiceSession = (request: FastifyRequest, accountId: string) => {
+    const session = authenticatedVoiceSession(request);
     if (session.account_id !== accountId)
       throw conflict("SESSION_CHANGED", "登录账户已变化，请重新确认");
     return session;
@@ -86,6 +90,26 @@ export function registerTransportRoutes(
     (request, reply) => {
       voice.leave(
         voiceSession(request, request.body.accountId),
+        request.body.identity,
+      );
+      reply.status(204);
+      return null;
+    },
+  );
+
+  app.post(
+    "/api/v1/voice/remove",
+    {
+      schema: {
+        description: "主持人移出指定账号的当前语音连接及其共享，不影响放映室。",
+        body: z.object({ accountId, identity }).strict(),
+        response: { 204: z.null() },
+      },
+    },
+    (request, reply) => {
+      voice.remove(
+        authenticatedVoiceSession(request),
+        request.body.accountId,
         request.body.identity,
       );
       reply.status(204);

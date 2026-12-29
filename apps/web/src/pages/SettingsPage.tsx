@@ -159,8 +159,7 @@ function MixPreview({ program, call }: { program: number; call: number }) {
 // The channel's CSRF token must never replace the account/room write token.
 export function useSoundAccount() {
   const { account, signedOut, setAccount } = useSession();
-  const location = useLocation();
-  const skip = signedOut || location.state === "login-help";
+  const skip = signedOut;
   const [checking, setChecking] = useState(!account && !skip);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
@@ -363,7 +362,7 @@ export function SettingsPage() {
               }
             />
             <VoiceSwitch
-              label="加入频道和开关麦提示音"
+              label="进出频道和开关麦提示音"
               checked={preferences.soundCues !== false}
               onChange={(soundCues) =>
                 setPreferences((current) => ({ ...current, soundCues }))

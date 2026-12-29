@@ -22,6 +22,48 @@ afterEach(() => {
 });
 
 describe("voice audio graph ownership", () => {
+  it("fades headphones in both directions; a second tap cancels the delayed close, but shutdown is immediate", async () => {
+    const ctx = new FakeAudioContext();
+    await ctx.resume();
+    const graph = new VoiceAudioGraph(ctx as unknown as AudioContext, 60);
+    const [mix, gate] = ctx.gains.map((n) => n.gain);
+    ctx.currentTime += 2;
+    graph.setMasterVolume(0);
+    expect(mix!.writes.at(-2)).toEqual({
+      kind: "set",
+      value: 0.6,
+      at: ctx.currentTime,
+    });
+    expect(mix!.writes.at(-1)).toEqual({
+      kind: "ramp",
+      value: 0,
+      at: ctx.currentTime + 0.095,
+    });
+    expect(gate!.writes.at(-1)).toEqual({
+      kind: "set",
+      value: 0,
+      at: ctx.currentTime + 0.095,
+    });
+    ctx.currentTime += 0.04;
+    graph.setMasterVolume(60);
+    expect(mix!.writes.at(-1)).toEqual({
+      kind: "ramp",
+      value: 0.6,
+      at: ctx.currentTime + 0.145,
+    });
+    expect(gate!.writes.at(-2)).toMatchObject({
+      kind: "cancel",
+      at: ctx.currentTime,
+    });
+    expect(gate!.value).toBe(1);
+    graph.silenceOutput();
+    expect(gate!.writes.at(-1)).toMatchObject({
+      kind: "set",
+      value: 0,
+      at: ctx.currentTime,
+    });
+    await graph.destroy();
+  });
   it("restores saved gain before output, supports 500%, and does not stop remote tracks", async () => {
     const context = new FakeAudioContext();
     const graph = new VoiceAudioGraph(context as unknown as AudioContext, 50);

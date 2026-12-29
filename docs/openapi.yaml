@@ -3981,6 +3981,8 @@ paths:
                         type: boolean
                       liveReceiver:
                         type: boolean
+                      liveMotion:
+                        type: boolean
                     required:
                       - commandAck
                       - playbackStatus
@@ -4168,6 +4170,8 @@ paths:
                           livePipeline:
                             type: boolean
                           liveReceiver:
+                            type: boolean
+                          liveMotion:
                             type: boolean
                         required:
                           - commandAck
@@ -5502,6 +5506,38 @@ paths:
                 additionalProperties: false
   /api/v1/voice/leave:
     post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                accountId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                identity:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+              required:
+                - accountId
+                - identity
+              additionalProperties: false
+      responses:
+        "204":
+          description: Default Response
+          content:
+            application/json:
+              schema:
+                type: string
+                nullable: true
+                enum:
+                  - null
+  /api/v1/voice/remove:
+    post:
+      description: 主持人移出指定账号的当前语音连接及其共享，不影响放映室。
       requestBody:
         required: true
         content:

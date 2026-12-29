@@ -222,13 +222,15 @@ export class RoomHub {
         ([memberId, observation]) => {
           // Older hosts strictly validate both report AND liveStats, but
           // ignore new sibling keys. Keep each nested wire shape unchanged.
-          const { liveStats, liveReceiver, ...report } = observation.report;
+          const { liveStats, liveReceiver, liveMotion, ...report } =
+            observation.report;
           const base = {
             memberId,
             nickname: observation.access.nickname,
             receivedAtMs: observation.receivedAtMs,
             report,
             ...(liveReceiver && { liveReceiver }),
+            ...(liveMotion && { liveMotion }),
           };
           if (!liveStats) return base;
           const { receivedFps, minimumBufferMs, ...legacyStats } = liveStats;

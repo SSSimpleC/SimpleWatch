@@ -176,7 +176,8 @@
   border-bottom-color: currentColor;
   background: linear-gradient(transparent, #96f2d514);
 }
-.obs-codecs button:focus-visible {
+.obs-codecs button:focus-visible,
+.obs-fps button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -283,15 +284,39 @@
   color: var(--room-quiet);
   font-variant-numeric: tabular-nums;
 }
-.obs-presets button:hover {
+.obs-fps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+  color: var(--room-quiet);
+  font-size: 14px;
+}
+.obs-fps button {
+  min-height: 44px;
+  padding: 6px 14px;
+  border: 1px solid var(--room-rim);
+  border-radius: 99px;
+  color: var(--paper);
+  background: none;
+  font: 600 14px/1.4 var(--mono);
+}
+.obs-fps span {
+  flex: 1 1 20em;
+}
+.obs-presets button:hover,
+.obs-fps button:hover {
   background: #e7faff0e;
 }
-.obs-presets [aria-pressed="true"] {
+.obs-presets [aria-pressed="true"],
+.obs-fps [aria-pressed="true"] {
   background: linear-gradient(140deg, #96f2d522, #84baf21a);
   box-shadow: 0 1px 0 #fff1 inset;
   border-color: #96f2d58a;
 }
-.obs-presets [aria-pressed="true"] :is(strong, span) {
+.obs-presets [aria-pressed="true"] :is(strong, span),
+.obs-fps [aria-pressed="true"] {
   color: var(--accent);
 }
 .obs-output {

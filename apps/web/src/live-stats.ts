@@ -1,3 +1,9 @@
+import type {
+  LiveCadence,
+  LiveFrameClock,
+  MotionSummary,
+} from "./live-frame-clock.js";
+
 export type LiveHealth = "good" | "degraded" | "poor" | "unknown";
 
 export interface LiveViewerStats {
@@ -12,6 +18,12 @@ export interface LiveViewerStats {
   readonly jitterMs: number | null;
   readonly jitterBufferMs: number | null;
   readonly minimumBufferMs: number | null;
+  /** Local-only window diagnostics; absent counters do not imply zero delay. */
+  readonly targetBufferMs?: number | null;
+  readonly decodeMs?: number | null;
+  readonly interFrameStdDevMs?: number | null;
+  readonly cadence?: LiveCadence | null;
+  readonly motion?: MotionSummary | null;
   /** Actual render rate when available, otherwise decoded rate; never an assumed source FPS. */
   readonly framesPerSecond: number | null;
   readonly receivedFramesPerSecond: number | null;
@@ -24,12 +36,35 @@ export interface LiveViewerStats {
   readonly health: LiveHealth;
 }
 
+// A stable, closed inspector must not turn every RTC sample into a render
+// of the entire player. Keep all health transitions visible immediately.
+export function liveDisplayChanged(
+  previous: LiveViewerStats | null,
+  next: LiveViewerStats,
+) {
+  return (
+    !previous ||
+    previous.videoCodec !== next.videoCodec ||
+    previous.health !== next.health ||
+    (previous.freezes ?? 0) > 0 !== (next.freezes ?? 0) > 0 ||
+    (previous.packetLossPercent ?? 0) > 0 !==
+      (next.packetLossPercent ?? 0) > 0 ||
+    (previous.rttMs === null) !== (next.rttMs === null) ||
+    [250, 400].some(
+      (cutoff) =>
+        (previous.rttMs ?? 0) >= cutoff !== (next.rttMs ?? 0) >= cutoff,
+    )
+  );
+}
+
 export interface LiveSampleContext {
   readonly generation: string | number;
   readonly atMs: number;
   readonly renderedFrames: number | null;
   /** System PiP may draw without advancing the document's frame callbacks. */
   readonly nativeSurface?: boolean;
+  readonly cadence?: Pick<LiveFrameClock, "takeCadence"> &
+    Partial<Pick<LiveFrameClock, "motion">>;
 }
 
 interface Sample {
@@ -45,6 +80,11 @@ interface Sample {
   readonly rendered: number | null;
   readonly bufferDelay: number | null;
   readonly minimumDelay: number | null;
+  readonly targetDelay: number | null;
+  readonly decodeTime: number | null;
+  readonly framesRendered: number | null;
+  readonly interFrameDelay: number | null;
+  readonly squaredInterFrameDelay: number | null;
   readonly emitted: number | null;
   readonly freezes: number | null;
 }
@@ -97,9 +137,13 @@ export class LiveStatsSampler {
     this.busy = true;
     const epoch = this.epoch;
     try {
+      // Align with the page frame counter before awaiting getStats. Throttled
+      // calls above must not consume an interval or discard a boundary frame.
+      const cadence = context.cadence?.takeCadence() ?? null;
+      const motion = context.cadence?.motion?.(context.atMs) ?? null;
       const report = await peer.getStats();
       if (epoch !== this.epoch) return null;
-      return this.consume(report, context);
+      return this.consume(report, context, cadence, motion);
     } catch {
       if (epoch === this.epoch) {
         this.previous = null;
@@ -114,6 +158,8 @@ export class LiveStatsSampler {
   private consume(
     report: RTCStatsReport,
     context: LiveSampleContext,
+    cadence: LiveCadence | null,
+    motion: MotionSummary | null,
   ): LiveViewerStats | null {
     const videos: ReportEntry[] = [];
     const audios: ReportEntry[] = [];
@@ -158,6 +204,13 @@ export class LiveStatsSampler {
       rendered: context.nativeSurface ? null : finite(context.renderedFrames),
       bufferDelay: finite(video.jitterBufferDelay),
       minimumDelay: finite(video.jitterBufferMinimumDelay),
+      targetDelay: finite(video.jitterBufferTargetDelay),
+      decodeTime: finite(video.totalDecodeTime),
+      framesRendered: context.nativeSurface
+        ? null
+        : finite(video.framesRendered),
+      interFrameDelay: finite(video.totalInterFrameDelay),
+      squaredInterFrameDelay: finite(video.totalSquaredInterFrameDelay),
       emitted: finite(video.jitterBufferEmittedCount),
       freezes: context.nativeSurface ? null : finite(video.freezeCount),
     };
@@ -203,8 +256,6 @@ export class LiveStatsSampler {
     const lost = delta("lost");
     const decodedFramesPerSecond = rate(delta("decoded"), elapsed);
     const renderedFramesPerSecond = rate(delta("rendered"), elapsedRender);
-    const bufferDelay = delta("bufferDelay");
-    const minimumDelay = delta("minimumDelay");
     const emitted = delta("emitted");
     const pair = selectedPair(report, video);
     const candidateId = pair?.localCandidateId;
@@ -226,10 +277,7 @@ export class LiveStatsSampler {
     const dropped = delta("dropped");
     const decoded = delta("decoded");
     const freezes = delta("freezes");
-    const bufferMs =
-      emitted !== null && emitted > 0 && bufferDelay !== null
-        ? (bufferDelay / emitted) * 1000
-        : null;
+    const bufferMs = meanMs(delta("bufferDelay"), emitted);
     return {
       videoCodec,
       bitrateMbps: bytes === null ? null : (bytes * 8) / elapsed / 1_000_000,
@@ -239,10 +287,16 @@ export class LiveStatsSampler {
       rttMs: rtt === null ? null : rtt * 1000,
       jitterMs: jitter === null ? null : jitter * 1000,
       jitterBufferMs: bufferMs,
-      minimumBufferMs:
-        emitted !== null && emitted > 0 && minimumDelay !== null
-          ? (minimumDelay / emitted) * 1000
-          : null,
+      minimumBufferMs: meanMs(delta("minimumDelay"), emitted),
+      targetBufferMs: meanMs(delta("targetDelay"), emitted),
+      decodeMs: meanMs(delta("decodeTime"), decoded),
+      interFrameStdDevMs: frameDeviationMs(
+        delta("framesRendered"),
+        delta("interFrameDelay"),
+        delta("squaredInterFrameDelay"),
+      ),
+      cadence: renderedFramesPerSecond !== null ? cadence : null,
+      motion: renderedFramesPerSecond !== null ? motion : null,
       framesPerSecond,
       receivedFramesPerSecond: rate(delta("received"), elapsed),
       decodedFramesPerSecond,
@@ -321,6 +375,25 @@ function selectedPair(
       ? (report.get(selected) as ReportEntry | undefined)
       : undefined;
   return pair?.type === "candidate-pair" ? pair : null;
+}
+
+function meanMs(seconds: number | null, count: number | null) {
+  return seconds !== null && count !== null && count > 0
+    ? (seconds / count) * 1000
+    : null;
+}
+
+/** W3C RTCInboundRtpStreamStats interval variance. Use only the matching
+ * RTC render counter, never decoded frames or a page callback count. */
+function frameDeviationMs(
+  frames: number | null,
+  sum: number | null,
+  sumSquares: number | null,
+) {
+  if (frames === null || frames < 2 || !sum || !sumSquares) return null;
+  const variance = sumSquares / frames - (sum / frames) ** 2;
+  // Rounding cumulative seconds can make a perfectly flat window just negative.
+  return variance >= -1e-12 ? Math.sqrt(Math.max(0, variance)) * 1000 : null;
 }
 
 function finite(value: unknown): number | null {

@@ -323,10 +323,18 @@ describe("bounded host-only playback observations", () => {
     const messages: Message[] = [];
     viewer.on("message", (data) => messages.push(decode(data)));
     const report = { ...status(), mode: "live", fps: 0 };
+    const liveMotion = {
+      seconds: 27,
+      medianMs: 17,
+      p99Ms: 50,
+      doubles: 17,
+      longGaps: 22,
+    };
     const first = next(host, "playback.status.summary");
     send(viewer, "playback.status", {
       ...report,
       liveStats,
+      liveMotion,
       liveReceiver: "hevc-decoding",
     });
     const raw = (await first).payload;
@@ -339,6 +347,7 @@ describe("bounded host-only playback observations", () => {
           receivedAtMs: currentNow,
           report,
           liveStats,
+          liveMotion,
           liveReceiver: "hevc-decoding",
         },
       ],

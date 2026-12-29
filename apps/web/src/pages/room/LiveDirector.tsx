@@ -386,6 +386,7 @@ export function AudienceMonitor({
           report,
           liveStats: stats,
           livePipeline,
+          liveMotion,
         } = listener;
         const condition =
           hevc && listener.liveReceiver === "hevc-failed"
@@ -452,6 +453,22 @@ export function AudienceMonitor({
                 <dt>新增停顿</dt>
                 <dd>{stats?.freezes ?? "—"}</dd>
               </div>
+              {liveMotion && (
+                <>
+                  <div>
+                    <dt>帧间隔 · 中位 / P99</dt>
+                    <dd>
+                      {liveMotion.medianMs} / {liveMotion.p99Ms} ms
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>近 {liveMotion.seconds} 秒 · 双帧 / 长帧</dt>
+                    <dd>
+                      {liveMotion.doubles} / {liveMotion.longGaps}
+                    </dd>
+                  </div>
+                </>
+              )}
             </dl>
           </details>
         );

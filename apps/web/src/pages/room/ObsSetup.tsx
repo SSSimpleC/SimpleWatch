@@ -54,6 +54,7 @@ export function ObsSetup(props: SetupProps) {
   const codecLabel = codec === "hevc" ? "H.265" : "H.264";
   const hw = obsEncoder(choice.hardware, codec);
   const preset = obsPresets[choice.preset];
+  const format = `${preset.height}p${choice.fps}`;
   const rateOK = validRate(Number(rateText)) && /^[0-9]+$/.test(rateText);
   const steps = setupSteps(choice);
   const entry = steps[step]!;
@@ -128,8 +129,7 @@ export function ObsSetup(props: SetupProps) {
               disabled={!rateOK}
             >
               <span>
-                {hw.short} · {codecLabel} · {preset.height}p30 ·{" "}
-                {choice.rate / 1000} Mbps
+                {hw.short} · {codecLabel} · {format} · {choice.rate / 1000} Mbps
               </span>
               <span>
                 {editing ? "收起" : "更改"}{" "}
@@ -161,9 +161,9 @@ export function ObsSetup(props: SetupProps) {
             </div>
             {codec === "hevc" && (
               <p className="obs-hevc" aria-live="polite">
-                同码率下可能保留更多细节，仍为 30 fps。每位观众的浏览器都要支持
-                WebRTC 接收 H.265，服务器不转码。有人看不到画面时，请停播，改用
-                H.264 重新推流。
+                同码率下可能保留更多细节。每位观众的浏览器都要支持 WebRTC 接收
+                H.265，服务器不转码。有人看不到画面时，请停播，改用 H.264
+                重新推流。
               </p>
             )}
             <div className="obs-hardware">
@@ -239,6 +239,23 @@ export function ObsSetup(props: SetupProps) {
                 );
               })}
             </div>
+            <div className="obs-fps" role="group" aria-label="OBS 输出帧率">
+              {([60, 30] as const).map((fps) => (
+                <button
+                  key={fps}
+                  type="button"
+                  aria-pressed={choice.fps === fps}
+                  onClick={() => change({ ...choice, fps })}
+                >
+                  {fps} fps
+                </button>
+              ))}
+              <span>
+                {choice.fps === 60
+                  ? "适合运动画面和弹幕"
+                  : "降低采集和编码负担"}
+              </span>
+            </div>
             {!rateOK ? (
               <p className="obs-problem" role="alert">
                 请输入 1500–12000 之间、50 的整数倍。点击档位可重置。
@@ -246,7 +263,7 @@ export function ObsSetup(props: SetupProps) {
             ) : (
               <p className="obs-output" aria-live="polite">
                 <strong>
-                  {preset.width} × {preset.height} · 30 fps
+                  {preset.width} × {preset.height} · {choice.fps} fps
                 </strong>
                 <span>
                   {codecLabel} · CBR {choice.rate} Kbps
@@ -278,7 +295,7 @@ export function ObsSetup(props: SetupProps) {
                     {choice.rate === preset.rate
                       ? preset.use
                       : "自定义视频码率"}{" "}
-                    · {preset.height}p30
+                    · {format}
                   </p>
                 </div>
                 <button type="button" className="obs-cta" onClick={save}>
@@ -361,7 +378,7 @@ export function ObsSetup(props: SetupProps) {
                   </li>
                   <li>
                     若「由于渲染延迟错过的帧」或「由于编码延迟跳过的帧」持续增加，降低场景负载或选用
-                    720p 档。
+                    720p30。
                   </li>
                 </ol>
               </details>
@@ -424,7 +441,11 @@ export function ObsSetup(props: SetupProps) {
           ) : (
             <CheckProfile
               key={
-                choice.hardware + codec + choice.preset + String(choice.rate)
+                choice.hardware +
+                codec +
+                choice.preset +
+                format +
+                String(choice.rate)
               }
               choice={choice}
               steps={steps}

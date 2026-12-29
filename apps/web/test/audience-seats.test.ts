@@ -28,8 +28,6 @@ function render(overrides: Partial<Parameters<typeof AudienceSeats>[0]> = {}) {
       isHost: true,
       online: [],
       onAccountVolumeChange: noop,
-      managingSeats: false,
-      onManage: noop,
       onRemove: noop,
       immersive: false,
       voice: initialVoiceState,
@@ -59,7 +57,7 @@ it("offers local mixing for peers only, on either side of the room", () => {
 it("marks a locally muted peer without claiming they closed their mic", () => {
   const html = render({ transientVolumes: { "member:b": 0 } });
   expect(html.match(/seat-local-mute/g)).toHaveLength(1);
-  expect(html).toContain("我已将其静音");
+  expect(html).toContain("人声已静音");
   expect(html).toContain('aria-label="调节 访客 收听音量"');
 });
 it("shows personal network details without a self-volume control", () => {
@@ -78,11 +76,14 @@ it("shows personal network details without a self-volume control", () => {
   expect(html).not.toContain('type="range"');
   expect(html).not.toContain("我已将其静音");
 });
-it("does not stack a mixer trigger under the host removal action", () => {
-  const html = render({ managingSeats: true });
-  expect(html).toContain('aria-label="移出 访客"');
-  expect(html).not.toContain("seat-mix-trigger");
-  expect(html).not.toContain("移出 Host");
+it("keeps the same count and clickable avatars for the host and viewers", () => {
+  for (const isHost of [true, false]) {
+    const html = render({ isHost });
+    expect(html).toContain("2 人在线");
+    expect(html).toContain("seat-mix-trigger");
+    expect(html).not.toContain("管理同场成员");
+    expect(html).not.toContain("room-remove");
+  }
 });
 it("keeps the immersive list collapsed with an accessible launcher", () => {
   const html = render({ immersive: true });
@@ -125,9 +126,7 @@ it("displays all signed-in accounts once without granting extra seat controls", 
   const html = render(args);
   expect(html.match(/class="room-avatar"/g)).toHaveLength(6);
   expect(html).toContain("调节 Lorrence 收听音量");
-  expect(html).not.toContain("room-online-count");
+  expect(html).toContain("6 人在线");
   expect(html).not.toContain("/ 5");
-  expect(render({ ...args, managingSeats: true })).not.toContain(
-    'class="room-remove"',
-  );
+  expect(html).not.toContain("room-remove");
 });

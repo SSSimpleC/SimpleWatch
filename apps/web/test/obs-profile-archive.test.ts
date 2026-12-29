@@ -56,11 +56,18 @@ function extract(zip: Uint8Array) {
 describe("OBS profile ZIP", () => {
   it("extracts an Apple HEVC profile with a custom rate and empty WHIP credentials", () => {
     const { name, files: output } = profileFiles(
-      { hardware: "apple", preset: "balanced", rate: 4800, codec: "hevc" },
+      {
+        hardware: "apple",
+        preset: "balanced",
+        rate: 4800,
+        fps: 60,
+        codec: "hevc",
+      },
       "12ABCD",
     );
     const extracted = extract(buildObsProfileZip(name, output));
     expect(extracted.size).toBe(3);
+    expect(extracted.get(name + "/basic.ini")).toContain("FPSCommon=60");
     expect(extracted.get(name + "/basic.ini")).toContain(
       "Encoder=com.apple.videotoolbox.videoencoder.ave.hevc",
     );

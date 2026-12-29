@@ -264,6 +264,7 @@ export const roomSnapshotSchema = z.object({
       playbackStatus: z.boolean(),
       livePipeline: z.boolean().optional(),
       liveReceiver: z.boolean().optional(),
+      liveMotion: z.boolean().optional(),
     })
     .optional(),
   cause: z
@@ -355,15 +356,30 @@ const liveReceiverSchema = z.enum([
   "hevc-decoding",
   "hevc-failed",
 ]);
+// Rounded compositor intervals only. The complete diagnostics, frame history,
+// RTP/arrival deltas and sender identifiers stay out of this new field.
+const liveMotionSchema = z
+  .strictObject({
+    seconds: z.number().int().min(6).max(30),
+    medianMs: z.number().int().min(1).max(1200),
+    p99Ms: z.number().int().min(1).max(1200),
+    doubles: z.number().int().min(0).max(4800),
+    longGaps: z.number().int().min(0).max(4800),
+  })
+  .refine((m) => m.medianMs <= m.p99Ms && m.doubles + m.longGaps <= 4800);
+
 export const playbackStatusSchema = playbackReportSchema
   .extend({
     liveStats: livePlaybackStatsSchema.optional(),
     liveReceiver: liveReceiverSchema.optional(),
+    liveMotion: liveMotionSchema.optional(),
   })
   .refine(
-    ({ mode, liveStats, liveReceiver }) =>
-      mode === "live" ||
-      (liveStats === undefined && liveReceiver === undefined),
+    ({ mode, state, liveStats, liveReceiver, liveMotion }) =>
+      (liveMotion === undefined ||
+        (state === "playing" && mode === "live" && liveStats !== undefined)) &&
+      (mode === "live" ||
+        (liveStats === undefined && liveReceiver === undefined)),
   );
 export type PlaybackStatus = z.infer<typeof playbackStatusSchema>;
 
@@ -379,9 +395,12 @@ export const playbackStatusSummarySchema = z.object({
           liveStats: livePlaybackStats.refine(pairedFrameTiming).optional(),
           livePipeline: z.strictObject(livePipelineFields).optional(),
           liveReceiver: liveReceiverSchema.optional(),
+          liveMotion: liveMotionSchema.optional(),
         })
         .refine(
-          ({ report, liveStats, livePipeline, liveReceiver }) =>
+          ({ report, liveStats, livePipeline, liveReceiver, liveMotion }) =>
+            (liveMotion === undefined ||
+              (report.state === "playing" && liveStats !== undefined)) &&
             (livePipeline === undefined || liveStats !== undefined) &&
             (report.mode === "live" ||
               (liveStats === undefined && liveReceiver === undefined)),

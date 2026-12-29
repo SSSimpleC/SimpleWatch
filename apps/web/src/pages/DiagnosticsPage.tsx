@@ -75,7 +75,7 @@ function PlaybackTrace({ values }: { values: readonly number[] }) {
 }
 
 export function DiagnosticsPage() {
-  // Keep offline and login-help reports available without waiting for auth.
+  // Keep offline and direct-link reports available without waiting for auth.
   useSoundAccount();
   const [{ snapshot, report }, setSnapshot] = useState(captureSnapshot);
   const [copied, setCopied] = useState(false);

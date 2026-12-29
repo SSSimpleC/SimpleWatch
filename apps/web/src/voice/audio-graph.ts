@@ -42,13 +42,23 @@ export function setVoiceGain(
     parameter.setValueAtTime(value, time);
     return;
   }
-  if (typeof parameter.cancelAndHoldAtTime === "function") {
+  rampGain(parameter, value, time, 0.02);
+}
+
+// cancelAndHoldAtTime may leave an old automation point as the start of
+// the next ramp. Anchor the current gain even after a long, steady call.
+function rampGain(
+  parameter: AudioParam,
+  value: number,
+  time: number,
+  duration: number,
+) {
+  const current = parameter.value;
+  if (typeof parameter.cancelAndHoldAtTime === "function")
     parameter.cancelAndHoldAtTime(time);
-  } else {
-    parameter.cancelScheduledValues(time);
-    parameter.setValueAtTime(parameter.value, time);
-  }
-  parameter.linearRampToValueAtTime(value, time + 0.02);
+  else parameter.cancelScheduledValues(time);
+  parameter.setValueAtTime(current, time);
+  parameter.linearRampToValueAtTime(value, time + duration);
 }
 
 export function readVoiceLevel(analyser: AnalyserNode): {
@@ -100,6 +110,7 @@ export class VoiceAudioGraph {
   private disposed = false;
   private readonly outputDevice: VoiceOutputDevice;
   private masterMuted = false;
+  private masterLevel = -1;
 
   constructor(
     context: AudioContext,
@@ -262,9 +273,30 @@ export class VoiceAudioGraph {
 
   setMasterVolume(volume: number, immediate = false): void {
     const value = volumeGain(volume, 100, 50);
-    this.masterMuted = value === 0;
-    setVoiceGain(this.master.gain, value, this.context.currentTime, immediate);
-    this.syncOutputGate(immediate);
+    if (!immediate && this.masterLevel === value) return;
+    this.masterLevel = value;
+    const mute = value === 0;
+    const fade =
+      !immediate &&
+      this.masterMuted !== mute &&
+      this.outputDevice.audible &&
+      this.context.state === "running";
+    this.masterMuted = mute;
+    const now = this.context.currentTime;
+    if (!fade) {
+      setVoiceGain(this.master.gain, value, now, immediate);
+      this.syncOutputGate(immediate);
+      return;
+    }
+    // A listener gesture is a short fade, never a delayed microphone mute.
+    // A sink change, logout or device failure still closes the gate at once.
+    if (mute) this.cues.clear();
+    const end = now + (mute ? 0.095 : 0.145);
+    rampGain(this.master.gain, value, now, end - now);
+    const gate = this.outputGate.gain;
+    gate.cancelScheduledValues(now);
+    gate.setValueAtTime(1, now);
+    if (mute) gate.setValueAtTime(0, end);
   }
 
   setOutputDevice(deviceId: string): Promise<void> {
@@ -403,7 +435,13 @@ export class MicrophoneGainProcessor implements TrackProcessor<
     configureVoiceCompressor(this.compressor);
     this.gate = context.createGain();
     this.inputGate = context.createGain();
-    this.destination = context.createMediaStreamDestination();
+    this.destination =
+      typeof MediaStreamAudioDestinationNode === "function"
+        ? new MediaStreamAudioDestinationNode(context, {
+            channelCount: this.channels,
+            channelCountMode: "explicit",
+          })
+        : context.createMediaStreamDestination();
     for (const node of [
       this.gain,
       this.analyser,

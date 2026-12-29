@@ -9,6 +9,7 @@ import {
   type RemoteParticipant,
 } from "livekit-client";
 import { MicrophoneGainProcessor, VoiceAudioGraph } from "./audio-graph.js";
+import { initialMicRate, MicrophoneRate } from "./microphone-rate.js";
 import { ChannelShare } from "./channel-share.js";
 import {
   preferSystemEchoCancellation,
@@ -18,6 +19,7 @@ import { ApiError } from "../api.js";
 import type { ChannelEntryCues } from "./sound-cues.js";
 import {
   captureChannels,
+  MICROPHONE_CHANNELS,
   captureConstraints,
   concreteInputDeviceId,
   enumerateVoiceDevices,
@@ -38,7 +40,6 @@ import { VoiceTabCoordinator } from "./tab-coordinator.js";
 import {
   initialVoiceState,
   type VoiceCredentials,
-  type ShareSource,
   type VoiceDiagnostics,
   type VoiceMember,
   type VoiceMicrophoneIssue,
@@ -73,6 +74,7 @@ interface RemoteVoice {
 }
 
 interface MicrophoneCapture {
+  rate: MicrophoneRate;
   raw: MediaStreamTrack;
   deviceId: string;
   groupId: string;
@@ -89,6 +91,18 @@ function sdkTrack(track: LocalAudioTrack): LocalTrack {
   return track as unknown as LocalTrack;
 }
 
+// LiveKit 2.23 also sets TF_STEREO from the raw device, independently of
+// forceStereo, even though it publishes the processor output. Report the
+// mixer's actual one-channel topology to the SFU, preserving system effects
+// and device fields. Capture diagnostics always read the untouched raw track.
+// This adapter belongs only to our microphone, never to shared audio.
+class MonoMicrophone extends LocalAudioTrack {
+  override getSourceTrackSettings(): MediaTrackSettings {
+    const source = super.getSourceTrackSettings();
+    return { ...source, channelCount: MICROPHONE_CHANNELS };
+  }
+}
+
 /** One owner of the account's voice resources. It never accesses the program video element. */
 export class VoiceSession {
   private settings: VoiceSettings;
@@ -101,7 +115,10 @@ export class VoiceSession {
   private deviceCheckPending = false;
   private capture: MicrophoneCapture | null = null;
   private readonly remotes = new Map<string, RemoteVoice>();
-  private readonly share = new ChannelShare((change) => this.patch(change));
+  private readonly share = new ChannelShare((change) => {
+    this.patch(change);
+    this.updateMicrophoneRate();
+  });
   private readonly speechUntil = new Map<string, number>();
   private readonly mixedSpeakers = new Set<string>();
   // Member IDs survive device handoff; an active speaker belongs to one RTC identity.
@@ -115,6 +132,7 @@ export class VoiceSession {
   private opening: Promise<void> | null = null;
   private microphoneClosing: Promise<void> | null = null;
   private credentialsAbort: AbortController | null = null;
+  private cueTimer: ReturnType<typeof setTimeout> | null = null;
   private meterTimer: ReturnType<typeof setInterval> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private readonly accumulator = new VoiceStatsAccumulator();
@@ -168,7 +186,7 @@ export class VoiceSession {
     return this.state;
   }
 
-  startAudioShare(source: ShareSource = "tab"): Promise<void> {
+  startAudioShare(): Promise<void> {
     if (
       !this.room ||
       !this.graph ||
@@ -177,20 +195,7 @@ export class VoiceSession {
       document.visibilityState !== "visible"
     )
       return Promise.resolve();
-    return this.share.start(this.room, this.graph.context, source);
-  }
-
-  confirmAudioShare(): void {
-    if (
-      !this.room ||
-      this.disposed ||
-      this.state.connection !== "connected" ||
-      navigator.onLine === false
-    ) {
-      this.share.cancelPending();
-      return;
-    }
-    this.share.confirm();
+    return this.share.start(this.room);
   }
 
   cancelPendingShare() {
@@ -292,6 +297,10 @@ export class VoiceSession {
       // This owner handles the real pagehide, including a synchronous mic stop.
       const room = new Room({
         disconnectOnPageLeave: false,
+        // LiveKit 2.23 + server 1.13 can carry a stereo receive preference
+        // over to mono Opus publication in a bundled bidirectional session.
+        // Use the SDK's split transports; no SDP edits or extra rooms.
+        singlePeerConnection: false,
         webAudioMix: { audioContext: context },
       });
       createdRoom = room;
@@ -377,7 +386,8 @@ export class VoiceSession {
 
   updateMembers(members: readonly VoiceMember[]): void {
     this.members = members;
-    this.flushEntryCues();
+    // A participant event may arrive before the account directory entry.
+    this.observeChannel();
     this.applyRemoteVolumes();
     this.refreshParticipants();
   }
@@ -404,8 +414,10 @@ export class VoiceSession {
   private flushEntryCues(): void {
     const { entryCues, cuesEnabled } = this.options;
     if (!entryCues || this.disposed) return;
+    if (this.cueTimer !== null) clearTimeout(this.cueTimer);
+    this.cueTimer = null;
     if (cuesEnabled?.() === false || !this.settings.masterVolume) {
-      entryCues.drain();
+      entryCues.silence();
       this.graph?.clearCues();
       return;
     }
@@ -416,8 +428,10 @@ export class VoiceSession {
       this.state.connection !== "connected"
     )
       return;
-    const count = entryCues.drain();
-    for (let i = 0; i < count; i++) this.graph.playCue("entry");
+    for (const kind of entryCues.drain()) this.graph.playCue(kind);
+    const delay = entryCues.nextDelay();
+    if (delay !== null)
+      this.cueTimer = setTimeout(() => this.flushEntryCues(), delay);
   }
 
   updateSettings(settings: VoiceSettings): void {
@@ -653,19 +667,20 @@ export class VoiceSession {
       const channels = captureChannels(actual);
       processor = new MicrophoneGainProcessor(
         this.inputGain(actualDeviceId),
-        channels.channels,
+        MICROPHONE_CHANNELS,
         noiseLevelFor(this.settings),
         (noiseState) => {
           if (this.captureIsCurrent(room, generation))
             this.patch({ noiseState });
         },
       );
-      local = new LocalAudioTrack(raw, constraints, true, graph.context);
+      local = new MonoMicrophone(raw, constraints, true, graph.context);
       local.source = Track.Source.Microphone;
       await local.setProcessor(processor);
       if (!this.captureIsCurrent(room, generation)) return;
       processor.setNoiseLevel(noiseLevelFor(this.settings));
       const capture: MicrophoneCapture = {
+        rate: new MicrophoneRate(),
         raw,
         deviceId: actualDeviceId,
         groupId,
@@ -684,10 +699,11 @@ export class VoiceSession {
       if (!this.captureIsCurrent(room, generation)) return;
       await room.localParticipant.publishTrack(
         sdkTrack(local),
-        voicePublishOptions(settings.mode, channels.channels),
+        voicePublishOptions(settings.mode, capture.rate.initial),
       );
       if (!this.captureIsCurrent(room, generation) || this.capture !== capture)
         return;
+      this.updateMicrophoneRate(true);
       // Publication succeeded. From here closeMicrophone owns teardown, even
       // if cancellation or an SDK failure happens during unmute.
       stream = null;
@@ -779,10 +795,7 @@ export class VoiceSession {
         throw new Error("Microphone cannot be republished");
       await participant.publishTrack(
         sdkTrack(local),
-        voicePublishOptions(
-          this.settings.mode,
-          this.state.captureChannels ?? 1,
-        ),
+        voicePublishOptions(this.settings.mode, capture.rate.initial),
       );
       if (!current()) {
         await participant
@@ -792,6 +805,7 @@ export class VoiceSession {
       }
       if (!usable() || !published())
         throw new Error("Microphone publication lost");
+      this.updateMicrophoneRate(true);
       if (!pushToTalk) this.startSending(capture);
     } catch {
       if (!current()) return;
@@ -921,6 +935,7 @@ export class VoiceSession {
     this.preparingInput = null;
     const capture = this.capture;
     this.capture = null;
+    capture?.rate.dispose();
     this.updateSpeakers();
     this.patch({
       microphone: "off",
@@ -1011,7 +1026,7 @@ export class VoiceSession {
       output: this.state.output,
       microphone: this.state.microphone,
       mode: this.settings.mode,
-      targetBitrateKbps: 96,
+      targetBitrateKbps: this.capture?.rate.kbps ?? initialMicRate(),
       captureChannels: this.state.captureChannels,
       captureChannelsConfirmed: this.state.captureChannelsConfirmed,
       contextState: this.graph?.context.state ?? "closed",
@@ -1156,8 +1171,7 @@ export class VoiceSession {
     if (!member) return 0;
     const key = member.accountId ?? `member:${member.id}`;
     if (shared) {
-      if (!member.accountId || this.settings.participantVolumes[key] === 0)
-        return 0;
+      if (!member.accountId) return 0;
       return this.settings.sharedVolumes?.[key] ?? 35;
     }
     return this.settings.participantVolumes[key] ?? 100;
@@ -1307,6 +1321,7 @@ export class VoiceSession {
     )
       this.cancelPress();
     // The existing meter tick can also observe a track ending before unsubscribe.
+    if (!levels) this.updateMicrophoneRate();
     if (reportedSpeakers) this.updateSpeakers(reportedSpeakers, true);
     else if (this.speaking.size || this.mixedSpeakers.size) {
       if (levels && this.mixedSpeakers.size) {
@@ -1351,6 +1366,7 @@ export class VoiceSession {
           memberId: member.id,
           accountId: member.accountId,
           nickname: member.nickname,
+          ...(remoteParticipant && { identity: remoteParticipant.identity }),
           connected: Boolean(remoteParticipant),
           connectionQuality: local
             ? (remoteParticipant?.connectionQuality ?? null)
@@ -1365,7 +1381,6 @@ export class VoiceSession {
               (remote) =>
                 remote.shared &&
                 remote.identity === remoteParticipant.identity &&
-                !remote.publication.isMuted &&
                 remote.track.mediaStreamTrack.readyState === "live",
             ),
           ),
@@ -1395,6 +1410,28 @@ export class VoiceSession {
     );
   }
 
+  private updateMicrophoneRate(verify = false) {
+    const capture = this.capture;
+    if (
+      !capture ||
+      this.disposed ||
+      capture.room !== this.room ||
+      this.state.connection !== "connected"
+    )
+      return;
+    // A published source reserves bandwidth even when the app is paused,
+    // the listener has turned it down, or subscription is still pending.
+    if (capture.rate.initial === 96 || !capture.local.sender) return;
+    const sharing =
+      this.state.audioShare === "live" ||
+      [...this.room.remoteParticipants.values()].some((p) =>
+        [...(p.audioTrackPublications?.values() ?? [])].some(
+          (pub) => pub.source === Track.Source.ScreenShareAudio,
+        ),
+      );
+    capture.rate.update(capture.local.sender, sharing, verify);
+  }
+
   private startSampling(): void {
     if (this.meterTimer) clearInterval(this.meterTimer);
     if (this.statsTimer) clearInterval(this.statsTimer);
@@ -1403,6 +1440,7 @@ export class VoiceSession {
     }, 100);
     this.statsTimer = setInterval(() => {
       this.share.checkPublication();
+      this.updateMicrophoneRate(true);
       if (document.visibilityState === "visible") void this.sampleStats();
     }, 2_000);
     this.sampleLevels();
@@ -1526,6 +1564,8 @@ export class VoiceSession {
     if (this.statsTimer) clearInterval(this.statsTimer);
     this.meterTimer = null;
     this.statsTimer = null;
+    if (this.cueTimer !== null) clearTimeout(this.cueTimer);
+    this.cueTimer = null;
     const room = this.room;
     const graph = this.graph;
     graph?.silenceOutput();
@@ -1567,9 +1607,36 @@ export class VoiceSession {
     );
   }
 
+  // Check just the publisher, not the downlink, voice activity or DTX.
+  // This is presentation only: transient ICE states must not release PTT,
+  // replace the microphone or block a user's first press.
+  private uplinkIssue(): VoiceMicrophoneIssue | null {
+    if (this.state.microphone !== "transmitting") return null;
+    const sender = this.capture?.local.sender;
+    const transport = sender?.transport;
+    if (!transport) return sender && transport === null ? "connecting" : null;
+    const ice = transport.iceTransport?.state;
+    if (
+      transport.state === "failed" ||
+      transport.state === "closed" ||
+      ice === "failed" ||
+      ice === "closed"
+    )
+      return "unpublished";
+    if (ice === "disconnected") return "recovering";
+    if (
+      transport.state === "new" ||
+      transport.state === "connecting" ||
+      ice === "new" ||
+      ice === "checking"
+    )
+      return "connecting";
+    return null;
+  }
+
   private patch(change: Partial<VoiceSessionState>): void {
     this.state = { ...this.state, ...change };
-    const issue = this.currentMicrophoneIssue();
+    const issue = this.currentMicrophoneIssue() ?? this.uplinkIssue();
     this.state.microphoneIssue = issue;
     this.state.localMicrophoneEnabled = Boolean(
       !issue &&
@@ -1609,7 +1676,6 @@ export class VoiceSession {
   };
 
   private readonly onVisibilityChange = (): void => {
-    this.share.invalidatePreview();
     this.accumulator.reset();
     this.stats = { ...emptyVoiceStats };
     this.lastContextAdvanceAt = performance.now();
@@ -1622,11 +1688,9 @@ export class VoiceSession {
   };
 
   private readonly onBlur = (): void => {
-    this.share.invalidatePreview();
     this.setPushToTalkPressed(false);
   };
   private readonly onFocus = (): void => {
-    this.share.invalidatePreview();
     // A window can lose focus without changing document visibility.
     const context = this.graph?.context;
     if (

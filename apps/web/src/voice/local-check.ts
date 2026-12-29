@@ -6,7 +6,7 @@ import {
 import { VoiceTabCoordinator } from "./tab-coordinator.js";
 import { MicrophoneGainProcessor, VoiceAudioGraph } from "./audio-graph.js";
 import {
-  captureChannels,
+  MICROPHONE_CHANNELS,
   captureConstraints,
   concreteInputDeviceId,
   enumerateVoiceDevices,
@@ -182,7 +182,7 @@ export class LocalMicCheck {
         this.checkForeground();
       }
       const settings = track.getSettings();
-      const { channels } = captureChannels(settings);
+      const channels = MICROPHONE_CHANNELS;
       let id = concreteInputDeviceId(settings);
       if (!id && settings.groupId) {
         const devices = await enumerateVoiceDevices();

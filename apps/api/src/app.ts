@@ -330,9 +330,11 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     }
     const path = request.url.split("?", 1)[0] ?? request.url;
     const voiceCredential = route === "/api/v1/voice/credentials";
-    const isCredentialRequest =
+    const voiceRemoval = route === "/api/v1/voice/remove";
+    const rateLimited =
       ["GET", "POST"].includes(request.method) &&
-      (voiceCredential ||
+      (voiceRemoval ||
+        voiceCredential ||
         /^\/api\/v1\/rooms\/[^/]+\/credentials$/.test(path) ||
         /^\/api\/v1\/rooms\/[^/]+\/live\/(?:publish-config|tab-credential)$/.test(
           path,
@@ -341,16 +343,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     const sourceKey = roomSession
       ? createHash("sha256").update(roomSession).digest("hex")
       : sourceIp(request);
-    // Voice retries cannot consume the separate WHEP / WHIP ticket budget.
-    const credentialKey = `${voiceCredential ? "voice" : "credential"}:${sourceKey}`;
-    if (
-      isCredentialRequest &&
-      !publicRateLimiter.isAllowed(credentialKey, 20)
-    ) {
+    // Moderation, voice retries and WHEP / WHIP tickets have separate budgets.
+    const group = voiceRemoval
+      ? "voice-remove"
+      : voiceCredential
+        ? "voice"
+        : "credential";
+    const key = `${group}:${sourceKey}`;
+    if (rateLimited && !publicRateLimiter.isAllowed(key, 20)) {
       done(new AppError(429, "RATE_LIMITED", "请求过于频繁，请稍后重试"));
       return;
     }
-    if (isCredentialRequest) publicRateLimiter.record(credentialKey, 60_000);
+    if (rateLimited) publicRateLimiter.record(key, 60_000);
     done();
   });
 

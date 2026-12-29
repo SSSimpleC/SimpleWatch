@@ -1,5 +1,4 @@
 ARG NODE_IMAGE=docker.m.daocloud.io/library/node@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d
-ARG RUNTIME_IMAGE
 FROM ${NODE_IMAGE} AS builder
 ARG APT_MIRROR=mirrors.aliyun.com
 USER root
@@ -22,8 +21,10 @@ RUN pnpm install --frozen-lockfile --prod=false \
 
 # Keep the existing validated Node/OS/FFmpeg runtime. Replace the ENTIRE
 # application dependency tree so patched packages cannot merge with stale ones.
-# RUNTIME_IMAGE must be the currently running App/Worker image, verified by ID.
-FROM ${RUNTIME_IMAGE}
+# Fixed, validated local runtime. Never use the previous release as FROM:
+# each pair adds five layers and eventually hits the overlay depth limit.
+# The deploy gate verifies this tag by image ID plus the exact layer prefix.
+FROM simplewatch-app:20260801-120900-crossmount-86930ec
 ARG SOURCE_SHA256
 ARG GIT_SHA
 ARG RELEASE_KIND=local-predeploy

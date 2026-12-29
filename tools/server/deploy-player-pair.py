@@ -16,6 +16,7 @@ import sys
 import time
 
 BASELINE = Path("/opt/simplewatch/releases/20260801-120900-crossmount-86930ec")
+RUNTIME_ID = "sha256:ddb3037e925aee95ef3132033ba2954fe8d5fd2cde238e69793c703634b71791"
 PLAYER_PAIR = Path("/opt/simplewatch/releases/20261023-player-961e5f022858/ops/compose.player.json")
 VOICE_PAIR = Path("/opt/simplewatch/releases/20261029-voice-f6f70839b872/ops/compose.player.json")
 PRISM_PAIR = Path("/opt/simplewatch/releases/20261227-prism-0b7d2c847622/ops/compose.player.json")
@@ -101,6 +102,25 @@ if expected_migrations != before["migrations"]:
 image = run("docker", "image", "inspect", f"simplewatch-app:{release.name}", "--format", "{{.Id}}").strip()
 if not re.fullmatch(r"sha256:[0-9a-f]{64}", image) or image == OLD_IMAGE:
     raise RuntimeError("Invalid candidate image")
+# The runtime is fixed; OLD_IMAGE is only the rollback target. Both must
+# inherit the exact verified runtime. A nested release cannot pass this gate.
+runtime_tag = f"simplewatch-app:{BASELINE.name}"
+if run("docker", "image", "inspect", runtime_tag, "--format", "{{.Id}}").strip() != RUNTIME_ID:
+    raise RuntimeError("Pinned player runtime tag has changed")
+
+
+def layers_of(ref):
+    return json.loads(run("docker", "image", "inspect", ref, "--format", "{{json .RootFS.Layers}}"))
+
+
+base_layers = layers_of(RUNTIME_ID)
+candidate_layers = layers_of(image)
+if (
+    len(base_layers) != 11 or layers_of(OLD_IMAGE)[:len(base_layers)] != base_layers
+    or candidate_layers[:len(base_layers)] != base_layers
+    or len(candidate_layers) != len(base_layers) + 5
+):
+    raise RuntimeError("Unexpected application image depth or runtime ancestry")
 labels = json.loads(run("docker", "image", "inspect", image, "--format", "{{json .Config.Labels}}")) or {}
 if (
     labels.get("org.opencontainers.image.revision") != manifest["gitSha"]
@@ -216,6 +236,7 @@ try:
         "atMs": int(time.time() * 1000), "release": str(release), "image": image,
         "fullStackBaseline": str(BASELINE), "previousPairOverride": str(PREVIOUS_PAIR), "sourceSha256": manifest["sourceSha256"],
         "health": health, "after": after,
+        "runtimeImage": RUNTIME_ID, "imageLayers": len(candidate_layers),
         "inventoryUnchanged": after_inventory == before_inventory,
         "maintenanceCommand": candidate,
         "rollbackCommand": compose + ["up", "-d", "--no-deps", "--no-build", "--pull", "never", "app", "worker"],

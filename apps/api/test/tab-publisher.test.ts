@@ -440,52 +440,64 @@ describe("room-scoped browser publishing", () => {
     expect(h.kicks()).toHaveLength(0);
   });
 
-  it("keeps tab readers and grants until OBS passes all track checks", async () => {
-    const h = await setup();
-    h.live();
-    const tab = await h.issue();
-    await h.transport.authorizeMedia(tab);
-    h.sources.set(tab.path, tab.id);
-    const read = await h.transport.issueCredential(h.seat, "whep");
-    const reader = { token: read.token, path: tab.path, action: "read" };
-    h.sources.set(h.obs.path, "obs-id");
-    for (const tracks of [
-      ["H265", "Opus"],
-      ["H264", "G711"],
-      ["H264", "H264", "Opus"],
-      ["H264", "Opus", "Opus"],
-      ["H264", { codec: "Opus", codecProps: { channelCount: 1 } }],
-    ]) {
-      h.tracks.set(h.obs.path, tracks);
+  it.each(["H264", "H265"])(
+    "keeps tab readers and grants until %s OBS passes all track checks",
+    async (codec) => {
+      const h = await setup();
+      h.live();
+      const tab = await h.issue();
+      await h.transport.authorizeMedia(tab);
+      h.sources.set(tab.path, tab.id);
+      const read = await h.transport.issueCredential(h.seat, "whep");
+      const reader = { token: read.token, path: tab.path, action: "read" };
+      h.sources.set(h.obs.path, "obs-id");
+      for (const tracks of [
+        ["VP8", "Opus"],
+        ["H265", "G711"],
+        ["H265", "H264", "Opus"],
+        ["H265", { codec: "Opus", codecProps: { channelCount: 1 } }],
+        ["H264", "G711"],
+        ["H264", "H264", "Opus"],
+        ["H264", "Opus", "Opus"],
+        ["H264", { codec: "Opus", codecProps: { channelCount: 1 } }],
+      ]) {
+        h.tracks.set(h.obs.path, tracks);
+        const status = await h.transport.getLiveStatus(h.roomId);
+        expect(status).toMatchObject({
+          state: "online",
+          sourceType: "tab",
+          videoCodec: "H264",
+          audioCodec: "Opus",
+          obsRejected: true,
+        });
+        expect(JSON.stringify(status)).not.toContain(h.obs.path);
+        await h.transport.authorizeMedia(reader);
+        expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject(
+          {
+            path: tab.path,
+          },
+        );
+        expect(h.kicks()).toHaveLength(0);
+      }
+      h.tracks.set(h.obs.path, [
+        codec,
+        { codec: "Opus", codecProps: { channelCount: 2 } },
+      ]);
       const status = await h.transport.getLiveStatus(h.roomId);
       expect(status).toMatchObject({
         state: "online",
-        sourceType: "tab",
-        videoCodec: "H264",
-        audioCodec: "Opus",
-        obsRejected: true,
+        sourceType: "obs",
+        videoCodec: codec,
       });
-      expect(JSON.stringify(status)).not.toContain(h.obs.path);
-      await h.transport.authorizeMedia(reader);
+      expect(status).not.toHaveProperty("obsRejected");
+      await expect(h.transport.authorizeMedia(reader)).rejects.toThrow();
       expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject({
-        path: tab.path,
+        path: h.obs.path,
       });
-      expect(h.kicks()).toHaveLength(0);
-    }
-    h.tracks.set(h.obs.path, [
-      "H264",
-      { codec: "Opus", codecProps: { channelCount: 2 } },
-    ]);
-    const status = await h.transport.getLiveStatus(h.roomId);
-    expect(status).toMatchObject({ state: "online", sourceType: "obs" });
-    expect(status).not.toHaveProperty("obsRejected");
-    await expect(h.transport.authorizeMedia(reader)).rejects.toThrow();
-    expect(await h.transport.issueCredential(h.seat, "whep")).toMatchObject({
-      path: h.obs.path,
-    });
-    expect(h.kicks()).toHaveLength(1);
-    expect(JSON.stringify(h.kicks())).toContain(tab.id);
-  });
+      expect(h.kicks()).toHaveLength(1);
+      expect(JSON.stringify(h.kicks())).toContain(tab.id);
+    },
+  );
 
   it("withdraws a pending grant when OBS comes online before the first frame", async () => {
     const h = await setup();

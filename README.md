@@ -59,6 +59,7 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 
 ## 文档
 
+- [设备麦克风处理、频道声音共享与 OBS H.265 试用](docs/gates/DUET-AUDIO-HEVC-20261229.md)
 - [一起看：入房、选集、调音与直播收场](docs/ROOM-QUICKSTART.md)
 - [本轮改进与验收范围](docs/gates/SALON-ROOM-20261228.md) · [传输加密评估（未更改协议）](docs/gates/SALON-TRANSPORT-20261228.md)
 - [实施计划](IMPLEMENTATION_PLAN.md)

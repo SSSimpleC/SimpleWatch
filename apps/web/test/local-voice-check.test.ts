@@ -87,6 +87,95 @@ async function record() {
 }
 
 describe("local microphone check", () => {
+  it("uses the raw microphone for system processing, with no extra capture or local denoiser", async () => {
+    Object.assign(browser.mediaDevices, {
+      getSupportedConstraints: () => ({ voiceIsolation: true }),
+    });
+    Object.assign(track, {
+      getCapabilities: () => ({ echoCancellation: [true, "all"] }),
+      applyConstraints: vi.fn(() => {
+        Object.assign(track.settings, {
+          echoCancellation: "all",
+          voiceIsolation: true,
+          autoGainControl: false,
+        });
+        return Promise.resolve();
+      }),
+    });
+    check = new LocalMicCheck(
+      account,
+      {
+        ...createDefaultAudioPreferences(),
+        mode: "system",
+        noiseLevel: 4,
+        inputDeviceId: "mic-one",
+      },
+      (state) => states.push(state),
+    );
+    const ctx = await record();
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledExactlyOnceWith({
+      video: false,
+      audio: {
+        deviceId: { exact: "mic-one" },
+        echoCancellation: true,
+        autoGainControl: true,
+        noiseSuppression: true,
+        channelCount: { ideal: 1 },
+        sampleRate: { ideal: 48_000 },
+        voiceIsolation: { ideal: true },
+      },
+    });
+    expect(ctx.audioWorklet.addModule).toHaveBeenCalledOnce();
+    ctx.recorder.port.onmessage?.({
+      data: [new Float32Array(ctx.sampleRate * 4)],
+    });
+    const inputProcessing = {
+      echoCancellation: "all",
+      voiceIsolation: true,
+      noiseSuppression: null,
+      autoGainControl: false,
+    };
+    expect(states.at(-1)).toMatchObject({
+      step: "saved",
+      inputProcessing,
+      fallback: false,
+    });
+    check.play();
+    expect(states.at(-1)).toMatchObject({ step: "playing", inputProcessing });
+    expect(track.readyState).toBe("ended");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("cancels an in-flight system upgrade without reopening or recording", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const applyConstraints = vi.fn(() => pending);
+    Object.assign(track, {
+      getCapabilities: () => ({ echoCancellation: [true, "all"] }),
+      applyConstraints,
+    });
+    check = new LocalMicCheck(
+      account,
+      { ...createDefaultAudioPreferences(), mode: "system" },
+      (state) => states.push(state),
+    );
+    const opening = check.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(applyConstraints).toHaveBeenCalledOnce();
+    check.stop();
+    expect(track.readyState).toBe("ended");
+    finish();
+    await opening;
+    expect(states.map((s) => s.step)).toEqual([
+      "permission",
+      "warming",
+      "idle",
+    ]);
+    expect(browser.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+  });
+
   it("does not capture on construction or play, and refuses an occupied voice lock", async () => {
     check.play();
     await vi.advanceTimersByTimeAsync(0);

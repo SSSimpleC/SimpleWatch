@@ -225,6 +225,20 @@
   font-size: 15px;
   line-height: 1.65;
 }
+.live-codec-preview {
+  display: flex;
+  align-items: center;
+  margin: 14px var(--room-inset) 0;
+  color: var(--room-quiet);
+  gap: 10px;
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.live-codec-preview svg {
+  flex: none;
+  color: var(--accent);
+}
 .audience-monitor h2 {
   display: flex;
   align-items: center;
@@ -285,6 +299,7 @@
 }
 .audience-monitor dd {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .audience-monitor .room-disclosure[open] dl {
   animation: listener-enter 0.24s var(--room-shift) both;

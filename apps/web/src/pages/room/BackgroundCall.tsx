@@ -14,7 +14,7 @@ export function BackgroundCall({
       </button>
       {onStopSharing && (
         <button type="button" className="call-live" onClick={onStopSharing}>
-          停止共享
+          停止网页直播
         </button>
       )}
     </aside>

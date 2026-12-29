@@ -52,7 +52,7 @@ describe("interrupted tab sharing", () => {
 
 describe("live room closure", () => {
   it("describes browser capture separately from OBS", () => {
-    expect(liveCloseCopy("tab").confirm).toContain("网页共享");
+    expect(liveCloseCopy("tab").confirm).toContain("网页直播");
     expect(liveCloseCopy("tab").unconfirmed).toContain("关房尚未确认");
   });
 

@@ -149,7 +149,7 @@ export function LiveSources({
             onClick={() => publisher.current?.stop()}
           >
             <Icon name="x" size={17} />
-            停止共享
+            停止网页直播
           </button>
         ) : (
           supported && (

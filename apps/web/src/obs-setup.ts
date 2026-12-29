@@ -1,5 +1,7 @@
 import {
+  obsEncoder,
   obsHardware,
+  type ObsCodec,
   type ObsHardwareId,
   type ObsSetting,
 } from "./obs-hardware.js";
@@ -39,6 +41,8 @@ export const obsPresets = {
 export type ObsPresetId = keyof typeof obsPresets;
 export interface ObsChoice {
   hardware: ObsHardwareId;
+  /** Existing v1 preferences without a codec use H.264. */
+  codec?: ObsCodec;
   preset: ObsPresetId;
   rate: number;
 }
@@ -78,6 +82,9 @@ export function savedChoice(value: string | null, platform: string): ObsChoice {
     )
       return {
         hardware: parsed.hardware as ObsHardwareId,
+        ...("codec" in parsed && parsed.codec === "hevc"
+          ? { codec: "hevc" }
+          : {}),
         preset: parsed.preset as ObsPresetId,
         rate: parsed.rate,
       };
@@ -124,7 +131,7 @@ const ini = (
 });
 export function setupSteps(choice: ObsChoice): ObsStep[] {
   const { width, height } = obsPresets[choice.preset];
-  const hw = obsHardware[choice.hardware];
+  const hw = obsEncoder(choice.hardware, choice.codec);
   const options: Record<string, string | number | boolean> = {
     ...hw.options,
     bitrate: choice.rate,
@@ -215,7 +222,10 @@ export function setupSteps(choice: ObsChoice): ObsStep[] {
         ini("视频编码器", "AdvOut.Encoder", hw.id, hw.name),
         ini("重新缩放输出", "AdvOut.RescaleFilter", 0, "已禁用"),
       ],
-      note: "找不到对应硬件时，先核对系统和驱动。不要改用软件编码或 H.265。",
+      note:
+        choice.codec === "hevc"
+          ? "若 WHIP 下没有这个硬件编码器，请切回 H.264 通用并重新配置。不要选软件编码器。"
+          : "找不到对应硬件时，先核对系统和驱动。不要改用软件编码。",
     },
     {
       title: "编码器",
@@ -252,7 +262,10 @@ export function setupSteps(choice: ObsChoice): ObsStep[] {
         ini("视频 → 色彩范围", "Video.ColorRange", "Partial", "常规 (Limited)"),
         ini("直播延迟 → 启用", "Output.DelayEnable", false, "不勾选"),
       ],
-      note: "其余设置保留默认。点「应用」和「确定」，按提示重启。检查画面、音轨 1 后，在 OBS 点「开始直播」，确认房间显示「正在直播」和「双声道」。",
+      note:
+        choice.codec === "hevc"
+          ? "保持 SDR、8 位。点「应用」和「确定」，按提示重启。开始直播后请每位观众确认画面和声音；有人黑屏就停播，改用 H.264 重新推流。"
+          : "其余设置保留默认。点「应用」和「确定」，按提示重启。检查画面、音轨 1 后，在 OBS 点「开始直播」，确认房间显示「正在直播」和「双声道」。",
     },
   ];
 }
@@ -284,6 +297,7 @@ export function profileFiles(choice: ObsChoice, suffix: string) {
   const name = [
     "SimpleWatch",
     hardwareCodes[hardware],
+    ...(choice.codec === "hevc" ? ["H265"] : []),
     obsPresets[preset].height + "p30",
     rate,
     suffix,

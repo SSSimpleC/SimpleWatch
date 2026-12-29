@@ -56,6 +56,27 @@ function context(
 }
 
 describe("live statistics windows", () => {
+  it.each([
+    ["video/H265", "H265"],
+    ["VIDEO/h264", "H264"],
+    ["audio/opus", null],
+    ["video/rtx", null],
+    [null, null],
+  ])(
+    "reads only the actual inbound codecId: %s",
+    async (mimeType, expected) => {
+      const stats = report(1000, { codecId: "active" });
+      const entries = stats as unknown as Map<string, unknown>;
+      entries.set("offered", { type: "codec", mimeType: "video/H265" });
+      if (mimeType) entries.set("active", { type: "codec", mimeType });
+      const sample = await new LiveStatsSampler().sample(
+        { getStats: () => Promise.resolve(stats) },
+        context(1000),
+      );
+      expect(sample?.videoCodec).toBe(expected);
+    },
+  );
+
   it("keeps network and decode evidence during PiP without reporting the throttled page as frozen", async () => {
     const sampler = new LiveStatsSampler();
     let at = 1000;

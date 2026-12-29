@@ -717,7 +717,8 @@ describe("voice identity and lifecycle authorization", () => {
       error: { code: "RTC_SNAPSHOT_OBSOLETE" },
     });
   });
-  it("issues microphone-only channel JWTs with stable account mapping", async () => {
+
+  it("issues the same microphone and shared-audio grants with stable account mapping", async () => {
     const viewer = await joinViewer();
     const voice = await credential(viewer.sessionToken);
     const identity = tokenIdentity(voice.token);
@@ -733,7 +734,7 @@ describe("voice identity and lifecycle authorization", () => {
     const jwt = decodeJwt(voice.token);
     expect(jwt.video).toMatchObject({
       room: `voice:${VOICE_CHANNEL_ID}`,
-      canPublishSources: ["microphone"],
+      canPublishSources: ["microphone", "screen_share_audio"],
       canSubscribe: true,
       canPublish: true,
       canPublishData: false,

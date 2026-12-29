@@ -9,6 +9,11 @@ import {
 } from "react";
 
 import { Icon } from "./Prism.js";
+import { InputReport, SystemInput } from "./InputProcessing.js";
+import {
+  supportsTabAudio,
+  supportsApplicationAudio,
+} from "../voice/tab-audio.js";
 import { followStripControl } from "./strip-flyout.js";
 import {
   getMicrophoneGain,
@@ -27,9 +32,28 @@ import { isUnmodifiedPress } from "../voice/push-to-talk-key.js";
 import type {
   NoiseState,
   NoiseLevel,
+  InputProcessing,
+  VoiceParticipantState,
+  VoiceSessionState,
+  ShareSource,
   VoiceMicrophoneIssue,
 } from "../voice/types.js";
 import "./voice-panel.css";
+import "./channel-share.css";
+
+export interface ShareControls {
+  stage: NonNullable<VoiceSessionState["audioShare"]>;
+  error: string | null;
+  source: ShareSource | null;
+  level: number;
+  hasSignal: boolean;
+  start(this: void, source: ShareSource): void;
+  confirm(this: void): void;
+  cancelPending(this: void): void;
+  stop(this: void): void;
+  senders: readonly VoiceParticipantState[];
+  adjust(this: void, accountId: string, volume: number): void;
+}
 
 export interface VoicePanelProps {
   channel?: ReactNode;
@@ -38,6 +62,8 @@ export interface VoicePanelProps {
   onPreferencesChange(edit: AudioPreferenceEdit): void;
   selfName: string;
   noiseState?: NoiseState;
+  inputProcessing?: InputProcessing | null;
+  share?: ShareControls;
   onApplyNoise?(this: void): void;
   temporaryGain?: number;
   onTemporaryGain?(this: void, value: number): void;
@@ -188,7 +214,7 @@ export function NoiseDial({
   onChange(this: void, level: NoiseLevel): void;
   state?: NoiseState | undefined;
 }) {
-  const labels = ["关闭", "系统", "轻度", "均衡", "强力"] as const;
+  const labels = ["关闭", "基础", "轻度", "均衡", "强力"] as const;
   const value =
     preferences.mode === "original" ? 0 : (preferences.noiseLevel ?? 2);
   const id = useId();
@@ -202,7 +228,7 @@ export function NoiseDial({
             : state === "waiting" && value > 1
               ? "等待停顿"
               : state === "fallback" && value > 1
-                ? "已回退到系统"
+                ? "已回退到基础"
                 : labels[value]}
         </output>
       </div>
@@ -237,6 +263,224 @@ export function NoiseDial({
         </div>
       </div>
     </div>
+  );
+}
+
+export function SharedLevel({
+  name,
+  account,
+  preferences,
+  controls,
+}: {
+  name: string;
+  account: string;
+  preferences: AudioPreferences;
+  controls: ShareControls;
+}) {
+  const id = useId();
+  const muted = preferences.participantVolumes[account] === 0;
+  return (
+    <div className="share-level">
+      <AudioLevelControl
+        id={id}
+        label={name + " 的共享音量"}
+        value={preferences.sharedVolumes?.[account] ?? 35}
+        maximum={100}
+        disabled={muted}
+        hint={muted ? "已静音该成员，恢复成员声音后可调节。" : undefined}
+        onChange={(volume) => controls.adjust(account, volume)}
+      />
+    </div>
+  );
+}
+
+function shareStatus({ source, stage }: ShareControls) {
+  const what = source === "application" ? "应用声音" : "标签页声音";
+  switch (stage) {
+    case "selecting":
+      return "正在选择" + what;
+    case "preview":
+      return "本机预检中，共享音轨尚未发送";
+    case "publishing":
+      return "正在连接频道";
+    case "live":
+      return what + "共享中";
+    case "idle":
+      return "频道声音共享已停止";
+  }
+}
+
+/** Deliberately separate from the mic: a red mic is not a stopped share. */
+export function ShareStop({
+  controls,
+}: {
+  controls: ShareControls | undefined;
+}) {
+  if (!controls || controls.stage === "idle") return null;
+  const live = controls.stage === "live";
+  return (
+    <button
+      type="button"
+      className="channel-share-stop"
+      onClick={controls.stop}
+      aria-label={
+        shareStatus(controls) +
+        (live ? "，停止向语音频道共享声音" : "，取消共享")
+      }
+      title={shareStatus(controls)}
+    >
+      <Icon name="tab-audio" size={17} />
+      <span>
+        {live
+          ? controls.source === "application"
+            ? "应用声音共享中"
+            : "声音共享中"
+          : controls.stage === "selecting"
+            ? "正在选源"
+            : controls.stage === "preview"
+              ? "本机预检"
+              : "正在连接"}
+      </span>
+      <b>{live ? "停止" : "取消"}</b>
+    </button>
+  );
+}
+
+function ShareSettings({
+  controls,
+  preferences,
+  connected,
+  micActive,
+}: {
+  controls: ShareControls;
+  preferences: AudioPreferences;
+  connected: boolean;
+  micActive: boolean;
+}) {
+  const [choice, choose] = useState<ShareSource>("tab");
+  const supported = supportsTabAudio();
+  const active = controls.stage !== "idle";
+  const live = controls.stage === "live";
+  const preview = controls.stage === "preview";
+  const application = (controls.source ?? choice) === "application";
+  const hint = useId();
+  const owner = useRef(controls);
+  owner.current = controls;
+  useEffect(() => () => owner.current.cancelPending(), []);
+  return (
+    <section
+      className="voice-option-group share-options"
+      aria-label="频道共享音频"
+    >
+      <div className="share-line">
+        <span>
+          <Icon name="tab-audio" size={19} />
+          {live
+            ? application
+              ? "应用声音共享中"
+              : "标签页共享中"
+            : preview
+              ? "本机预检"
+              : "频道音频"}
+        </span>
+        {(supported || active) && (
+          <button
+            className="share-action"
+            type="button"
+            data-active={active}
+            disabled={!connected && !active}
+            aria-describedby={hint}
+            onClick={active ? controls.stop : () => controls.start(choice)}
+          >
+            {live
+              ? "停止共享声音"
+              : active
+                ? "取消共享"
+                : application
+                  ? "选择应用窗口"
+                  : "共享标签页声音"}
+          </button>
+        )}
+      </div>
+      {!active && supportsApplicationAudio() && (
+        <div className="share-source" role="group" aria-label="声音来源">
+          <button
+            type="button"
+            aria-pressed={!application}
+            onClick={() => choose("tab")}
+          >
+            网页标签页
+          </button>
+          <button
+            type="button"
+            aria-pressed={application}
+            onClick={() => choose("application")}
+          >
+            应用声音（试用）
+          </button>
+        </div>
+      )}
+      <div id={hint} className="share-hint">
+        <p>
+          {preview
+            ? "共享音轨尚未发送。请确认选的是独立播放器，不是浏览器或通话软件。整个应用的声音（含提醒）将发给全频道。30 秒内未确认将停止。"
+            : active
+              ? controls.stage === "selecting"
+                ? application
+                  ? "选播放器窗口并勾选应用音频，不要选系统音频。"
+                  : "选另一个播放标签页并勾选共享音频。"
+                : "关麦、关房不会停止共享。换内容前请先停止；同时开麦建议戴耳机。"
+              : !supported
+                ? "本机可收听。发起共享请使用桌面版 Chrome 或 Edge。"
+                : application
+                  ? "仅选独立播放器，勾选应用音频。包括其他窗口和通知声。不要选浏览器、通话软件或系统音频。"
+                  : "选普通窗口中的独立播放页，勾选共享音频。之后该页的声音全频道可听。不发画面，勿选本站或正直播的内容。"}
+        </p>
+        {micActive && supported && !live && (
+          <p className="share-mic-note">
+            开麦时外放声仍可能传出，请先关麦或戴耳机。
+          </p>
+        )}
+      </div>
+      {preview && (
+        <>
+          <div className="share-preview">
+            <AudioMeter label="应用声音输入电平" level={controls.level} />
+            <span role="status">
+              {controls.hasSignal
+                ? "已检测到声音"
+                : "请播放声音；受保护的内容可能无声"}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="share-confirm"
+            disabled={!controls.hasSignal || !connected}
+            aria-describedby={hint}
+            onClick={controls.confirm}
+          >
+            确认共享应用声音
+          </button>
+        </>
+      )}
+      {controls.error && (
+        <p className="dock-tip" role="status">
+          {controls.error}
+        </p>
+      )}
+      {controls.senders.map(
+        (sender) =>
+          sender.accountId && (
+            <SharedLevel
+              key={sender.accountId}
+              name={sender.nickname}
+              account={sender.accountId}
+              preferences={preferences}
+              controls={controls}
+            />
+          ),
+      )}
+    </section>
   );
 }
 
@@ -275,6 +519,8 @@ export function VoicePanel(props: VoicePanelProps) {
     };
   }, []);
   const { preferences: p, microphone, connection } = props;
+  const sharing = props.share && props.share.stage !== "idle";
+  const shared = props.share?.senders.some((sender) => sender.sharingAudio);
   const capturing = microphone === "armed" || microphone === "transmitting";
   const pending = microphone === "requesting";
   const disabled = !capturing && !pending && connection !== "connected";
@@ -593,6 +839,11 @@ export function VoicePanel(props: VoicePanelProps) {
   );
   return (
     <div className="voice-panel" ref={root}>
+      <span className="sr-only" role="status" aria-atomic="true">
+        {!expanded &&
+          props.share &&
+          (props.share.error ?? shareStatus(props.share))}
+      </span>
       <div className="voice-panel__desktop" aria-label="语音设置" role="group">
         <div className="dock-messages">
           {!expanded && (
@@ -635,6 +886,7 @@ export function VoicePanel(props: VoicePanelProps) {
           {control("mic")}
           <button
             ref={opener}
+            data-audio={sharing ? "sending" : shared ? "receiving" : undefined}
             data-notice={notice}
             data-repeated={notice === summary || undefined}
             className="dock-more"
@@ -642,12 +894,20 @@ export function VoicePanel(props: VoicePanelProps) {
             onClick={open}
             aria-label="语音设置"
             aria-description={notice}
-            title={notice ? notice + " · 语音设置" : "语音设置"}
+            title={
+              notice
+                ? notice + " · 语音设置"
+                : sharing
+                  ? shareStatus(props.share!) + " · 语音设置"
+                  : shared
+                    ? "共享音量 · 语音设置"
+                    : "语音设置"
+            }
             aria-haspopup="dialog"
             aria-expanded={expanded}
             aria-controls={id + "-sheet"}
           >
-            <Icon name="dots" size={22} />
+            <Icon name={sharing || shared ? "tab-audio" : "dots"} size={22} />
           </button>
         </div>
         {p.pushToTalk && capturing && !issue && (
@@ -663,6 +923,7 @@ export function VoicePanel(props: VoicePanelProps) {
         id={id + "-sheet"}
         aria-labelledby={id + "-heading"}
         onClose={() => {
+          props.share?.cancelPending();
           setExpanded(false);
           const origin = returnFocus.current;
           (origin?.getClientRects().length ? origin : opener.current)?.focus({
@@ -728,23 +989,38 @@ export function VoicePanel(props: VoicePanelProps) {
           )}
         </div>
         <div className="voice-option-scroll">
+          <span className="sr-only" role="status" aria-atomic="true">
+            {expanded && props.share && shareStatus(props.share)}
+          </span>
           {expanded && !warning && !canResumeInHeader && listeningMessage}
+          {props.share && (
+            <ShareSettings
+              controls={props.share}
+              micActive={capturing || pending}
+              preferences={p}
+              connected={connection === "connected"}
+            />
+          )}
           <section className="voice-option-group">
             <VoiceModeSelect
               id={id + "-mode"}
               value={p.mode}
               onChange={(mode) => update({ mode })}
             />
-            <NoiseDial
-              preferences={p}
-              state={props.noiseState}
-              onChange={(noiseLevel) =>
-                update({
-                  noiseLevel,
-                  ...(noiseLevel > 0 ? { mode: "dialogue" } : {}),
-                })
-              }
-            />
+            {p.mode === "system" ? (
+              <SystemInput processing={props.inputProcessing} />
+            ) : (
+              <NoiseDial
+                preferences={p}
+                state={props.noiseState}
+                onChange={(noiseLevel) =>
+                  update({
+                    noiseLevel,
+                    ...(noiseLevel > 0 ? { mode: "dialogue" } : {}),
+                  })
+                }
+              />
+            )}
             {transmitting &&
               !p.pushToTalk &&
               props.noiseState === "waiting" &&
@@ -857,6 +1133,9 @@ export function VoicePanel(props: VoicePanelProps) {
                     : "采集声道尚未确认"}
               </p>
               <p>不在本机回放自己的麦克风</p>
+              {p.mode !== "system" && (
+                <InputReport processing={props.inputProcessing} />
+              )}
               {!!props.diagnostics?.length && (
                 <dl className="voice-panel__diagnostics">
                   {props.diagnostics.map((item) => (
@@ -1045,11 +1324,15 @@ export function VoiceModeSelect({
           value={value}
           onChange={(event) =>
             onChange(
-              event.target.value === "original" ? "original" : "dialogue",
+              event.target.value === "original" ||
+                event.target.value === "system"
+                ? event.target.value
+                : "dialogue",
             )
           }
         >
           <option value="dialogue">对话优先</option>
+          <option value="system">系统优先</option>
           <option value="original">原声（建议佩戴耳机）</option>
         </select>
         <Icon name="chevron-down" size={17} />
@@ -1268,17 +1551,16 @@ export function SystemAudioHelp() {
           暂时静音。语音音量不变。
         </p>
         <p>
-          <strong>音质</strong>{" "}
-          对话模式优先控制回声，原声模式保留峰值保护。两种模式都以 Opus 96 kbps
-          为目标，设备不支持双声道时使用单声道。
+          <strong>音质</strong> 麦克风以 Opus 96 kbps
+          为目标，系统优先和对话模式偏重人声，原声模式保留峰值保护。频道共享声音单独传输。
         </p>
         <p>
-          <strong>Apple</strong>{" "}
-          开麦后，可在控制中心查看“自动”“宽谱”或“语音突显”。可用选项取决于设备和浏览器，网页不能替你选择或确认这些模式。
+          <strong>Apple</strong> 开麦后，在 iPhone、iPad 的控制中心或 Mac
+          菜单栏的“视频”里查看麦克风模式。网页不能替你选择或确认这些模式。
         </p>
         <p>
           <strong>降噪</strong>{" "}
-          轻度更保留音色，均衡和强力更适合嘈杂环境。设备处理不及时时，自动退回系统降噪。
+          想用设备效果，选「系统优先」。对话优先的基础档请求浏览器降噪，轻度至强力会叠加网页降噪，处理不及时时退回基础档。
         </p>
         <p>
           <strong>Android</strong>{" "}

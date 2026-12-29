@@ -1,6 +1,7 @@
 import { crc32 } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { buildObsProfileZip } from "../src/obs-profile-archive.js";
+import { profileFiles } from "../src/obs-setup.js";
 
 const folder = "SimpleWatch-AppleVT-1080p30-5500-ABCDEF";
 const files = {
@@ -53,6 +54,29 @@ function extract(zip: Uint8Array) {
 }
 
 describe("OBS profile ZIP", () => {
+  it("extracts an Apple HEVC profile with a custom rate and empty WHIP credentials", () => {
+    const { name, files: output } = profileFiles(
+      { hardware: "apple", preset: "balanced", rate: 4800, codec: "hevc" },
+      "12ABCD",
+    );
+    const extracted = extract(buildObsProfileZip(name, output));
+    expect(extracted.size).toBe(3);
+    expect(extracted.get(name + "/basic.ini")).toContain(
+      "Encoder=com.apple.videotoolbox.videoencoder.ave.hevc",
+    );
+    expect(JSON.parse(extracted.get(name + "/service.json")!)).toMatchObject({
+      type: "whip_custom",
+      settings: { server: "", bearer_token: "" },
+    });
+    expect(
+      JSON.parse(extracted.get(name + "/streamEncoder.json")!),
+    ).toMatchObject({
+      profile: "main",
+      bframes: false,
+      bitrate: 4800,
+    });
+  });
+
   it("extracts only the supplied UTF-8 files in one directory", () => {
     const extracted = extract(buildObsProfileZip(folder, files));
     expect(extracted.size).toBe(3);

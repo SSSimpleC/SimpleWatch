@@ -1,0 +1,60 @@
+.system-input,
+.input-report,
+.system-input__guide {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  color: var(--muted);
+  font: 400 15px/1.5 var(--sans);
+  overflow-wrap: anywhere;
+}
+.system-input p {
+  font-size: inherit;
+  color: inherit;
+}
+.system-input .system-input__echo {
+  color: var(--warning);
+}
+.system-input summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  color: var(--accent);
+  font-weight: 550;
+}
+.system-input details[open] summary svg {
+  transform: rotate(180deg);
+}
+.input-report strong,
+.system-input__guide strong {
+  font: 600 15px/1.5 var(--display);
+  color: var(--paper);
+}
+.input-report dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10em), 1fr));
+  gap: 6px 18px;
+}
+.input-report dl > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+.input-report dd {
+  font-weight: 550;
+  text-align: right;
+}
+.input-report dd[data-state="on"] {
+  color: var(--accent);
+}
+.input-report dd[data-state="off"] {
+  color: var(--paper);
+}
+.voice-check > .input-report {
+  flex-basis: 100%;
+  padding-block: 10px 4px;
+  border-top: 1px solid var(--line);
+}

@@ -9,6 +9,17 @@ import {
   installVoiceBrowser,
 } from "./voice-fakes.js";
 import { VoiceSession } from "../src/voice/session.js";
+import type * as AudioCapture from "../src/voice/tab-audio.js";
+import {
+  captureTabAudio,
+  captureApplicationAudio,
+} from "../src/voice/tab-audio.js";
+vi.mock("../src/voice/tab-audio.js", async (load) => ({
+  ...(await load<typeof AudioCapture>()),
+  captureTabAudio: vi.fn(),
+  captureApplicationAudio: vi.fn(),
+  tabAudioErrorMessage: () => "共享失败",
+}));
 import {
   createDefaultAudioPreferences,
   getMicrophoneGain,
@@ -27,7 +38,13 @@ vi.mock("livekit-client", async () => {
     DisconnectReason: { PARTICIPANT_REMOVED: 4, DUPLICATE_IDENTITY: 2 },
     LocalAudioTrack: fake.FakeLocalAudioTrack,
     RoomEvent: fake.fakeRoomEvents,
-    Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
+    Track: {
+      Kind: { Audio: "audio" },
+      Source: {
+        Microphone: "microphone",
+        ScreenShareAudio: "screen_share_audio",
+      },
+    },
   };
 });
 
@@ -95,6 +112,8 @@ function expectSendingGateNeverOpened(fromWrite = 0) {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.mocked(captureTabAudio).mockReset();
+  vi.mocked(captureApplicationAudio).mockReset();
   browser = installVoiceBrowser();
 });
 afterEach(async () => {
@@ -1401,7 +1420,7 @@ describe("voice session privacy and lifetime", () => {
         mediaStreamTrack: new FakeMediaTrack(),
         getRTCStatsReport: () => Promise.resolve(undefined),
       },
-      { trackSid: "remote-track" },
+      { trackSid: "remote-track", source: "microphone" },
       { identity: `v2:${otherId}:${deviceId}:1` },
     );
     const playback = FakeAudioElement.instances[0]!;
@@ -1844,13 +1863,344 @@ describe("push-to-talk", () => {
   );
 });
 
+describe("one-click channel sharing owns its exact audio track", () => {
+  async function fixture() {
+    const session = createSession();
+    await session.connect();
+    const room = FakeRoom.instances[0]!;
+    const audio = new FakeMediaTrack({ channelCount: 2 });
+    vi.mocked(captureTabAudio).mockResolvedValue(
+      audio as unknown as MediaStreamTrack,
+    );
+    const publication = {
+      source: "screen_share_audio",
+      track: { mediaStreamTrack: audio },
+      isMuted: false,
+      isUpstreamPaused: false,
+    };
+    const publish = vi.fn((track: unknown, _options: unknown) => {
+      void _options;
+      return Promise.resolve(track === audio ? publication : undefined);
+    });
+    Object.assign(room.localParticipant, { publishTrack: publish });
+    return {
+      session,
+      room,
+      audio,
+      publication,
+      publish,
+      remove: room.localParticipant.unpublishTrack,
+    };
+  }
+
+  async function previewApplication() {
+    const test = await fixture();
+    Object.assign(document, { hasFocus: () => true });
+    const activation = { isActive: true };
+    Object.assign(navigator, { userActivation: activation });
+    const audio = Object.assign(test.audio, { label: "Application Audio" });
+    vi.mocked(captureApplicationAudio).mockResolvedValue(
+      audio as unknown as MediaStreamTrack,
+    );
+    await test.session.startAudioShare("application");
+    const context = FakeAudioContext.instances[0]!;
+    const timer = setInterval(() => {
+      context.currentTime += 0.1;
+    }, 100);
+    expect(test.session.getState().audioShare).toBe("preview");
+    expect(test.publish).not.toHaveBeenCalled();
+    const meter = context.analysers.at(-1)!;
+    expect(meter.connections).toHaveLength(0);
+    return { ...test, audio, activation, context, meter, timer };
+  }
+
+  it("keeps shared audio and the microphone live as ordinary participants join and leave", async () => {
+    const { session, room, audio } = await fixture();
+    const listener = { identity: "listener" };
+    room.remoteParticipants.set(listener.identity, listener);
+    await session.openMicrophone();
+    await session.startAudioShare();
+    const next = { identity: "another" };
+    room.remoteParticipants.set(next.identity, next);
+    room.emit("participantConnected", next);
+    room.remoteParticipants.delete(listener.identity);
+    room.emit("participantDisconnected", listener);
+    expect(audio.readyState).toBe("live");
+    expect(session.getState()).toMatchObject({
+      audioShare: "live",
+      microphone: "transmitting",
+      audioShareError: null,
+    });
+  });
+
+  it("keeps an application local until it has a signal AND explicit visible confirmation", async () => {
+    const { session, publish, meter, activation } = await previewApplication();
+    session.confirmAudioShare();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(session.getState().shareHasSignal).toBe(false);
+    meter.sample = 0.05;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(session.getState().shareHasSignal).toBe(true);
+    activation.isActive = false;
+    session.confirmAudioShare();
+    activation.isActive = true;
+    visibility("hidden");
+    session.confirmAudioShare();
+    expect(publish).not.toHaveBeenCalled();
+    visibility("visible");
+    session.confirmAudioShare();
+    expect(publish).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(450);
+    session.confirmAudioShare();
+    session.confirmAudioShare();
+    await flush();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(meter.disconnect).toHaveBeenCalledOnce();
+    expect(session.getState().audioShare).toBe("live");
+    session.cancelPendingShare();
+    expect(session.getState().audioShare).toBe("live");
+    expect(browser.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it("requires fresh, sustained input and an advancing preview clock", async () => {
+    const { publish, meter, context, timer, session } =
+      await previewApplication();
+    meter.sample = 0.2;
+    await vi.advanceTimersByTimeAsync(150);
+    meter.sample = 0;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(session.getState().shareHasSignal).toBe(false);
+    meter.sample = 0.1;
+    await vi.advanceTimersByTimeAsync(450);
+    expect(session.getState().shareHasSignal).toBe(true);
+    clearInterval(timer);
+    await vi.advanceTimersByTimeAsync(450);
+    expect(session.getState().shareHasSignal).toBe(false);
+    context.state = "suspended";
+    session.confirmAudioShare();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "timeout",
+    "unmount",
+    "interrupted",
+    "offline",
+    "switched",
+    "logout",
+  ])("never publishes after %s during preview", async (reason) => {
+    const { session, audio, publish, meter } = await previewApplication();
+    meter.sample = 0.1;
+    await vi.advanceTimersByTimeAsync(450);
+    expect(session.getState().shareHasSignal).toBe(true);
+    if (reason === "timeout") await vi.advanceTimersByTimeAsync(30100);
+    if (reason === "unmount") session.cancelPendingShare();
+    if (reason === "interrupted") audio.dispatchEvent(new Event("mute"));
+    if (reason === "offline")
+      browser.window.dispatchEvent(new Event("offline"));
+    if (reason === "switched") audio.label = "System Audio";
+    if (reason === "logout") await session.disconnect();
+    session.confirmAudioShare();
+    expect(meter.disconnect).toHaveBeenCalledOnce();
+    expect(audio.readyState).toBe("ended");
+    expect(publish).not.toHaveBeenCalled();
+    expect(session.getState().audioShare).toBe("idle");
+  });
+
+  it("does not use getUserMedia, microphone modes or PTT gates to start, mute or stop a share", async () => {
+    const { session, publish, remove, audio } = await fixture();
+    await Promise.all([session.startAudioShare(), session.startAudioShare()]);
+    expect(captureTabAudio).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      audio,
+      expect.objectContaining({
+        source: "screen_share_audio",
+        forceStereo: true,
+        red: false,
+        dtx: false,
+        audioPreset: { maxBitrate: 160000, priority: "medium" },
+      }),
+    );
+    expect(browser.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    expect(session.getState()).toMatchObject({
+      audioShare: "live",
+      microphone: "off",
+    });
+    await session.openMicrophone(true);
+    session.setPushToTalkPressed(true);
+    await flush();
+    browser.window.dispatchEvent(new Event("blur"));
+    expect(session.getState().microphone).toBe("armed");
+    expect(audio.enabled).toBe(true);
+    await session.closeMicrophone();
+    expect(audio.readyState).toBe("live");
+    expect(remove).not.toHaveBeenCalledWith(audio);
+    await session.openMicrophone(false);
+    session.stopAudioShare();
+    expect(audio.readyState).toBe("ended");
+    expect(remove).toHaveBeenCalledWith(audio);
+    expect(session.getState()).toMatchObject({
+      audioShare: "idle",
+      microphone: "transmitting",
+    });
+  });
+
+  it.each([
+    "reconnecting",
+    "signalReconnecting",
+    "offline",
+    "pagehide",
+    "trackMuted",
+    "ended",
+    "mute",
+    "localTrackUnpublished",
+    "paused",
+    "handoff",
+  ])("does not restore sharing after %s", async (trigger) => {
+    const { session, publication, audio, room } = await fixture();
+    await session.startAudioShare();
+    if (trigger === "handoff") {
+      const next = createSession();
+      await next.connect();
+      await next.takeOverTab();
+    } else if (trigger === "paused") {
+      publication.isUpstreamPaused = true;
+      await vi.advanceTimersByTimeAsync(2100);
+    } else if (trigger === "offline" || trigger === "pagehide")
+      browser.window.dispatchEvent(new Event(trigger));
+    else if (trigger === "ended" || trigger === "mute")
+      audio.dispatchEvent(new Event(trigger));
+    else room.emit(trigger, publication);
+    expect(audio.readyState).toBe("ended");
+    room.emit("reconnected");
+    await flush();
+    expect(session.getState().audioShare).toBe("idle");
+    expect(captureTabAudio).toHaveBeenCalledOnce();
+  });
+
+  it("retires a late publication, without touching a new share", async () => {
+    const { session, publish, publication, remove, audio } = await fixture();
+    const next = new FakeMediaTrack();
+    const second = { ...publication, track: { mediaStreamTrack: next } };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    publish.mockImplementationOnce(async () => {
+      await pending;
+      return publication;
+    });
+    const late = session.startAudioShare();
+    await flush();
+    expect(session.getState().audioShare).toBe("publishing");
+    session.stopAudioShare();
+    expect(audio.readyState).toBe("ended");
+    vi.mocked(captureTabAudio).mockResolvedValueOnce(
+      next as unknown as MediaStreamTrack,
+    );
+    publish.mockResolvedValueOnce(second);
+    await session.startAudioShare();
+    finish();
+    await late;
+    expect(remove).toHaveBeenCalledExactlyOnceWith(audio);
+    expect(next.readyState).toBe("live");
+    expect(session.getState().audioShare).toBe("live");
+  });
+
+  it("never publishes a source selected after the browser prompt timed out", async () => {
+    const { session, publish, audio } = await fixture();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(captureTabAudio).mockImplementationOnce(async (signal) => {
+      await pending;
+      expect(signal.aborted).toBe(true);
+      return audio as unknown as MediaStreamTrack;
+    });
+    const start = session.startAudioShare();
+    await vi.advanceTimersByTimeAsync(90_100);
+    expect(session.getState().audioShare).toBe("idle");
+    finish();
+    await start;
+    expect(audio.readyState).toBe("ended");
+    expect(publish).not.toHaveBeenCalled();
+  });
+});
+
 describe("active speakers and program ducking", () => {
+  it("separates remote shared audio from speech, even when the mic is added mid-share", async () => {
+    const onSpeakers = vi.fn();
+    const session = createSession({ onSpeakers });
+    await session.connect();
+    const room = FakeRoom.instances[0]!;
+    const remote = {
+      identity: `v2:${otherId}:${deviceId}:1`,
+      audioTrackPublications: new Map(),
+    };
+    room.remoteParticipants.set(remote.identity, remote);
+    const subscribe = (source: string) => {
+      const publication = { source, trackSid: source, isMuted: false };
+      remote.audioTrackPublications.set(source, publication);
+      const track = { kind: "audio", mediaStreamTrack: new FakeMediaTrack() };
+      room.emit("trackSubscribed", track, publication, remote);
+      return publication;
+    };
+    const audio = FakeAudioContext.instances[0]!;
+    subscribe("screen_share_audio");
+    const level = audio.analysers.at(-1)!;
+    level.sample = 0.6;
+    room.emit("activeSpeakersChanged", [remote]);
+    expect(session.getState().participants[0]).toMatchObject({
+      sharingAudio: true,
+      speaking: false,
+      muted: true,
+      level: 0,
+    });
+    expect(session.getDiagnostics().receivedTrackCount).toBe(0);
+    expect(audio.gains.at(-1)?.gain.value).toBe(0.35);
+    const microphone = subscribe("microphone");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(session.getDiagnostics().receivedTrackCount).toBe(1);
+    expect(onSpeakers).not.toHaveBeenCalled();
+    const micLevel = audio.analysers.at(-1)!;
+    micLevel.sample = 0.05;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId]);
+    micLevel.sample = 0;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+    microphone.isMuted = true;
+    room.emit("trackMuted", microphone, remote);
+    expect(session.getState().participants[0]?.sharingAudio).toBe(true);
+    expect(session.getState().participants[0]?.speaking).toBe(false);
+    session.updateSettings({ ...settings, participantVolumes: { friend: 0 } });
+    expect(audio.gains.at(-2)?.gain.value).toBe(0);
+    session.updateSettings({
+      ...settings,
+      participantVolumes: { friend: 500 },
+    });
+    expect(audio.gains.at(-2)?.gain.value).toBe(0.35);
+    expect(audio.gains.at(-1)?.gain.value).toBe(5);
+    micLevel.sample = 0.05;
+    microphone.isMuted = false;
+    room.emit("trackUnmuted", microphone, remote);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onSpeakers).toHaveBeenLastCalledWith([otherId]);
+    room.emit("activeSpeakersChanged", []);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onSpeakers).toHaveBeenLastCalledWith([]);
+  });
   async function speakingRoom() {
     const onSpeakers = vi.fn();
     const session = createSession({ onSpeakers });
     await session.connect();
     const room = FakeRoom.instances[0]!;
-    const publication = { trackSid: "voice-a", isMuted: false };
+    const publication = {
+      trackSid: "voice-a",
+      isMuted: false,
+      source: "microphone",
+    };
     const remote = {
       identity: `v2:${otherId}:${deviceId}:1`,
       audioTrackPublications: new Map([[publication.trackSid, publication]]),
@@ -1957,7 +2307,7 @@ describe("room participant audio mapping and tab ownership", () => {
     room.emit(
       "trackSubscribed",
       track,
-      { trackSid: "remote-track" },
+      { trackSid: "remote-track", source: "microphone" },
       { identity: `v2:${otherId}:${deviceId}:1` },
     );
     expect(FakeAudioContext.instances[0]?.gains[2]?.gain.value).toBe(0);

@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  preferSystemEchoCancellation,
+  readInputProcessing,
+} from "../src/voice/input-processing.js";
 import {
   captureChannels,
   captureConstraints,
@@ -10,6 +14,128 @@ import {
 } from "../src/voice/policy.js";
 
 describe("voice policy", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("limits shared tab playback independently of speaker boosts", () => {
+    const member = "00000000-0000-4000-8000-000000000001";
+    const settings = {
+      mode: "dialogue",
+      participantVolumes: { [member]: 350 },
+      masterVolume: 70,
+      microphoneGain: 100,
+      inputDeviceId: "",
+    } as const;
+    expect(
+      normalizeVoiceSettings({ ...settings, sharedVolumes: { guest: 30 } }),
+    ).not.toHaveProperty("sharedVolumes");
+    const result = normalizeVoiceSettings({
+      ...settings,
+      sharedVolumes: { [member]: 200, guest: 70 },
+    });
+    expect(result.sharedVolumes).toEqual({ [member]: 100 });
+    expect(result.participantVolumes).toEqual({ [member]: 350 });
+  });
+
+  it("requests isolation only for supported system capture, retaining the selected device on retry", () => {
+    const settings = {
+      mode: "system",
+      inputDeviceId: "usb",
+      noiseLevel: 4,
+    } as const;
+    const standard = {
+      deviceId: { exact: "usb" },
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    vi.stubGlobal("navigator", { mediaDevices: {} });
+    expect(captureConstraints(settings)).not.toHaveProperty("voiceIsolation");
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getSupportedConstraints: () => ({ voiceIsolation: true }),
+      },
+    });
+    expect(captureConstraints(settings)).toEqual({
+      ...standard,
+      channelCount: { ideal: 1 },
+      sampleRate: { ideal: 48000 },
+      voiceIsolation: { ideal: true },
+    });
+    expect(captureConstraints(settings, true)).toEqual(standard);
+    expect(
+      captureConstraints({ ...settings, mode: "dialogue" }),
+    ).not.toHaveProperty("voiceIsolation");
+    expect(
+      captureConstraints({ ...settings, mode: "original" }),
+    ).not.toHaveProperty("voiceIsolation");
+    expect(
+      normalizeVoiceSettings({
+        ...settings,
+        microphoneGain: 100,
+        masterVolume: 50,
+        participantVolumes: {},
+      }),
+    ).toMatchObject({
+      mode: "system",
+      noiseLevel: 1,
+    });
+    expect(voicePublishOptions("system", 1)).toEqual(
+      voicePublishOptions("dialogue", 1),
+    );
+  });
+
+  it("never infers enabled DSP from a request, a capability, or truthy vendor values", async () => {
+    const applyConstraints = vi.fn();
+    const raw = {
+      readyState: "live",
+      getSettings: () => ({
+        echoCancellation: "custom",
+        voiceIsolation: "true",
+        noiseSuppression: false,
+      }),
+      getCapabilities: () => ({
+        echoCancellation: [true, false],
+        voiceIsolation: [true],
+      }),
+      applyConstraints,
+    } as unknown as MediaStreamTrack;
+    await preferSystemEchoCancellation(raw, { echoCancellation: true });
+    expect(applyConstraints).not.toHaveBeenCalled();
+    expect(readInputProcessing(raw)).toEqual({
+      echoCancellation: null,
+      voiceIsolation: null,
+      noiseSuppression: false,
+      autoGainControl: null,
+    });
+  });
+
+  it("keeps the exact microphone and original AEC request if a named mode is rejected", async () => {
+    const applyConstraints = vi
+      .fn()
+      .mockRejectedValue(new Error("unsupported combination"));
+    const raw = {
+      readyState: "live",
+      getSettings: () => ({ echoCancellation: true, voiceIsolation: false }),
+      getCapabilities: () => ({ echoCancellation: [true, "all"] }),
+      applyConstraints,
+    } as unknown as MediaStreamTrack;
+    const constraints = captureConstraints({
+      mode: "system",
+      inputDeviceId: "mic",
+    });
+    await preferSystemEchoCancellation(raw, constraints);
+    expect(applyConstraints).toHaveBeenCalledExactlyOnceWith({
+      ...constraints,
+      echoCancellation: { exact: "all" },
+      deviceId: { exact: "mic" },
+    });
+    expect(constraints.echoCancellation).toBe(true);
+    expect(readInputProcessing(raw)).toMatchObject({
+      echoCancellation: true,
+      voiceIsolation: false,
+    });
+  });
+
   it("clamps finite gains and prevents NaN or negative output", () => {
     expect(volumeGain(500, 500)).toBe(5);
     expect(volumeGain(200, 200)).toBe(2);

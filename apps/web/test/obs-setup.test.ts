@@ -190,6 +190,102 @@ describe("credential-free OBS exports", () => {
   });
 });
 
+describe("OBS 33.0.3 opt-in HEVC hardware exports", () => {
+  const hevc = {
+    apple: [
+      "com.apple.videotoolbox.videoencoder.ave.hevc",
+      { profile: "main", bframes: false, spatial_aq_mode: 1 },
+    ],
+    nvidia: [
+      "obs_nvenc_hevc_tex",
+      {
+        profile: "main",
+        bf: 0,
+        preset: "p5",
+        tune: "ll",
+        multipass: "disabled",
+        lookahead: false,
+        adaptive_quantization: false,
+        device: -1,
+        opts: "",
+        bframe_ref_mode: 0,
+        split_encode: 0,
+      },
+    ],
+    intel: [
+      "obs_qsv11_hevc",
+      {
+        profile: "main",
+        bframes: 0,
+        target_usage: "TU4",
+        latency: "ultra-low",
+      },
+    ],
+    amd: [
+      "h265_texture_amf",
+      { preset: "balanced", pre_analysis: false, ffmpeg_opts: "" },
+    ],
+    vaapi: [
+      "hevc_ffmpeg_vaapi_tex",
+      { profile: 1, bf: 0, level: -99, ffmpeg_opts: "" },
+    ],
+  } as const;
+  for (const [id, code, avc] of hardware) {
+    const [encoderId, options] = hevc[id];
+    for (const [preset, , height, rate] of presets) {
+      it(
+        "changes only codec settings and name for " + id + " / " + preset,
+        () => {
+          const base = { hardware: id, preset, rate };
+          const selected: ObsChoice = { ...base, codec: "hevc" };
+          const reference = profileFiles(base, "123ABC");
+          expect(profileFiles({ ...base, codec: "h264" }, "123ABC")).toEqual(
+            reference,
+          );
+          const { name, files: output } = profileFiles(selected, "123ABC");
+          expect(name).toBe(
+            ["SimpleWatch", code, "H265", height + "p30", rate, "123ABC"].join(
+              "-",
+            ),
+          );
+          expect(output["service.json"]).toBe(reference.files["service.json"]);
+          const ini = output["basic.ini"];
+          expect(ini).toBe(
+            reference.files["basic.ini"]
+              .replace(reference.name, name)
+              .replace(avc, encoderId),
+          );
+          const settings = output["streamEncoder.json"];
+          expect(JSON.parse(settings)).toEqual({
+            rate_control: "CBR",
+            bitrate: rate,
+            keyint_sec: 1,
+            ...options,
+          });
+          const rows = setupSteps(selected).flatMap((s) => s.rows);
+          const video = rows.find((row) => row.key === "AdvOut.Encoder");
+          expect(video?.expected).toBe(encoderId);
+          expect(video?.value).toMatch(/HEVC/);
+          expect(compareProfile(selected, ini, settings).issues).toEqual([]);
+          expect(compareProfile(base, ini, settings).issues).toContainEqual(
+            expect.objectContaining({ label: "视频编码器", missing: false }),
+          );
+        },
+      );
+    }
+  }
+  it("persists only explicit HEVC opt-in without copying arbitrary settings", () => {
+    const restore = (codec: unknown) =>
+      savedChoice(
+        JSON.stringify({ ...choice, codec, token: "private" }),
+        "MacIntel",
+      );
+    expect(restore("hevc")).toEqual({ ...choice, codec: "hevc" });
+    for (const codec of [undefined, "h264", "AV1", "constructor", ["hevc"]])
+      expect(restore(codec)).toEqual(choice);
+  });
+});
+
 describe("OBS profile inspection", () => {
   it("accepts either file order, UTF-8 BOM and LF, up to 256 KiB per file", async () => {
     const ini = new File([basic.padEnd(256 * 1024, " ")], "basic.ini");

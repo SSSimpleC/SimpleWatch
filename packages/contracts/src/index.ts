@@ -263,6 +263,7 @@ export const roomSnapshotSchema = z.object({
       commandAck: z.boolean(),
       playbackStatus: z.boolean(),
       livePipeline: z.boolean().optional(),
+      liveReceiver: z.boolean().optional(),
     })
     .optional(),
   cause: z
@@ -346,9 +347,24 @@ const playbackReportSchema = z.strictObject({
   videoFrames: z.number().int().nonnegative().nullable().optional(),
   fps: z.number().min(0).max(1000).nullable().optional(),
 });
+// A bounded hint for the Host, never a codec list, browser fingerprint or SDP.
+const liveReceiverSchema = z.enum([
+  "hevc-listed",
+  "hevc-unlisted",
+  "unknown",
+  "hevc-decoding",
+  "hevc-failed",
+]);
 export const playbackStatusSchema = playbackReportSchema
-  .extend({ liveStats: livePlaybackStatsSchema.optional() })
-  .refine(({ mode, liveStats }) => mode === "live" || liveStats === undefined);
+  .extend({
+    liveStats: livePlaybackStatsSchema.optional(),
+    liveReceiver: liveReceiverSchema.optional(),
+  })
+  .refine(
+    ({ mode, liveStats, liveReceiver }) =>
+      mode === "live" ||
+      (liveStats === undefined && liveReceiver === undefined),
+  );
 export type PlaybackStatus = z.infer<typeof playbackStatusSchema>;
 
 export const playbackStatusSummarySchema = z.object({
@@ -362,11 +378,13 @@ export const playbackStatusSummarySchema = z.object({
           report: playbackReportSchema,
           liveStats: livePlaybackStats.refine(pairedFrameTiming).optional(),
           livePipeline: z.strictObject(livePipelineFields).optional(),
+          liveReceiver: liveReceiverSchema.optional(),
         })
         .refine(
-          ({ report, liveStats, livePipeline }) =>
-            (liveStats !== undefined && report.mode === "live") ||
-            (liveStats === undefined && livePipeline === undefined),
+          ({ report, liveStats, livePipeline, liveReceiver }) =>
+            (livePipeline === undefined || liveStats !== undefined) &&
+            (report.mode === "live" ||
+              (liveStats === undefined && liveReceiver === undefined)),
         ),
     )
     .max(SCREENING_CAPACITY),

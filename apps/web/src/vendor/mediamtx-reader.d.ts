@@ -8,8 +8,9 @@ declare global {
       pass: string;
       token: string;
       autoRetry?: boolean;
+      requireH265?: boolean;
       onTrack: (event: RTCTrackEvent) => void;
-      onError: (error: string) => void;
+      onError: (error: string, reason?: "hevc") => void;
     }) => {
       close(): void;
       getPeerConnection(): RTCPeerConnection | null;

@@ -3,7 +3,12 @@ import type { RoomSnapshot, RoomSignal } from "@simplewatch/contracts";
 import type { OnlineMember } from "../../use-online-members.js";
 import { Icon } from "../../components/Prism.js";
 import { followStripControl } from "../../components/strip-flyout.js";
-import { AudioLevelControl, VoiceAvatar } from "../../components/VoicePanel.js";
+import {
+  AudioLevelControl,
+  VoiceAvatar,
+  SharedLevel,
+  type ShareControls,
+} from "../../components/VoicePanel.js";
 import type { AudioPreferences } from "../../preferences.js";
 import type { VoiceDiagnostics, VoiceSessionState } from "../../voice/types.js";
 import { SeatIndicators, seatStatus } from "./SeatIndicators.js";
@@ -63,6 +68,7 @@ export function audiencePeople(
 }
 
 interface AudienceSeatsProps {
+  share?: ShareControls | undefined;
   signals?: ReadonlyMap<string, RoomSignal["quality"]>;
   members: readonly Member[];
   memberId: string | null;
@@ -84,6 +90,7 @@ interface AudienceSeatsProps {
 }
 
 export function AudienceSeats({
+  share,
   signals,
   members: screening,
   memberId,
@@ -301,6 +308,9 @@ export function AudienceSeats({
       >
         {seats.map(({ member, self, participant, status }) => {
           const locallyMuted = !self && volumeFor(member) === 0;
+          const sharing = self
+            ? voice.audioShare === "live"
+            : !!participant?.sharingAudio;
           const speaking =
             status.mic &&
             (self ? voice.inputLevel > 0.015 : Boolean(participant?.speaking));
@@ -313,6 +323,11 @@ export function AudienceSeats({
                 level={self ? voice.inputLevel : (participant?.level ?? 0)}
               />
               <SeatIndicators {...status} />
+              {sharing && (
+                <span aria-hidden="true" className="channel-note">
+                  <Icon name="tab-audio" size={12} />
+                </span>
+              )}
             </span>
           );
           return (
@@ -329,6 +344,7 @@ export function AudienceSeats({
                 member.role === "host" && "主持",
                 member.present ? (speaking ? "发言中" : "在线") : "离线",
                 status.detail,
+                sharing && "共享声音中",
                 locallyMuted && "我已将其静音",
                 !self && !managingSeats && `收听音量 ${volumeFor(member)}%`,
               ]
@@ -372,6 +388,7 @@ export function AudienceSeats({
                   {member.role === "host" ? "，主持" : ""}
                   {member.present ? (speaking ? "，发言中" : "") : "，离线"}，
                   {status.detail}
+                  {sharing ? "，共享声音中" : ""}
                   {locallyMuted ? "，我已将其静音" : ""}
                 </span>
               </strong>
@@ -405,6 +422,17 @@ export function AudienceSeats({
           }
           onChange={(value) => change(active, value)}
           onDismiss={dismiss}
+          sharedLevel={
+            active.accountId &&
+            share?.senders.some((p) => p.accountId === active.accountId) ? (
+              <SharedLevel
+                account={active.accountId}
+                controls={share}
+                name={active.nickname}
+                preferences={preferences}
+              />
+            ) : null
+          }
         />
       )}
     </>
@@ -452,6 +480,7 @@ export function AudienceSeats({
 }
 
 export function SeatMixer({
+  sharedLevel,
   member,
   self = false,
   detail,
@@ -460,6 +489,7 @@ export function SeatMixer({
   onChange,
   onDismiss,
 }: {
+  sharedLevel?: React.ReactNode;
   member: Member;
   self?: boolean;
   detail: string;
@@ -554,6 +584,7 @@ export function SeatMixer({
           onChange={onChange}
         />
       )}
+      {sharedLevel}
     </div>
   );
 }

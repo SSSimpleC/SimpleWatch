@@ -46,9 +46,15 @@ import {
 import { adminQueryKeys, hasHostControls } from "../admin-data.js";
 import { decideProgramTrack, replaceRetryTimer } from "../live-program.js";
 import { LiveStatsSampler, type LiveViewerStats } from "../live-stats.js";
+import {
+  hevcRetryNotice,
+  liveSignalChange,
+  reportCodec,
+} from "../live-video.js";
 import { LiveFreezeRecovery } from "../live-playback.js";
 import { ProgramOutput } from "../program-output.js";
 import { currentListeners, livePlaybackFields } from "../live-report.js";
+import { declaredHevc, receiverReport } from "../live-receiver.js";
 import { LiveFrameClock } from "../live-frame-clock.js";
 import { RoomCommandQueue } from "../room-command-queue.js";
 import {
@@ -86,7 +92,7 @@ import {
   requestShareCredential,
   type ScreeningBootstrap,
 } from "../voice-credentials.js";
-import { VoicePanel } from "../components/VoicePanel.js";
+import { VoicePanel, ShareStop } from "../components/VoicePanel.js";
 import { BackgroundCall } from "./room/BackgroundCall.js";
 import { StudioReturn } from "./room/StudioReturn.js";
 import { releaseStudioTransfer } from "./admin/studio-transfer.js";
@@ -152,7 +158,7 @@ const stalledNotice = "画面已停，自动恢复次数已用完。请点击「
 export function liveCloseCopy(source: LiveStatus["sourceType"]) {
   if (source === "tab")
     return {
-      confirm: "网页共享将停止，所有人离开放映室。语音通话继续。",
+      confirm: "网页直播将停止，所有人离开放映室。语音通话继续。",
       unconfirmed: "关房尚未确认。请在放映控制检查房间状态。",
     };
   const stopObs =
@@ -238,7 +244,7 @@ export function RoomPage() {
   const liveRecoveryRef = useRef(new LiveFreezeRecovery());
   const liveConnectingRef = useRef(false);
   const liveRetryBlockedRef = useRef<
-    "permission" | "budget" | "refresh" | null
+    "permission" | "budget" | "refresh" | "hevc" | null
   >(null);
   const liveRefreshAfter = useRef<number | null>(null);
   const liveHasFrameRef = useRef(false);
@@ -371,6 +377,10 @@ export function RoomPage() {
     snapshot.status === "active" &&
     snapshot.members.some((entry) => entry.id === memberId);
   const { voice, dock, embedded } = usePlayerChannel(joined && !away);
+  const shareReminder =
+    dock.panel.share && dock.panel.share.stage !== "idle"
+      ? "频道声音共享不会停止，请单独停止。"
+      : "";
   const voiceState = voice.state.connection;
   const routeWarning = sinkWarning[voice.state.sink ?? "default"];
   const interruptedAudio =
@@ -541,7 +551,10 @@ export function RoomPage() {
   });
   // Failed polling says nothing about the current WebRTC stream. Don't reuse
   // stale counters or tear down an already working player on this evidence.
-  const readerSourceType = useRef<LiveStatus["sourceType"]>(undefined);
+  const readerSignal = useRef<Pick<LiveStatus, "sourceType" | "videoCodec">>(
+    {},
+  );
+  const receiverHint = useRef<ReturnType<typeof declaredHevc> | null>(null);
   const liveReading = liveStatus.isError ? undefined : liveStatus.data;
   // A credential conflict invalidates the cached source, not the viewer's
   // permission. Only the first successful status refresh can reopen the gate.
@@ -1425,25 +1438,30 @@ export function RoomPage() {
     // key are unchanged. Never reuse a failed reader or a cached "online".
     liveRetryBlockedRef.current = null;
     liveRecoveryRef.current = new LiveFreezeRecovery();
-    readerSourceType.current = undefined;
+    readerSignal.current = {};
+    receiverHint.current = null;
     return () => closeLiveProgram();
   }, [roomId, liveRevision, isHost]);
 
   useEffect(() => {
     if (liveRevision === null || isHost) return;
-    const source = liveReading?.sourceType;
-    if (
-      source &&
-      readerSourceType.current &&
-      readerSourceType.current !== source
-    ) {
-      closeLiveProgram();
-      if (liveRetryBlockedRef.current !== "permission") {
-        liveRetryBlockedRef.current = null;
-        liveRecoveryRef.current = new LiveFreezeRecovery();
+    if (liveReading && liveState === "online" && sourceConfirmed) {
+      const { signal, replace } = liveSignalChange(
+        readerSignal.current,
+        liveReading,
+      );
+      readerSignal.current = signal;
+      if (replace) {
+        closeLiveProgram();
+        if (
+          liveRetryBlockedRef.current !== "permission" &&
+          liveRetryBlockedRef.current !== "refresh"
+        ) {
+          liveRetryBlockedRef.current = null;
+          liveRecoveryRef.current = new LiveFreezeRecovery();
+        }
       }
     }
-    if (source) readerSourceType.current = source;
     if (!programEnabled || liveState !== "online") {
       if (liveState === "offline") closeLiveProgram();
       return;
@@ -1455,7 +1473,9 @@ export function RoomPage() {
         setLiveNotice(
           liveRetryBlockedRef.current === "permission"
             ? "直播访问权限已失效，请返回门厅确认当前设备席位"
-            : "信号已恢复，请点击「观看直播」",
+            : liveRetryBlockedRef.current === "hevc"
+              ? hevcRetryNotice
+              : "信号已恢复，请点击「观看直播」",
         );
       }
       return;
@@ -1475,6 +1495,7 @@ export function RoomPage() {
     sourceConfirmed,
     liveState,
     liveReading?.sourceType,
+    liveReading?.videoCodec,
     programEnabled,
     snapshot?.mode,
   ]);
@@ -1908,6 +1929,18 @@ export function RoomPage() {
           )
         : { fps: null }),
     };
+    if (current.mode === "live" && current.capabilities.liveReceiver === true) {
+      receiverHint.current ??= declaredHevc();
+      payload.liveReceiver = receiverReport(
+        receiverHint.current,
+        payload,
+        latestLiveSource.current?.state === "online"
+          ? readerSignal.current.videoCodec
+          : undefined,
+        liveStatsRef.current?.videoCodec,
+        liveRetryBlockedRef.current === "hevc",
+      );
+    }
     if (payload.liveStats && !seesPageFrames()) {
       payload.fps = null;
       payload.liveStats.freezes = null;
@@ -2082,11 +2115,11 @@ export function RoomPage() {
       const accepted = await confirmAction({
         title: standby ? "退出直播，回到待机？" : "离开直播并切换影片？",
         message:
-          tab || sharing || live?.sourceType === "tab"
-            ? "网页共享会停止，语音通话继续。"
+          (tab || sharing || live?.sourceType === "tab"
+            ? "网页直播会停止，语音通话继续。"
             : live?.sourceType === "obs" || live?.state === "online"
               ? "服务器会断开本场推流，语音通话继续。"
-              : "继续会结束本场直播，服务器将断开推流。",
+              : "继续会结束本场直播，服务器将断开推流。") + shareReminder,
         confirm: standby ? "回到待机" : "切换影片",
       });
       if (!accepted) return;
@@ -2324,6 +2357,40 @@ export function RoomPage() {
     if (event !== "periodic") writeProgramDiagnostics(video, event);
   }
 
+  function stopHevcPlayback(generation: number) {
+    if (generation !== liveReaderGenerationRef.current) return;
+    closeLiveProgram();
+    if (viewerPausedRef.current || !programEnabledRef.current) return;
+    liveRetryBlockedRef.current = "hevc";
+    liveStateRef.current = "error";
+    setLiveProgramState("error");
+    setLiveNotice(hevcRetryNotice);
+    recordPlayerEvent("live-hevc-unavailable");
+  }
+
+  function confirmLegacyLivePlayback(video: HTMLVideoElement) {
+    if (
+      typeof video.requestVideoFrameCallback === "function" ||
+      video !== videoRef.current ||
+      !video.srcObject ||
+      video.srcObject !== liveStreamRef.current ||
+      viewerPausedRef.current ||
+      !programEnabledRef.current
+    )
+      return;
+    // play() can resolve for audio alone. Without frame callbacks require
+    // video data, but don't invent a presented frame count.
+    if (
+      readerSignal.current.videoCodec === "H265" &&
+      (video.paused || !video.videoWidth || video.readyState < 2)
+    )
+      return;
+    window.clearTimeout(firstFrameTimer.current);
+    liveStateRef.current = "playing";
+    setLiveNotice("");
+    setLiveProgramState("playing");
+  }
+
   function watchForLiveFrame(generation: number) {
     window.clearTimeout(firstFrameTimer.current);
     if (!watching()) return;
@@ -2336,6 +2403,10 @@ export function RoomPage() {
         latestSnapshotRef.current?.mode !== "live"
       )
         return;
+      if (readerSignal.current.videoCodec === "H265" && liveReaderRef.current) {
+        if (seesPageFrames()) stopHevcPlayback(generation);
+        return;
+      }
       scheduleLiveRetry("直播首帧等待超时，正在恢复连接");
     }, 12_000);
   }
@@ -2392,12 +2463,14 @@ export function RoomPage() {
       );
       await import("../vendor/mediamtx-reader.js");
       if (generation !== liveReaderGenerationRef.current) return;
+      const requireH265 = readerSignal.current.videoCodec === "H265";
       const reader = new window.MediaMTXWebRTCReader({
         url: credential.url,
         user: "",
         pass: "",
         token: credential.token,
         autoRetry: false,
+        requireH265,
         onTrack: (event) => {
           if (generation !== liveReaderGenerationRef.current) {
             event.track.stop();
@@ -2461,11 +2534,7 @@ export function RoomPage() {
                 video !== videoRef.current
               )
                 return;
-              if (typeof video.requestVideoFrameCallback !== "function") {
-                liveStateRef.current = "playing";
-                setLiveNotice("");
-                setLiveProgramState("playing");
-              }
+              confirmLegacyLivePlayback(video);
             })
             .catch((reason: unknown) => {
               if (
@@ -2473,6 +2542,14 @@ export function RoomPage() {
                 video !== videoRef.current
               )
                 return;
+              if (
+                requireH265 &&
+                reason instanceof Error &&
+                reason.name === "NotSupportedError"
+              ) {
+                stopHevcPlayback(generation);
+                return;
+              }
               liveStateRef.current = "error";
               setLiveProgramState("error");
               setLiveNotice(
@@ -2482,7 +2559,8 @@ export function RoomPage() {
               );
             });
         },
-        onError: () => {
+        onError: (_error, reason) => {
+          if (reason === "hevc") return stopHevcPlayback(generation);
           if (generation === liveReaderGenerationRef.current)
             scheduleLiveRetry("直播信号中断，正在恢复连接");
         },
@@ -2563,7 +2641,11 @@ export function RoomPage() {
     liveStateRef.current = "error";
     setLiveProgramState("error");
     setLiveNotice(
-      retry ? message : "直播自动恢复已达到上限，请检查信号后手动重新连接",
+      retry
+        ? message
+        : readerSignal.current.videoCodec === "H265"
+          ? hevcRetryNotice
+          : "直播自动恢复已达到上限，请检查信号后手动重新连接",
     );
     recordPlayerEvent(retry ? "live-recovery" : "live-recovery-stopped");
     if (!retry) return;
@@ -2655,7 +2737,17 @@ export function RoomPage() {
     if (sample.freezes !== null)
       pendingFreezesRef.current =
         (pendingFreezesRef.current ?? 0) + sample.freezes;
+    const codecChanged = liveStatsRef.current?.videoCodec !== sample.videoCodec;
     liveStatsRef.current = sample;
+    if (videoRef.current) {
+      if (codecChanged)
+        writeProgramDiagnostics(videoRef.current, "live-inbound-codec");
+      if (
+        liveStateRef.current === "connecting" &&
+        readerSignal.current.videoCodec === "H265"
+      )
+        confirmLegacyLivePlayback(videoRef.current);
+    }
     setLiveStats(sample);
     try {
       sessionStorage.setItem(
@@ -2861,19 +2953,32 @@ export function RoomPage() {
       ) {
         // Invoke play in this gesture even when a Reader already exists.
         const generation = liveReaderGenerationRef.current;
+        if (
+          liveStateRef.current === "error" &&
+          readerSignal.current.videoCodec === "H265"
+        ) {
+          liveStateRef.current = "connecting";
+          setLiveProgramState("connecting");
+          watchForLiveFrame(generation);
+        }
         try {
           await video.play();
-          if (
-            generation === liveReaderGenerationRef.current &&
-            typeof video.requestVideoFrameCallback !== "function"
-          ) {
-            liveStateRef.current = "playing";
-            setLiveNotice("");
-            setLiveProgramState("playing");
-          }
-        } catch {
           if (generation === liveReaderGenerationRef.current)
+            confirmLegacyLivePlayback(video);
+        } catch (reason) {
+          if (generation === liveReaderGenerationRef.current) {
+            if (
+              readerSignal.current.videoCodec === "H265" &&
+              reason instanceof Error &&
+              reason.name === "NotSupportedError"
+            ) {
+              stopHevcPlayback(generation);
+              return;
+            }
+            liveStateRef.current = "error";
+            setLiveProgramState("error");
             setError("请允许浏览器播放音视频，再点击「观看直播」");
+          }
         }
         return;
       }
@@ -3042,7 +3147,10 @@ export function RoomPage() {
           updatedAt: new Date().toISOString(),
           event,
           mode: current?.mode ?? "idle",
-          codec: media.data?.video.codec ?? null,
+          codec:
+            current?.mode === "live"
+              ? reportCodec(liveStatsRef.current?.videoCodec)
+              : (media.data?.video.codec ?? null),
           resolution:
             media.data?.video.width && media.data.video.height
               ? `${media.data.video.width}x${media.data.video.height}`
@@ -3108,7 +3216,11 @@ export function RoomPage() {
       program: {
         mode: latestSnapshotRef.current?.mode,
         codec: isLive
-          ? liveReading?.videoCodec?.toLowerCase()
+          ? reportCodec(
+              isHost
+                ? liveReading?.videoCodec
+                : liveStatsRef.current?.videoCodec,
+            )
           : media.data?.video.codec,
         averageBitrateMbps: isLive
           ? liveStatsRef.current?.bitrateMbps
@@ -3258,7 +3370,7 @@ export function RoomPage() {
     if (
       !(await confirmAction({
         title: "离开放映室？",
-        message: "本场不再自动加入，语音通话继续。",
+        message: "本场不再自动加入，语音通话继续。" + shareReminder,
         confirm: "离开放映室",
         danger: true,
       }))
@@ -3305,9 +3417,10 @@ export function RoomPage() {
     if (
       !(await confirmAction({
         title: "关闭放映室？",
-        message: isLive
-          ? liveCloseCopy(latestLiveSource.current?.sourceType).confirm
-          : "所有人将离开放映室，语音通话继续。",
+        message:
+          (isLive
+            ? liveCloseCopy(latestLiveSource.current?.sourceType).confirm
+            : "所有人将离开放映室，语音通话继续。") + shareReminder,
         confirm: "关闭放映室",
         danger: true,
       }))
@@ -3748,9 +3861,15 @@ export function RoomPage() {
         data-host={isHost}
         data-picking={picking && isHost}
       >
+        {embedded && !away && immersive && (
+          <ShareStop controls={dock.panel.share} />
+        )}
         <header className="room-header">
           <span className="room-brand">
             <Brand />
+            {embedded && !away && !immersive && (
+              <ShareStop controls={dock.panel.share} />
+            )}
           </span>
           <span
             className="room-signal"
@@ -3913,6 +4032,13 @@ export function RoomPage() {
                       controls={false}
                       playsInline
                       aria-label="直播画面"
+                      onLoadedData={(event) => {
+                        if (
+                          readerSignal.current.videoCodec === "H265" &&
+                          liveStateRef.current === "connecting"
+                        )
+                          confirmLegacyLivePlayback(event.currentTarget);
+                      }}
                       onPause={(event) => updateLivePause(event.currentTarget)}
                       onPlaying={(event) =>
                         updateLivePause(event.currentTarget)
@@ -3943,7 +4069,10 @@ export function RoomPage() {
                                         : !programEnabled
                                           ? "直播已开始"
                                           : liveProgramState === "error"
-                                            ? "直播连接中断"
+                                            ? liveRetryBlockedRef.current ===
+                                              "hevc"
+                                              ? "H.265 未能播放 · 请主持人切回 H.264"
+                                              : "直播连接中断"
                                             : "正在连接直播"}
                           </span>
                         </div>
@@ -4399,16 +4528,26 @@ export function RoomPage() {
               </div>
             )}
             {!picking && returnFilm}
-            {isHost && isLive && liveState === "online" && (
-              <AudienceMonitor
-                listeners={currentListeners(
-                  playbackReports,
-                  snapshot?.revision,
-                  memberId,
-                  serverClockRef.current.serverNowMs(),
-                )}
-              />
-            )}
+            {isHost &&
+              isLive &&
+              (liveState === "online" ||
+                (liveState === "offline" && !liveIssue)) && (
+                <AudienceMonitor
+                  preview={liveState === "offline"}
+                  hevc={liveReading?.videoCodec === "H265"}
+                  onlineViewers={
+                    snapshot?.members
+                      .filter((m) => m.online && m.role === "member")
+                      .map((m) => m.id) ?? []
+                  }
+                  listeners={currentListeners(
+                    playbackReports,
+                    snapshot?.revision,
+                    memberId,
+                    serverClockRef.current.serverNowMs(),
+                  )}
+                />
+              )}
             {isHost && isLive && (
               <LiveSources
                 away={away}
@@ -4451,6 +4590,7 @@ export function RoomPage() {
           >
             <AudienceSeats
               signals={signals}
+              share={dock.panel.share}
               key={`${roomId}:${memberId}`}
               members={snapshot?.members ?? []}
               memberId={memberId}
@@ -4665,6 +4805,16 @@ export function RoomPage() {
                 {isLive && !isHost && (
                   <>
                     <dl className="room-readings">
+                      <div>
+                        <dt>实收编码</dt>
+                        <dd>
+                          {liveStats?.videoCodec === "H265"
+                            ? "H.265"
+                            : liveStats?.videoCodec === "H264"
+                              ? "H.264"
+                              : "—"}
+                        </dd>
+                      </div>
                       <div>
                         <dt>节目音频</dt>
                         <dd>{liveStats?.audioKbps?.toFixed(0) ?? "—"} kbps</dd>

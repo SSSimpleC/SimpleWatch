@@ -324,7 +324,11 @@ describe("bounded host-only playback observations", () => {
     viewer.on("message", (data) => messages.push(decode(data)));
     const report = { ...status(), mode: "live", fps: 0 };
     const first = next(host, "playback.status.summary");
-    send(viewer, "playback.status", { ...report, liveStats });
+    send(viewer, "playback.status", {
+      ...report,
+      liveStats,
+      liveReceiver: "hevc-decoding",
+    });
     const raw = (await first).payload;
     // Check wire data too: parsing must not be the step stripping extra keys.
     expect(raw).toEqual({
@@ -335,6 +339,7 @@ describe("bounded host-only playback observations", () => {
           receivedAtMs: currentNow,
           report,
           liveStats,
+          liveReceiver: "hevc-decoding",
         },
       ],
       serverNowMs: currentNow,
@@ -485,6 +490,9 @@ describe("bounded host-only playback observations", () => {
     const live = { ...status(), mode: "live" };
     const invalid = [
       { ...status(), liveStats },
+      { ...status(), liveReceiver: "hevc-listed" },
+      { ...live, liveReceiver: "other" },
+      { ...live, liveReceiver: { codecs: [] } },
       ...[
         { nickname: "Spoof" },
         { path: "stream" },

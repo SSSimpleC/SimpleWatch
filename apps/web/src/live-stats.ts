@@ -1,6 +1,8 @@
 export type LiveHealth = "good" | "degraded" | "poor" | "unknown";
 
 export interface LiveViewerStats {
+  /** Incoming RTP codec, not the publisher setting or the SDP capabilities. */
+  readonly videoCodec?: "H264" | "H265" | null;
   readonly bitrateMbps: number | null;
   /** Audio RTP payload delivered to this browser, not the OBS encoder setting. */
   readonly audioKbps: number | null;
@@ -129,6 +131,16 @@ export class LiveStatsSampler {
       return null;
     }
     const video = videos[0]!;
+    const codec =
+      typeof video.codecId === "string"
+        ? (report.get(video.codecId) as ReportEntry | undefined)
+        : undefined;
+    const mime =
+      codec?.type === "codec" && typeof codec.mimeType === "string"
+        ? codec.mimeType.toLowerCase()
+        : null;
+    const videoCodec =
+      mime === "video/h265" ? "H265" : mime === "video/h264" ? "H264" : null;
     const sample: Sample = {
       id: `${video.id}:${typeof video.ssrc === "number" || typeof video.ssrc === "string" ? video.ssrc : ""}`,
       atMs: finite(video.timestamp) ?? context.atMs,
@@ -215,6 +227,7 @@ export class LiveStatsSampler {
         ? (bufferDelay / emitted) * 1000
         : null;
     return {
+      videoCodec,
       bitrateMbps: bytes === null ? null : (bytes * 8) / elapsed / 1_000_000,
       audioKbps: audioBytes === null ? null : (audioBytes * 8) / audioElapsedMs,
       freezes,

@@ -7,6 +7,7 @@ import { useVoiceChannel } from "../VoiceChannel.js";
 import { confirmAction } from "../components/ConfirmAction.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { LocalVoiceCheck } from "../components/LocalVoiceCheck.js";
+import { SystemInput } from "../components/InputProcessing.js";
 import {
   AudioLevelControl,
   ProgramDucking,
@@ -427,17 +428,28 @@ export function SettingsPage() {
                 setPreferences((current) => ({ ...current, mode }))
               }
             />
-            <NoiseDial
-              preferences={preferences}
-              state={voice.state.noiseState}
-              onChange={(noiseLevel) =>
-                setPreferences((current) => ({
-                  ...current,
-                  noiseLevel,
-                  mode: noiseLevel > 0 ? "dialogue" : current.mode,
-                }))
-              }
-            />
+            {preferences.mode === "system" ? (
+              <SystemInput
+                processing={
+                  voice.state.microphone === "armed" ||
+                  voice.state.microphone === "transmitting"
+                    ? voice.state.inputProcessing
+                    : null
+                }
+              />
+            ) : (
+              <NoiseDial
+                preferences={preferences}
+                state={voice.state.noiseState}
+                onChange={(noiseLevel) =>
+                  setPreferences((current) => ({
+                    ...current,
+                    noiseLevel,
+                    mode: noiseLevel > 0 ? "dialogue" : current.mode,
+                  }))
+                }
+              />
+            )}
             <LocalVoiceCheck
               accountId={account.id}
               preferences={preferences}

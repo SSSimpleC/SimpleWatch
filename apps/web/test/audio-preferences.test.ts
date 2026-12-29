@@ -18,6 +18,7 @@ import {
   voiceMixSettings,
   withMicrophoneGain,
   withParticipantVolume,
+  withSharedVolume,
   type AudioPreferences,
 } from "../src/preferences.js";
 
@@ -348,6 +349,69 @@ describe("microphone entry intent", () => {
 });
 
 describe("account-scoped audio preferences", () => {
+  it("reads prior records without a tab mix and remembers only account-scoped shares", () => {
+    const key = audioPreferencesKey(owner)!;
+    const prior = withParticipantVolume(
+      createDefaultAudioPreferences(),
+      member,
+      340,
+    );
+    delete prior.sharedVolumes;
+    localStorage.setItem(key, stored(prior));
+    const prefs = loadPreferences(owner);
+    expect(prefs.sharedVolumes).toEqual({});
+    expect(voiceMixSettings(prefs, {}, "")).not.toHaveProperty("sharedVolumes");
+    expect(withSharedVolume(prefs, "guest", 50)).toBe(prefs);
+    expect(withSharedVolume(prefs, member, NaN)).toBe(prefs);
+    savePreferences(
+      withSharedVolume(withSharedVolume(prefs, member, -1), otherOwner, 460),
+      owner,
+    );
+    window.dispatchEvent(
+      Object.assign(new Event("storage"), {
+        key,
+        newValue: localStorage.getItem(key),
+      }),
+    );
+    const saved = loadPreferences(owner);
+    expect(voiceMixSettings(saved, {}, "")).toMatchObject({
+      participantVolumes: { [member]: 340 },
+      sharedVolumes: { [member]: 0, [otherOwner]: 100 },
+    });
+    expect(loadPreferences(otherOwner).sharedVolumes).toEqual({});
+    savePreferences({ ...saved, sharedVolumes: { guest: 51 } }, owner);
+    expect(loadPreferences(owner)).toBe(saved);
+    expect(localStorage.getItem(key)).not.toContain("guest");
+  });
+
+  it("persists system mode without granting entry capture or losing the dialogue level", () => {
+    savePreferences(
+      { ...createDefaultAudioPreferences(), mode: "system", noiseLevel: 4 },
+      owner,
+    );
+    window.dispatchEvent(
+      Object.assign(new Event("storage"), {
+        key: audioPreferencesKey(owner),
+        newValue: "refresh",
+      }),
+    );
+    const saved = loadPreferences(owner);
+    expect(saved).toMatchObject({
+      mode: "system",
+      noiseLevel: 4,
+      microphoneOnEntry: false,
+    });
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    expect(voiceMixSettings(saved, {}, "")).toMatchObject({
+      mode: "system",
+      noiseLevel: 1,
+    });
+    expect(
+      voiceMixSettings({ ...saved, mode: "dialogue" }, {}, ""),
+    ).toMatchObject({ noiseLevel: 4 });
+    expect(loadPreferences(otherOwner).mode).toBe("dialogue");
+  });
+
   it("does not expand a prior screening opt-in into background capture at sign-in", () => {
     const key = audioPreferencesKey(owner)!;
     const previous = {

@@ -259,6 +259,10 @@ export class FakeRoom {
 }
 
 export const fakeRoomEvents = {
+  LocalTrackPublished: "localTrackPublished",
+  LocalTrackUnpublished: "localTrackUnpublished",
+  TrackPublished: "trackPublished",
+  TrackUnpublished: "trackUnpublished",
   TrackSubscribed: "trackSubscribed",
   TrackUnsubscribed: "trackUnsubscribed",
   ParticipantConnected: "participantConnected",

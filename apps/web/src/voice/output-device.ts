@@ -76,6 +76,11 @@ export class VoiceOutputDevice {
     );
   }
 
+  /** Empty string means the default route; null means no confirmed route. */
+  get confirmedSinkId(): string | null {
+    return this.audible ? this.requested : null;
+  }
+
   private update(state: VoiceSinkState): void {
     this.state = state;
     this.publish(state);

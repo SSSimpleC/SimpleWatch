@@ -3979,6 +3979,8 @@ paths:
                         type: boolean
                       livePipeline:
                         type: boolean
+                      liveReceiver:
+                        type: boolean
                     required:
                       - commandAck
                       - playbackStatus
@@ -4164,6 +4166,8 @@ paths:
                           playbackStatus:
                             type: boolean
                           livePipeline:
+                            type: boolean
+                          liveReceiver:
                             type: boolean
                         required:
                           - commandAck

@@ -1,7 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Prism.js";
 import { IsolationGuide } from "./LiveSources.js";
-import { obsHardware, type ObsHardwareId } from "../../obs-hardware.js";
+import {
+  obsEncoder,
+  obsHardware,
+  type ObsHardwareId,
+} from "../../obs-hardware.js";
 import {
   obsChoiceKey,
   obsPresets,
@@ -46,7 +50,9 @@ export function ObsSetup(props: SetupProps) {
   const [download, setDownload] = useState("");
   const [failure, fail] = useState(false);
   const body = useRef<HTMLDivElement>(null);
-  const hw = obsHardware[choice.hardware];
+  const codec = choice.codec ?? "h264";
+  const codecLabel = codec === "hevc" ? "H.265" : "H.264";
+  const hw = obsEncoder(choice.hardware, codec);
   const preset = obsPresets[choice.preset];
   const rateOK = validRate(Number(rateText)) && /^[0-9]+$/.test(rateText);
   const steps = setupSteps(choice);
@@ -122,7 +128,8 @@ export function ObsSetup(props: SetupProps) {
               disabled={!rateOK}
             >
               <span>
-                {hw.short} · {preset.height}p30 · {choice.rate / 1000} Mbps
+                {hw.short} · {codecLabel} · {preset.height}p30 ·{" "}
+                {choice.rate / 1000} Mbps
               </span>
               <span>
                 {editing ? "收起" : "更改"}{" "}
@@ -135,6 +142,30 @@ export function ObsSetup(props: SetupProps) {
             id="obs-main"
             hidden={page !== 0 && !editing && rateOK}
           >
+            <div
+              className="obs-codecs"
+              role="group"
+              aria-label="OBS 视频编码格式"
+            >
+              {(["h264", "hevc"] as const).map((id) => (
+                <button
+                  type="button"
+                  key={id}
+                  aria-pressed={codec === id}
+                  onClick={() => change({ ...choice, codec: id })}
+                >
+                  <strong>{id === "hevc" ? "H.265" : "H.264"}</strong>{" "}
+                  {id === "hevc" ? "试用" : "通用（默认）"}
+                </button>
+              ))}
+            </div>
+            {codec === "hevc" && (
+              <p className="obs-hevc" aria-live="polite">
+                同码率下可能保留更多细节，仍为 30 fps。每位观众的浏览器都要支持
+                WebRTC 接收 H.265，服务器不转码。有人看不到画面时，请停播，改用
+                H.264 重新推流。
+              </p>
+            )}
             <div className="obs-hardware">
               <label>
                 硬件编码器
@@ -217,7 +248,9 @@ export function ObsSetup(props: SetupProps) {
                 <strong>
                   {preset.width} × {preset.height} · 30 fps
                 </strong>
-                <span>H.264 · CBR {choice.rate} Kbps</span>
+                <span>
+                  {codecLabel} · CBR {choice.rate} Kbps
+                </span>
                 <span>Opus 立体声 · 192 Kbps</span>
               </p>
             )}
@@ -294,8 +327,9 @@ export function ObsSetup(props: SetupProps) {
                 <li>
                   <strong>检查画面与节目声</strong>
                   <span>
-                    到「设置 → 输出 → 直播」确认视频编码器为 {hw.name}
-                    。配置不包含场景；检查画面已适配画布，音轨 1
+                    到「设置 → 输出 → 直播」确认视频编码器为 {hw.name}。
+                    {codec === "hevc" && "没有此选项时请改用 H.264 配置。"}
+                    配置不包含场景；检查画面已适配画布，音轨 1
                     仅收节目声，不收通话。点「应用」和「确定」，再点「开始直播」。
                   </span>
                 </li>
@@ -389,7 +423,9 @@ export function ObsSetup(props: SetupProps) {
             </section>
           ) : (
             <CheckProfile
-              key={choice.hardware + choice.preset + String(choice.rate)}
+              key={
+                choice.hardware + codec + choice.preset + String(choice.rate)
+              }
               choice={choice}
               steps={steps}
               jump={(i) => {
@@ -543,7 +579,9 @@ function CheckProfile({
             </strong>
           </p>
           {choice.hardware === "vaapi" && (
-            <p className="obs-hint">{obsHardware.vaapi.notice}</p>
+            <p className="obs-hint">
+              {obsEncoder(choice.hardware, choice.codec).notice}
+            </p>
           )}
           {steps.map((s, i) => {
             const list = report.issues.filter((item) => item.step === i);

@@ -182,7 +182,11 @@ export class TransportService {
       canSubscribe: true,
       canPublish: true,
       canPublishData: false,
-      canPublishSources: [TrackSource.MICROPHONE],
+      // The same voice channel for every account. Video and data remain off.
+      canPublishSources: [
+        TrackSource.MICROPHONE,
+        TrackSource.SCREEN_SHARE_AUDIO,
+      ],
     });
     return {
       purpose: "voice" as const,
@@ -532,7 +536,7 @@ export class TransportService {
         // contract as WHEP before retiring a working or connecting tab.
         if (
           item &&
-          !playableTracks(tracks) &&
+          !playableTracks(tracks, true) &&
           (candidate || (admission && admission.until > this.now()))
         ) {
           this.liveMetricSamples.delete(obs);
@@ -590,7 +594,7 @@ export class TransportService {
           checkedAt,
         };
       }
-      if (!playableTracks(tracks)) {
+      if (!playableTracks(tracks, path === obs)) {
         this.liveMetricSamples.delete(path);
         return {
           state: "offline",
@@ -1111,11 +1115,14 @@ interface LivePath {
 
 type LiveStatus = z.infer<typeof liveStatusSchema>;
 
-function playableTracks(tracks: ReturnType<typeof liveTracks>): boolean {
+function playableTracks(
+  tracks: ReturnType<typeof liveTracks>,
+  obs: boolean,
+): boolean {
   // An explicit mono feed cannot be repaired by the receive SDP. Keep
   // legacy publishers without channel metadata distinct from known mono.
   return (
-    tracks.videoCodec === "H264" &&
+    (tracks.videoCodec === "H264" || (obs && tracks.videoCodec === "H265")) &&
     tracks.audioCodec === "Opus" &&
     tracks.videoTrackCount === 1 &&
     tracks.audioTrackCount === 1 &&

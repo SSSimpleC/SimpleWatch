@@ -14,7 +14,7 @@ import type { VoicePanelProps } from "./components/VoicePanel.js";
 import { useOnlineMembers } from "./use-online-members.js";
 import { useAudioPreferences } from "./use-audio-preferences.js";
 import { useAccountVoice } from "./use-room-voice.js";
-import { withParticipantVolume } from "./preferences.js";
+import { withParticipantVolume, withSharedVolume } from "./preferences.js";
 import { enumerateVoiceDevices } from "./voice/policy.js";
 import { useSession } from "./store.js";
 
@@ -86,6 +86,33 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
     connection: voiceState === "closed" ? "idle" : voiceState,
     output: voice.state.output,
     noiseState: voice.state.noiseState ?? "off",
+    inputProcessing: voice.state.inputProcessing ?? null,
+    share: {
+      stage: voice.state.audioShare ?? "idle",
+      source: voice.state.audioShareSource ?? null,
+      level: voice.state.shareLevel ?? 0,
+      hasSignal: voice.state.shareHasSignal ?? false,
+      error: voice.state.audioShareError ?? null,
+      start: voice.startAudioShare,
+      confirm: voice.confirmAudioShare,
+      cancelPending: voice.cancelPendingShare,
+      stop: voice.stopAudioShare,
+      senders: voice.state.participants.filter(
+        (p) => p.connected && p.sharingAudio && p.accountId,
+      ),
+      adjust(id, volume) {
+        if (
+          !accountId ||
+          useSession.getState().account?.id !== accountId ||
+          id === accountId ||
+          !voice.state.participants.some(
+            (p) => p.sharingAudio && p.accountId === id,
+          )
+        )
+          return;
+        setPreferences((current) => withSharedVolume(current, id, volume));
+      },
+    },
     onApplyNoise: voice.applyNoiseNow,
     microphone: voice.state.microphone,
     microphoneIssue: voice.state.microphoneIssue ?? null,
@@ -107,11 +134,11 @@ export function VoiceChannelProvider({ children }: { children: ReactNode }) {
       ? [
           { label: "编码目标", value: "Opus 96 kbps" },
           {
-            label: "实际发送",
+            label: "麦克风发送",
             value: `${voice.diagnostics.sendBitrateKbps?.toFixed(1) ?? "—"} kbps`,
           },
           {
-            label: "实际接收",
+            label: "人声接收",
             value: `${voice.diagnostics.receiveBitrateKbps?.toFixed(1) ?? "—"} kbps`,
           },
           {

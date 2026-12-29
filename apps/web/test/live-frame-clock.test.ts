@@ -205,7 +205,14 @@ describe("presented program frames", () => {
     expect(sourceIssue({ ...track, audioChannelCount: 2 })).toBe("");
     expect(sourceIssue(track)).toBe("");
     expect(sourceIssue(undefined)).toBe("");
-    expect(sourceIssue({ ...track, videoCodec: "H265" })).toContain("H.264");
+    expect(sourceIssue({ ...track, videoCodec: "H265" })).toBe("");
+    expect(
+      sourceIssue({ ...track, sourceType: "obs", videoCodec: "H265" }),
+    ).toBe("");
+    expect(
+      sourceIssue({ ...track, sourceType: "tab", videoCodec: "H265" }),
+    ).toContain("H.264");
+    expect(sourceIssue({ ...track, videoCodec: "VP9" })).toContain("H.264");
     expect(sourceIssue({ ...track, hasAudio: false })).toContain("缺少音轨");
     const silent = {
       ...track,

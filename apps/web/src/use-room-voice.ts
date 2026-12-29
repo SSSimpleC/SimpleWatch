@@ -33,6 +33,7 @@ import {
   type VoiceDiagnostics,
   type VoiceMember,
   type VoiceSessionState,
+  type ShareSource,
 } from "./voice/types.js";
 
 interface VoiceMix {
@@ -695,6 +696,32 @@ export function useAccountVoice(
       void session.current?.enableAudio();
     },
     toggleMicrophone,
+    startAudioShare: (source: ShareSource) => {
+      const { accountId, enabled } = latest.current;
+      if (
+        !enabled ||
+        !accountId ||
+        useSession.getState().account?.id !== accountId ||
+        useSession.getState().signedOut ||
+        released
+      )
+        return;
+      void session.current?.startAudioShare(source);
+    },
+    confirmAudioShare: () => {
+      const { accountId, enabled } = latest.current;
+      if (
+        !enabled ||
+        !accountId ||
+        useSession.getState().account?.id !== accountId ||
+        useSession.getState().signedOut ||
+        released
+      )
+        return;
+      session.current?.confirmAudioShare();
+    },
+    cancelPendingShare: () => session.current?.cancelPendingShare(),
+    stopAudioShare: () => session.current?.stopAudioShare(),
     applyNoiseNow: () => {
       const { accountId, enabled } = latest.current;
       if (

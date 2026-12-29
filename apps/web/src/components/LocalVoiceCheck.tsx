@@ -5,6 +5,7 @@ import { SESSION_RELEASE_EVENT } from "../session-lifecycle.js";
 import { useSession } from "../store.js";
 import { LocalMicCheck, type MicCheckState } from "../voice/local-check.js";
 import { confirmAction } from "./ConfirmAction.js";
+import { InputReport } from "./InputProcessing.js";
 import { Icon } from "./Prism.js";
 import { AudioMeter } from "./VoicePanel.js";
 
@@ -23,7 +24,7 @@ export function LocalVoiceCheck({
     const accepted = await confirmAction({
       title: "退出语音频道？",
       message:
-        "退出后，点「麦克风试音」才会开始录制。节目、上传和共享会继续。再加入频道时会停止试音并清除录音。",
+        "退出会停止你在频道里的声音共享，不影响节目和上传。点「麦克风试音」才会录制。再加入频道时会停止试音并清除录音。",
       confirm: "退出频道",
     });
     if (
@@ -162,8 +163,13 @@ function Recorder({ accountId, preferences }: CheckProps) {
           </>
         )}
       </div>
+      {(preview.step === "playing" || preview.step === "saved") && (
+        <InputReport processing={preview.inputProcessing} sample />
+      )}
       {(preview.step === "playing" || preview.step === "saved") &&
-        preview.fallback && <small role="status">此段使用了系统降噪</small>}
+        preview.fallback && (
+          <small role="status">本段试音未使用网页增强降噪。</small>
+        )}
       {(preview.step === "playing" || preview.step === "saved") &&
         preview.anonymous && (
           <small role="status">未识别输入设备 · 本次增益 100%</small>

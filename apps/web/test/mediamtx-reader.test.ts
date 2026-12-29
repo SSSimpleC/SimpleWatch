@@ -8,6 +8,7 @@ type ReaderConstructor = new (options: {
   url: string;
   token: string;
   autoRetry: boolean;
+  requireH265: boolean;
   onTrack: (event: unknown) => void;
   onError: (error: string) => void;
 }) => Reader;
@@ -56,6 +57,7 @@ function harness(
   postResponse?: Promise<Response>,
   deleteFails = false,
   localSdp = offer,
+  requireH265 = false,
 ) {
   const peers: FakePeer[] = [];
   class Peer extends FakePeer {
@@ -109,6 +111,7 @@ function harness(
     url: "https://watch.example.test/program/test/whep",
     token: "temporary-token",
     autoRetry: false,
+    requireH265,
     onTrack,
     onError,
   });
@@ -116,6 +119,75 @@ function harness(
 }
 
 describe("MediaMTX reader single recovery owner", () => {
+  const both = offer
+    .replace("SAVPF 96", "SAVPF 96 35")
+    .replace("m=audio", "a=rtpmap:35 H265/90000\r\na=recvonly\r\nm=audio");
+  const hevc = both
+    .replace("SAVPF 96 35", "SAVPF 35")
+    .replace("a=recvonly", "a=sendonly");
+  const answer = (body: string) =>
+    Promise.resolve(
+      new Response(body, {
+        status: 201,
+        headers: { Location: "/session/hevc" },
+      }),
+    );
+  it("allows a real HEVC offer even without a receiver capabilities API", async () => {
+    const t = harness(answer(hevc), false, both, true);
+    await vi.waitFor(() =>
+      expect(t.peers[0]?.setRemoteDescription).toHaveBeenCalledOnce(),
+    );
+    expect(t.onError).not.toHaveBeenCalled();
+    t.reader.close();
+  });
+  it.each([
+    offer,
+    both.replace("a=recvonly", "a=sendonly"),
+    both.replace("SAVPF 96 35", "SAVPF 96"),
+    both.replace("a=recvonly", "a=inactive"),
+    both.replace("m=video 9", "m=video 0"),
+    offer.replace("opus/48000/2", "H265/90000"),
+  ])("does not post an unusable offer for HEVC %#", async (local) => {
+    const t = harness(undefined, false, local, true);
+    await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc");
+    expect(t.fetch.mock.calls.map(([, init]) => init.method)).toEqual([
+      "OPTIONS",
+    ]);
+    expect(t.peers[0]?.close).toHaveBeenCalledOnce();
+    expect(t.schedule).not.toHaveBeenCalled();
+    t.reader.close();
+  });
+  it.each([
+    offer,
+    hevc.replace("m=video 9", "m=video 0"),
+    hevc.replace("a=sendonly", "a=recvonly"),
+    hevc.slice(hevc.indexOf("m=audio")),
+  ])("closes the session on an incompatible HEVC answer %#", async (remote) => {
+    const t = harness(answer(remote), false, both, true);
+    await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc");
+    expect(t.peers[0]?.setRemoteDescription).not.toHaveBeenCalled();
+    t.reader.close();
+    expect(t.fetch.mock.calls.map(([, init]) => init.method)).toEqual([
+      "OPTIONS",
+      "POST",
+      "DELETE",
+    ]);
+  });
+  it("does not label a permission error as incompatible HEVC", async () => {
+    const t = harness(
+      Promise.resolve(new Response(null, { status: 403 })),
+      false,
+      both,
+      true,
+    );
+    await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+    expect(t.onError.mock.calls[0]?.[0]).toContain("403");
+    expect(t.onError.mock.calls[0]?.[1]).toBeUndefined();
+    t.reader.close();
+  });
+
   it.each([
     "",
     "sprop-stereo=1;useinbandfec=1",

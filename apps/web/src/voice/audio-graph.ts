@@ -82,6 +82,7 @@ interface RemotePath {
   gain: GainNode;
   analyser: AnalyserNode;
   playback: HTMLAudioElement;
+  switchingSink: boolean;
   active: boolean;
   playbackBlocked: boolean;
   playbackAttempt: number;
@@ -115,6 +116,9 @@ export class VoiceAudioGraph {
     this.outputAnalyser = makeAnalyser(context);
     this.outputDevice = new VoiceOutputDevice(context, (state) => {
       this.syncOutputGate();
+      if (state === "selected" || state === "default") {
+        for (const path of this.paths.values()) void this.syncBridgeSink(path);
+      }
       onOutputDeviceState?.(state);
     });
     this.setMasterVolume(masterVolume, true);
@@ -164,12 +168,41 @@ export class VoiceAudioGraph {
       gain,
       analyser,
       playback,
+      switchingSink: false,
       active: true,
       playbackBlocked: false,
       playbackAttempt: 0,
     };
     this.paths.set(key, path);
+    void this.syncBridgeSink(path);
     void this.playBridge(path).catch(() => undefined);
+  }
+
+  // Chromium may use the element's route for echo cancellation even with
+  // Web Audio output (crbug.com/40252911). Never wait on a silent bridge
+  // before opening the real output gate or resuming in a user gesture.
+  private async syncBridgeSink(path: RemotePath): Promise<void> {
+    const target = this.outputDevice.confirmedSinkId;
+    if (!path.active || path.switchingSink || target === null) return;
+    const { playback } = path;
+    try {
+      if (
+        typeof playback.setSinkId !== "function" ||
+        playback.sinkId === target
+      )
+        return;
+      path.switchingSink = true;
+      await playback.setSinkId(target);
+    } catch {
+      // Element routing can be denied independently of the AudioContext.
+      // Keep the bridge muted; do not change the user's audible route.
+    } finally {
+      path.switchingSink = false;
+    }
+    // Native switches cannot be cancelled. Collapse overlapping changes to
+    // the latest confirmed route, including an explicit return to default.
+    if (target !== this.outputDevice.confirmedSinkId)
+      void this.syncBridgeSink(path);
   }
 
   /** Retry silent playout in the same user gesture as the shared context resume. */

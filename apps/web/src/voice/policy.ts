@@ -1,14 +1,12 @@
 import type { TrackPublishOptions } from "livekit-client";
 import type { VoiceMember, VoiceMode, VoiceSettings } from "./types.js";
-import { isNoiseLevel, type NoiseLevel } from "./types.js";
-import { isRememberableMicrophoneDevice } from "../preferences.js";
+import { noiseLevelFor, supportsVoiceIsolation } from "./input-processing.js";
+import {
+  isRememberableMicrophoneDevice,
+  sharedVolumeSettings,
+} from "../preferences.js";
 
-export function noiseLevelFor(
-  settings: Pick<VoiceSettings, "mode" | "noiseLevel">,
-): NoiseLevel {
-  if (settings.mode === "original") return 0;
-  return isNoiseLevel(settings.noiseLevel) ? settings.noiseLevel : 2;
-}
+export { noiseLevelFor };
 
 export function volumeGain(
   value: number,
@@ -29,12 +27,16 @@ export function normalizeVoiceSettings(settings: VoiceSettings): VoiceSettings {
   return {
     masterVolume: volumeGain(settings.masterVolume, 100, 50) * 100,
     participantVolumes,
+    ...sharedVolumeSettings(settings.sharedVolumes),
     microphoneGain: volumeGain(settings.microphoneGain, 200) * 100,
     inputDeviceId: settings.inputDeviceId,
     ...(settings.outputDeviceId
       ? { outputDeviceId: settings.outputDeviceId }
       : {}),
-    mode: settings.mode === "original" ? "original" : "dialogue",
+    mode:
+      settings.mode === "original" || settings.mode === "system"
+        ? settings.mode
+        : "dialogue",
     noiseLevel: noiseLevelFor(settings),
   };
 }
@@ -43,16 +45,23 @@ export function captureConstraints(
   settings: Pick<VoiceSettings, "mode" | "inputDeviceId" | "noiseLevel">,
   relaxed = false,
 ): MediaTrackConstraints {
-  const dialogue = settings.mode === "dialogue";
+  const speech = settings.mode !== "original";
+  const system = settings.mode === "system";
   return {
-    echoCancellation: dialogue,
+    echoCancellation: speech,
     noiseSuppression: noiseLevelFor(settings) > 0,
-    autoGainControl: dialogue,
+    autoGainControl: speech,
+    ...(system && !relaxed && supportsVoiceIsolation()
+      ? { voiceIsolation: { ideal: true } }
+      : {}),
     ...(settings.inputDeviceId
       ? { deviceId: { exact: settings.inputDeviceId } }
       : {}),
     ...(!relaxed
-      ? { channelCount: { ideal: 2 }, sampleRate: { ideal: 48_000 } }
+      ? {
+          channelCount: { ideal: system ? 1 : 2 },
+          sampleRate: { ideal: 48_000 },
+        }
       : {}),
   };
 }
@@ -125,8 +134,8 @@ export function voicePublishOptions(
   return {
     audioPreset: { maxBitrate: 96_000, priority: "high" },
     forceStereo: channels === 2,
-    dtx: mode === "dialogue" && channels === 1,
-    red: mode === "dialogue",
+    dtx: mode !== "original" && channels === 1,
+    red: mode !== "original",
   };
 }
 

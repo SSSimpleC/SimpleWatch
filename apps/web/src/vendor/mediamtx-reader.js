@@ -4,6 +4,7 @@
 /**
  * @callback OnError
  * @param {string} err - error.
+ * @param {'hevc'} [reason] - required HEVC video was not negotiated.
  */
 
 /**
@@ -24,6 +25,7 @@
  * @property {string} pass - password.
  * @property {string} token - token.
  * @property {boolean} [autoRetry=true] - disable when the application owns bounded retries and credentials.
+ * @property {boolean} [requireH265=false] - fail before playback on incompatible HEVC SDP.
  * @property {OnError} onError - called when there's an error.
  * @property {OnTrack} onTrack - called when there's a track available.
  * @property {OnDataChannel} onDataChannel - called when there's a data channel available.
@@ -45,7 +47,7 @@ class MediaMTXWebRTCReader {
     this.sessionUrl = null;
     this.queuedCandidates = [];
     this.requestAbort = null;
-    // The program is H.264 + Opus. Avoid three short-lived peer connections
+    // The program is H.264 or HEVC + Opus. Avoid three short-lived peer connections
     // probing PCM / multichannel codecs that this service never publishes.
     this.#start();
   }
@@ -99,6 +101,26 @@ class MediaMTXWebRTCReader {
 
       return ret;
     }) : [];
+  }
+
+  // Receiver capabilities are only a hint. Verify the payload is actually
+  // offered/accepted on a live video m-line, not in an unrelated section.
+  static #missingHevc = new Error('H.265 video not negotiated');
+
+  static #hasHevc(sdp, local) {
+    const [session, ...media] = sdp.split(/^m=/m);
+    const direction = (part) => /^a=(sendonly|recvonly|inactive|sendrecv)\s*$/m.exec(part)?.[1];
+    return media.some((section) => {
+      const [header, ...attributes] = section.split(/\r?\n/);
+      const [kind, port, , ...ids] = header.split(/\s+/);
+      const mode = direction(section) ?? direction(session);
+      if (kind !== 'video' || !Number(port) || mode === 'inactive'
+        || mode === (local ? 'sendonly' : 'recvonly')) return false;
+      return attributes.some((line) => {
+        const match = /^a=rtpmap:(\d+)\s+H265\/90000\s*$/i.exec(line);
+        return match && ids.includes(match[1]);
+      });
+    });
   }
 
   static #parseOffer(sdp) {
@@ -201,7 +223,9 @@ class MediaMTXWebRTCReader {
       }
 
       if (this.conf.onError !== undefined) {
-        this.conf.onError(this.conf.autoRetry === false ? String(err) : `${err}, retrying in some seconds`);
+        const message = this.conf.autoRetry === false ? String(err) : `${err}, retrying in some seconds`;
+        if (err === MediaMTXWebRTCReader.#missingHevc) this.conf.onError(message, 'hevc');
+        else this.conf.onError(message);
       }
     }
   }
@@ -213,7 +237,7 @@ class MediaMTXWebRTCReader {
       .then((offer) => this.#sendOffer(offer))
       .then((answer) => this.#setAnswer(answer))
       .catch((err) => {
-        this.#handleError(err.toString());
+        this.#handleError(err);
       });
   }
 
@@ -283,6 +307,9 @@ class MediaMTXWebRTCReader {
     return this.pc.createOffer()
       .then((offer) => {
         offer.sdp = MediaMTXWebRTCReader.#editOffer(offer.sdp);
+        if (this.conf.requireH265 && !MediaMTXWebRTCReader.#hasHevc(offer.sdp, true)) {
+          throw MediaMTXWebRTCReader.#missingHevc;
+        }
         this.offerData = MediaMTXWebRTCReader.#parseOffer(offer.sdp);
 
         return this.pc.setLocalDescription(offer)
@@ -338,10 +365,17 @@ class MediaMTXWebRTCReader {
       throw new Error('closed');
     }
 
+    if (this.conf.requireH265 && !MediaMTXWebRTCReader.#hasHevc(answer, false)) {
+      throw MediaMTXWebRTCReader.#missingHevc;
+    }
     return this.pc.setRemoteDescription(new RTCSessionDescription({
       type: 'answer',
       sdp: answer,
     }))
+      .catch((err) => {
+        if (this.conf.requireH265) throw MediaMTXWebRTCReader.#missingHevc;
+        throw err;
+      })
       .then(() => {
         if (this.state !== 'running') {
           return;

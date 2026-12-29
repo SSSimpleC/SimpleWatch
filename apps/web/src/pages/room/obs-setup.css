@@ -153,6 +153,38 @@
 .obs-instructions li > span {
   color: var(--room-quiet);
 }
+.obs-codecs {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.obs-codecs button {
+  min-height: 44px;
+  padding: 5px;
+  border: none;
+  border-bottom: 2px solid var(--room-rim);
+  background: none;
+  color: var(--room-quiet);
+  font-size: 14px;
+}
+.obs-codecs strong {
+  font: 600 15px/1.4 var(--mono);
+}
+.obs-codecs button[aria-pressed="true"] {
+  color: var(--accent);
+  border-bottom-color: currentColor;
+  background: linear-gradient(transparent, #96f2d514);
+}
+.obs-codecs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.obs-window .obs-hevc {
+  margin-bottom: 12px;
+  font-size: 14px;
+  color: var(--warning);
+}
 .obs-hardware {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(152px, 31%);

@@ -1,7 +1,8 @@
-import type { VoiceSettings } from "./voice/types.js";
+import type { VoiceMode, VoiceSettings } from "./voice/types.js";
 import { isNoiseLevel, type NoiseLevel } from "./voice/types.js";
+import { noiseLevelFor } from "./voice/input-processing.js";
 
-export type VoiceMode = "dialogue" | "original";
+export type { VoiceMode };
 /** Mixer controls describe the single edit, never a full rendered snapshot. */
 export type AudioPreferenceEdit = (
   current: AudioPreferences,
@@ -23,6 +24,7 @@ export interface AudioPreferences {
   duckPercent: number;
   mode: VoiceMode;
   participantVolumes: Record<string, number>;
+  sharedVolumes?: Record<string, number>;
   participantPreviousVolumes: Record<string, number>;
   microphoneGains: Record<string, number>;
 }
@@ -58,6 +60,7 @@ export function createDefaultAudioPreferences(): AudioPreferences {
     soundCues: true,
     noiseLevel: 2,
     participantVolumes: {},
+    sharedVolumes: {},
     participantPreviousVolumes: {},
     microphoneGains: {},
   };
@@ -345,6 +348,7 @@ export function voiceMixSettings(
       ...preferences.participantVolumes,
       ...transientVolumes,
     },
+    ...sharedVolumeSettings(preferences.sharedVolumes),
     // Only a mute follows an exact selection onto an unidentified track.
     microphoneGain:
       !activeDeviceId && getMicrophoneGain(preferences) === 0
@@ -355,8 +359,7 @@ export function voiceMixSettings(
       ? { outputDeviceId: preferences.outputDeviceId }
       : {}),
     mode: preferences.mode,
-    noiseLevel:
-      preferences.mode === "original" ? 0 : (preferences.noiseLevel ?? 2),
+    noiseLevel: noiseLevelFor(preferences),
   };
 }
 
@@ -381,6 +384,35 @@ export function withMicrophoneGain(
       [deviceId]: clamp(gain, 200),
     },
   };
+}
+
+/** A shared tab is independent of its owner's microphone. No guest IDs or
+ * device aliases may be stored as persistent mix controls. */
+export function withSharedVolume(
+  preferences: AudioPreferences,
+  accountId: string,
+  volume: number,
+): AudioPreferences {
+  if (!accountPattern.test(accountId) || !Number.isFinite(volume))
+    return preferences;
+  return {
+    ...preferences,
+    sharedVolumes: {
+      ...preferences.sharedVolumes,
+      [accountId]: clamp(volume, 100),
+    },
+  };
+}
+
+export function sharedVolumeSettings(
+  volumes: VoiceSettings["sharedVolumes"],
+): Pick<VoiceSettings, "sharedVolumes"> {
+  const sharedVolumes: Record<string, number> = {};
+  for (const [accountId, volume] of Object.entries(volumes ?? {})) {
+    if (accountPattern.test(accountId) && Number.isFinite(volume))
+      sharedVolumes[accountId] = clamp(volume, 100);
+  }
+  return Object.keys(sharedVolumes).length ? { sharedVolumes } : {};
 }
 
 export function withParticipantVolume(
@@ -461,7 +493,9 @@ function decodeStoredPreferences(
 function validatePreferences(value: unknown): AudioPreferences | null {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, [
+    // Legacy v2/v3 records predate tab volume. Keep exact-key validation for
+    // all existing fields, including the microphone opt-in.
+    !hasOnlyKeys({ sharedVolumes: {}, ...value }, [
       "programVolume",
       "callVolume",
       "previousCallVolume",
@@ -476,6 +510,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
       "noiseLevel",
       "mode",
       "participantVolumes",
+      "sharedVolumes",
       "participantPreviousVolumes",
       "microphoneGains",
     ])
@@ -497,7 +532,9 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     (value.soundCues !== undefined && typeof value.soundCues !== "boolean") ||
     (value.noiseLevel !== undefined && !isNoiseLevel(value.noiseLevel)) ||
     !isFiniteNumber(value.duckPercent) ||
-    (value.mode !== "dialogue" && value.mode !== "original")
+    (value.mode !== "dialogue" &&
+      value.mode !== "original" &&
+      value.mode !== "system")
   )
     return null;
   const participantVolumes = validateLevels(
@@ -505,6 +542,12 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     500,
     (key) => accountPattern.test(key),
   );
+  const sharedVolumes =
+    value.sharedVolumes === undefined
+      ? {}
+      : validateLevels(value.sharedVolumes, 100, (key) =>
+          accountPattern.test(key),
+        );
   const participantPreviousVolumes = validateLevels(
     value.participantPreviousVolumes,
     500,
@@ -515,7 +558,12 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     200,
     validDeviceKey,
   );
-  if (!participantVolumes || !participantPreviousVolumes || !microphoneGains)
+  if (
+    !participantVolumes ||
+    !sharedVolumes ||
+    !participantPreviousVolumes ||
+    !microphoneGains
+  )
     return null;
   return {
     programVolume: clamp(value.programVolume, 100),
@@ -532,6 +580,7 @@ function validatePreferences(value: unknown): AudioPreferences | null {
     duckPercent: clamp(value.duckPercent, 100),
     mode: value.mode,
     participantVolumes,
+    sharedVolumes,
     participantPreviousVolumes,
     microphoneGains,
   };

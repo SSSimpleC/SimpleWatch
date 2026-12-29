@@ -7,6 +7,11 @@ import {
   type ListenerTrends,
 } from "../../live-report.js";
 import { estimateSpread } from "../../live-frame-clock.js";
+import {
+  codecPreview,
+  receiverAdvice,
+  receiverLabel,
+} from "../../live-receiver.js";
 import type { LiveStatus } from "../../api.js";
 import { ObsSetup } from "./ObsSetup.js";
 import { IsolationGuide } from "./LiveSources.js";
@@ -28,7 +33,11 @@ const liveMessages = {
 
 export function sourceIssue(status: LiveStatus | undefined) {
   if (!status || status.state === "unknown") return "";
-  if (status.videoCodec && status.videoCodec !== "H264")
+  if (
+    status.videoCodec &&
+    status.videoCodec !== "H264" &&
+    !(status.videoCodec === "H265" && status.sourceType !== "tab")
+  )
     return `当前为 ${status.videoCodec}，请改用 H.264 硬件编码`;
   if (status.audioChannelCount && status.audioChannelCount !== 2)
     return status.audioChannelCount === 1
@@ -104,7 +113,9 @@ export function LiveDirector({ status, state, onSetup }: DirectorProps) {
             <dd>
               {status.videoCodec === "H264"
                 ? "H.264"
-                : (status.videoCodec ?? "—")}
+                : status.videoCodec === "H265"
+                  ? "H.265"
+                  : (status.videoCodec ?? "—")}
             </dd>
           </div>
           <div>
@@ -325,16 +336,34 @@ export function PublishControls({
 
 type Listener = PlaybackStatusSummary["reports"][number];
 
-export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
+export function AudienceMonitor({
+  listeners,
+  hevc = false,
+  preview = false,
+  onlineViewers,
+}: {
+  listeners: Listener[];
+  hevc?: boolean;
+  preview?: boolean;
+  onlineViewers: string[];
+}) {
   const [previous, setPrevious] = useState<ListenerTrends>(() => new Map());
   const trends = advanceTrends(previous, listeners);
   useEffect(() => {
     if (previous !== trends) setPrevious(trends);
   }, [previous, trends]);
-  if (!listeners.length) return null;
+  if (preview && onlineViewers.length)
+    return (
+      <div className="live-codec-preview">
+        <Icon name="activity" size={18} />
+        <span>{codecPreview(listeners, onlineViewers)}</span>
+      </div>
+    );
+  if (preview || !listeners.length) return null;
   const playing = listeners.filter(({ report }) => report.state === "playing");
   const spread = estimateSpread(playing);
   const advice = pipelineAdvice(listeners, trends);
+  const codecAdvice = receiverAdvice(listeners, hevc);
   return (
     <section className="audience-monitor" aria-label="直播接收情况">
       <h2>
@@ -346,6 +375,7 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
           </span>
         )}
       </h2>
+      {codecAdvice && <p role="status">{codecAdvice}</p>}
       {listeners.map((listener) => {
         const {
           memberId,
@@ -354,7 +384,10 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
           liveStats: stats,
           livePipeline,
         } = listener;
-        const condition = listenerCondition(listener, trends);
+        const condition =
+          hevc && listener.liveReceiver === "hevc-failed"
+            ? "未能播放"
+            : listenerCondition(listener, trends);
         const warn = ![
           "播放中",
           "连接中",
@@ -376,6 +409,10 @@ export function AudienceMonitor({ listeners }: { listeners: Listener[] }) {
               <Icon name="chevron-down" size={16} />
             </summary>
             <dl>
+              <div>
+                <dt>H.265 直播</dt>
+                <dd>{receiverLabel(listener.liveReceiver, hevc)}</dd>
+              </div>
               <div>
                 <dt>接收</dt>
                 <dd>{livePipeline?.receivedFps?.toFixed() ?? "—"} fps</dd>

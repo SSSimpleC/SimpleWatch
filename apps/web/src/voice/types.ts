@@ -1,7 +1,17 @@
 import type { ConnectionQuality } from "livekit-client";
 import type { VoiceSinkState } from "./audio-graph.js";
 
-export type VoiceMode = "dialogue" | "original";
+export type VoiceMode = "dialogue" | "original" | "system";
+export type ShareSource = "tab" | "application";
+
+/** Browser-reported settings on the raw microphone, not a vendor DSP identity. */
+export interface InputProcessing {
+  echoCancellation: boolean | "all" | "remote-only" | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  voiceIsolation: boolean | null;
+}
+
 export type NoiseLevel = 0 | 1 | 2 | 3 | 4;
 export type NoiseState =
   | "off"
@@ -19,6 +29,7 @@ export const isNoiseLevel = (level: unknown): level is NoiseLevel =>
 export interface VoiceSettings {
   masterVolume: number;
   participantVolumes: Readonly<Record<string, number>>;
+  sharedVolumes?: Readonly<Record<string, number>>;
   microphoneGain: number;
   inputDeviceId: string;
   outputDeviceId?: string;
@@ -56,6 +67,7 @@ export type VoiceMicrophoneState =
 export type VoiceMicrophoneIssue = "recovering" | "interrupted" | "unpublished";
 
 export interface VoiceParticipantState {
+  sharingAudio?: boolean;
   memberId: string;
   accountId: string | null;
   nickname: string;
@@ -69,6 +81,12 @@ export interface VoiceParticipantState {
 }
 
 export interface VoiceSessionState {
+  inputProcessing?: InputProcessing | null;
+  audioShare?: "selecting" | "preview" | "publishing" | "live" | "idle";
+  audioShareSource?: ShareSource | null;
+  audioShareError?: string | null;
+  shareLevel?: number;
+  shareHasSignal?: boolean;
   noiseState?: NoiseState;
   temporaryMicGain?: number;
   connection: VoiceConnectionState;

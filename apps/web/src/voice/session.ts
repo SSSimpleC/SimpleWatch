@@ -9,6 +9,11 @@ import {
   type RemoteParticipant,
 } from "livekit-client";
 import { MicrophoneGainProcessor, VoiceAudioGraph } from "./audio-graph.js";
+import { ChannelShare } from "./channel-share.js";
+import {
+  preferSystemEchoCancellation,
+  readInputProcessing,
+} from "./input-processing.js";
 import { ApiError } from "../api.js";
 import type { ChannelEntryCues } from "./sound-cues.js";
 import {
@@ -33,6 +38,7 @@ import { VoiceTabCoordinator } from "./tab-coordinator.js";
 import {
   initialVoiceState,
   type VoiceCredentials,
+  type ShareSource,
   type VoiceDiagnostics,
   type VoiceMember,
   type VoiceMicrophoneIssue,
@@ -62,6 +68,7 @@ const captureRelease = { capture: true };
 interface RemoteVoice {
   track: RemoteAudioTrack;
   identity: string;
+  shared: boolean;
   publication: { readonly isMuted: boolean };
 }
 
@@ -94,6 +101,9 @@ export class VoiceSession {
   private deviceCheckPending = false;
   private capture: MicrophoneCapture | null = null;
   private readonly remotes = new Map<string, RemoteVoice>();
+  private readonly share = new ChannelShare((change) => this.patch(change));
+  private readonly speechUntil = new Map<string, number>();
+  private readonly mixedSpeakers = new Set<string>();
   // Member IDs survive device handoff; an active speaker belongs to one RTC identity.
   private speaking = new Map<string, string>();
   private generation = 0;
@@ -134,6 +144,7 @@ export class VoiceSession {
     window.addEventListener("blur", this.onBlur);
     window.addEventListener("focus", this.onFocus);
     window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("offline", this.onOffline);
     window.addEventListener("keyup", this.onKeyUp, captureRelease);
     window.addEventListener(
       "pointerup",
@@ -155,6 +166,39 @@ export class VoiceSession {
 
   getState(): VoiceSessionState {
     return this.state;
+  }
+
+  startAudioShare(source: ShareSource = "tab"): Promise<void> {
+    if (
+      !this.room ||
+      !this.graph ||
+      this.disposed ||
+      this.state.connection !== "connected" ||
+      document.visibilityState !== "visible"
+    )
+      return Promise.resolve();
+    return this.share.start(this.room, this.graph.context, source);
+  }
+
+  confirmAudioShare(): void {
+    if (
+      !this.room ||
+      this.disposed ||
+      this.state.connection !== "connected" ||
+      navigator.onLine === false
+    ) {
+      this.share.cancelPending();
+      return;
+    }
+    this.share.confirm();
+  }
+
+  cancelPendingShare() {
+    this.share.cancelPending();
+  }
+
+  stopAudioShare(): void {
+    this.share.stop();
   }
 
   connect(): Promise<void> {
@@ -587,6 +631,10 @@ export class VoiceSession {
       this.preparingInput = raw;
       raw.addEventListener("ended", this.onInputEnded);
       if (raw.readyState === "ended") throw new Error("麦克风已被系统中断");
+      if (settings.mode === "system") {
+        await preferSystemEchoCancellation(raw, constraints);
+        if (!this.captureIsCurrent(room, generation)) return;
+      }
       const actual = raw.getSettings();
       const groupId = actual.groupId ?? "";
       let actualDeviceId = concreteInputDeviceId(actual);
@@ -666,6 +714,7 @@ export class VoiceSession {
       }
       this.patch({
         microphone: pushToTalk ? "armed" : "transmitting",
+        inputProcessing: readInputProcessing(raw),
         captureChannels: channels.channels,
         captureChannelsConfirmed: channels.confirmed,
         activeInputDeviceId: actualDeviceId,
@@ -722,7 +771,9 @@ export class VoiceSession {
       if (!current() || this.state.connection !== "connected") return;
       if (
         !usable() ||
-        participant.audioTrackPublications.size ||
+        [...participant.audioTrackPublications.values()].some(
+          (pub) => pub.source !== Track.Source.ScreenShareAudio,
+        ) ||
         (pushToTalk && !local.isMuted)
       )
         throw new Error("Microphone cannot be republished");
@@ -876,6 +927,7 @@ export class VoiceSession {
       inputLevel: 0,
       inputOverloaded: false,
       captureChannels: null,
+      inputProcessing: null,
       noiseState: "off",
       captureChannelsConfirmed: false,
       temporaryMicGain: 100,
@@ -926,6 +978,7 @@ export class VoiceSession {
     window.removeEventListener("blur", this.onBlur);
     window.removeEventListener("focus", this.onFocus);
     window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("offline", this.onOffline);
     window.removeEventListener("keyup", this.onKeyUp, captureRelease);
     window.removeEventListener(
       "pointerup",
@@ -965,7 +1018,8 @@ export class VoiceSession {
       inputLevel: this.state.inputLevel,
       inputOverloaded: this.state.inputOverloaded,
       outputOverloaded: this.state.outputOverloaded,
-      receivedTrackCount: this.remotes.size,
+      receivedTrackCount: [...this.remotes.values()].filter((r) => !r.shared)
+        .length,
       ...this.stats,
     };
   }
@@ -974,15 +1028,27 @@ export class VoiceSession {
     const current = () => this.isCurrent(room, generation);
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (!current() || track.kind !== Track.Kind.Audio) return;
+      const shared = publication.source === Track.Source.ScreenShareAudio;
+      if (!shared && publication.source !== Track.Source.Microphone) return;
+      // Never mix two copies of a share from the same identity.
+      if (shared) {
+        for (const [id, remote] of this.remotes) {
+          if (remote.shared && remote.identity === participant.identity) {
+            this.graph?.removeTrack(id);
+            this.remotes.delete(id);
+          }
+        }
+      }
       this.remotes.set(publication.trackSid, {
         track: track as RemoteAudioTrack,
         identity: participant.identity,
+        shared,
         publication,
       });
       this.graph?.addTrack(
         publication.trackSid,
         track.mediaStreamTrack,
-        this.remoteVolume(participant.identity),
+        this.remoteVolume(participant.identity, shared),
       );
       this.refreshParticipants();
     });
@@ -1005,11 +1071,21 @@ export class VoiceSession {
     room.on(RoomEvent.TrackPublished, refresh);
     room.on(RoomEvent.TrackUnpublished, refresh);
     room.on(RoomEvent.LocalTrackPublished, refresh);
-    room.on(RoomEvent.LocalTrackUnpublished, refresh);
-    room.on(RoomEvent.TrackMuted, refresh);
+    room.on(RoomEvent.LocalTrackUnpublished, (publication) => {
+      if (!current()) return;
+      this.share.unpublished(publication);
+      refresh();
+    });
+    room.on(RoomEvent.TrackMuted, (publication) => {
+      if (!current()) return;
+      this.share.muted(publication);
+      refresh();
+    });
     room.on(RoomEvent.TrackUnmuted, refresh);
     room.on(RoomEvent.ParticipantDisconnected, (participant) => {
       if (!current()) return;
+      this.speechUntil.delete(participant.identity);
+      this.mixedSpeakers.delete(participant.identity);
       this.observeChannel();
       for (const [id, remote] of this.remotes) {
         if (remote.identity === participant.identity) {
@@ -1028,8 +1104,10 @@ export class VoiceSession {
     });
     const reconnecting = () => {
       if (!current()) return;
-      // LiveKit owns republishing this user-provided track on the same Room.
-      // Only a terminal disconnect or explicit release ends capture.
+      // Microphones may recover. A shared tab always requires a new click.
+      this.share.stop("语音重连，已停止共享。要继续请重新选择音源。");
+      this.speechUntil.clear();
+      this.mixedSpeakers.clear();
       this.setPushToTalkPressed(false);
       this.patch({ connection: "reconnecting" });
       this.refreshParticipants();
@@ -1072,17 +1150,25 @@ export class VoiceSession {
     });
   }
 
-  private remoteVolume(identity: string): number {
+  private remoteVolume(identity: string, shared: boolean): number {
     const member = memberForIdentity(identity, this.members);
     // Never play an unrecognised participant at default volume while membership catches up.
     if (!member) return 0;
     const key = member.accountId ?? `member:${member.id}`;
+    if (shared) {
+      if (!member.accountId || this.settings.participantVolumes[key] === 0)
+        return 0;
+      return this.settings.sharedVolumes?.[key] ?? 35;
+    }
     return this.settings.participantVolumes[key] ?? 100;
   }
 
   private applyRemoteVolumes(): void {
     for (const [id, remote] of this.remotes)
-      this.graph?.setTrackVolume(id, this.remoteVolume(remote.identity));
+      this.graph?.setTrackVolume(
+        id,
+        this.remoteVolume(remote.identity, remote.shared),
+      );
   }
 
   // Check the actual paths, not meter silence, speaker activity, or whether
@@ -1138,35 +1224,70 @@ export class VoiceSession {
   }
 
   // A final empty speaker report is not guaranteed on mute, unsubscribe or leave.
-  // Only a fresh speaker report can add somebody; lifecycle events can only prune.
+  // An SFU reports speaking identities, not the active source of a dual
+  // publisher. Hold that identity separately while the shared track is live:
+  // unmuting a mic beside continuous audio may not change the SFU speaker list.
   private updateSpeakers(
-    identities: Iterable<string> = this.speaking.values(),
+    identities: Iterable<string> = new Set([
+      ...this.speaking.values(),
+      ...this.mixedSpeakers,
+    ]),
+    fresh = false,
   ): void {
     const next = new Map<string, string>();
+    if (fresh) this.mixedSpeakers.clear();
     if (this.room && this.state.connection !== "reconnecting") {
       for (const identity of identities) {
         const member = memberForIdentity(identity, this.members);
-        if (!member) continue;
-        if (member.accountId === this.options.accountId) {
+        if (!member) {
+          this.mixedSpeakers.delete(identity);
+          this.speechUntil.delete(identity);
+          continue;
+        }
+        const self = member.accountId === this.options.accountId;
+        const mixed = self
+          ? this.state.audioShare === "live" ||
+            this.state.audioShare === "publishing"
+          : [...this.remotes.values()].some(
+              (remote) => remote.shared && remote.identity === identity,
+            );
+        if (mixed) this.mixedSpeakers.add(identity);
+        else if (this.mixedSpeakers.delete(identity)) {
+          this.speechUntil.delete(identity);
+          if (!fresh) continue;
+        }
+        if (self) {
           if (
             !this.capture ||
             this.state.microphone !== "transmitting" ||
             (this.capture.pushToTalk && this.pttOwner === null) ||
             this.currentMicrophoneIssue()
-          )
+          ) {
+            this.speechUntil.delete(identity);
             continue;
+          }
         } else if (
           ![...this.remotes.values()].some(
             (remote) =>
               remote.identity === identity &&
+              !remote.shared &&
               !remote.publication.isMuted &&
               remote.track.mediaStreamTrack.readyState === "live",
           )
-        )
+        ) {
+          this.speechUntil.delete(identity);
+          continue;
+        }
+        if (mixed && (this.speechUntil.get(identity) ?? 0) <= performance.now())
           continue;
         next.set(member.id, identity);
       }
     }
+    if (fresh)
+      for (const identity of this.speechUntil.keys()) {
+        if (!this.mixedSpeakers.has(identity))
+          this.speechUntil.delete(identity);
+      }
     if (
       next.size === this.speaking.size &&
       [...next].every(([id, identity]) => this.speaking.get(id) === identity)
@@ -1186,8 +1307,27 @@ export class VoiceSession {
     )
       this.cancelPress();
     // The existing meter tick can also observe a track ending before unsubscribe.
-    if (reportedSpeakers || this.speaking.size)
-      this.updateSpeakers(reportedSpeakers);
+    if (reportedSpeakers) this.updateSpeakers(reportedSpeakers, true);
+    else if (this.speaking.size || this.mixedSpeakers.size) {
+      if (levels && this.mixedSpeakers.size) {
+        for (const identity of this.mixedSpeakers) {
+          const member = memberForIdentity(identity, this.members);
+          const self = member?.accountId === this.options.accountId;
+          const micActive = self
+            ? this.state.inputLevel > 0.015
+            : [...this.remotes].some(
+                ([id, remote]) =>
+                  remote.identity === identity &&
+                  !remote.shared &&
+                  !remote.publication.isMuted &&
+                  (levels.get(id) ?? 0) > 0.015,
+              );
+          if (micActive)
+            this.speechUntil.set(identity, performance.now() + 320);
+        }
+      }
+      this.updateSpeakers();
+    }
     const local =
       this.state.connection === "connected"
         ? this.room?.localParticipant
@@ -1204,6 +1344,7 @@ export class VoiceSession {
         );
         const tracks = [...this.remotes].filter(
           ([, remote]) =>
+            !remote.shared &&
             memberForIdentity(remote.identity, this.members)?.id === member.id,
         );
         return {
@@ -1216,6 +1357,17 @@ export class VoiceSession {
             : null,
           microphoneEnabled: Boolean(
             local && remoteParticipant?.isMicrophoneEnabled,
+          ),
+          sharingAudio: Boolean(
+            local &&
+            remoteParticipant &&
+            [...this.remotes.values()].some(
+              (remote) =>
+                remote.shared &&
+                remote.identity === remoteParticipant.identity &&
+                !remote.publication.isMuted &&
+                remote.track.mediaStreamTrack.readyState === "live",
+            ),
           ),
           subscribed: tracks.length > 0,
           muted: this.remoteMuted(remoteParticipant),
@@ -1234,7 +1386,9 @@ export class VoiceSession {
 
   private remoteMuted(participant: RemoteParticipant | undefined): boolean {
     if (!participant) return true;
-    const publications = [...participant.audioTrackPublications.values()];
+    const publications = [
+      ...participant.audioTrackPublications.values(),
+    ].filter((p) => p.source === Track.Source.Microphone);
     return (
       publications.length === 0 ||
       publications.every((publication) => publication.isMuted)
@@ -1248,6 +1402,7 @@ export class VoiceSession {
       if (document.visibilityState === "visible") this.sampleLevels();
     }, 100);
     this.statsTimer = setInterval(() => {
+      this.share.checkPublication();
       if (document.visibilityState === "visible") void this.sampleStats();
     }, 2_000);
     this.sampleLevels();
@@ -1304,10 +1459,14 @@ export class VoiceSession {
     this.statsPending = true;
     const generation = this.generation;
     try {
-      const tracks = [...this.remotes].map(([key, remote]) => ({
-        key,
-        track: remote.track,
-      }));
+      if (this.capture && this.state.inputProcessing)
+        this.patch({ inputProcessing: readInputProcessing(this.capture.raw) });
+      const tracks = [...this.remotes]
+        .filter(([, remote]) => !remote.shared)
+        .map(([key, remote]) => ({
+          key,
+          track: remote.track,
+        }));
       const reports = await Promise.all(
         tracks.map(async ({ key, track }) => ({
           key,
@@ -1358,6 +1517,9 @@ export class VoiceSession {
 
   private async finishLeavingTransport(): Promise<void> {
     ++this.generation;
+    this.share.stop();
+    this.mixedSpeakers.clear();
+    this.speechUntil.clear();
     this.credentialsAbort?.abort();
     this.credentialsAbort = null;
     if (this.meterTimer) clearInterval(this.meterTimer);
@@ -1447,6 +1609,7 @@ export class VoiceSession {
   };
 
   private readonly onVisibilityChange = (): void => {
+    this.share.invalidatePreview();
     this.accumulator.reset();
     this.stats = { ...emptyVoiceStats };
     this.lastContextAdvanceAt = performance.now();
@@ -1459,9 +1622,11 @@ export class VoiceSession {
   };
 
   private readonly onBlur = (): void => {
+    this.share.invalidatePreview();
     this.setPushToTalkPressed(false);
   };
   private readonly onFocus = (): void => {
+    this.share.invalidatePreview();
     // A window can lose focus without changing document visibility.
     const context = this.graph?.context;
     if (
@@ -1475,6 +1640,9 @@ export class VoiceSession {
   };
   private readonly onPageHide = (): void => {
     void this.disconnect();
+  };
+  private readonly onOffline = (): void => {
+    this.share.stop("网络已断开，已停止共享。联网后请重新选择音源。");
   };
   private readonly onKeyUp = (event: KeyboardEvent): void => {
     const code = event.code || (event.key === " " ? "Space" : event.key);

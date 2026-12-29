@@ -28,6 +28,29 @@ class SinkContext extends FakeAudioContext {
   }
 }
 
+class SinkElement extends FakeAudioElement {
+  sinkId = "";
+  readonly setSinkId = vi.fn((id: string) => {
+    this.sinkId = id;
+    return Promise.resolve();
+  });
+}
+
+function routedGraph() {
+  const fixture = graphWith(new SinkContext());
+  const add = (key: string) => {
+    const playback = new SinkElement();
+    fixture.document.createElement.mockReturnValueOnce(playback);
+    fixture.graph.addTrack(
+      key,
+      new FakeMediaTrack() as unknown as MediaStreamTrack,
+      100,
+    );
+    return playback;
+  };
+  return { ...fixture, add };
+}
+
 function graphWith<T extends FakeAudioContext>(context: T) {
   const browser = installVoiceBrowser();
   const states: VoiceSinkState[] = [];
@@ -45,6 +68,105 @@ afterEach(() => {
 });
 
 describe("voice-only output device", () => {
+  it("mirrors confirmed output on existing and new silent decoder bridges", async () => {
+    const { graph, add, mediaDevices } = routedGraph();
+    const mic = add("remote-mic");
+    expect(mic.setSinkId).not.toHaveBeenCalled();
+    const switching = graph.setOutputDevice("phones");
+    const during = add("joining");
+    expect(during.setSinkId).not.toHaveBeenCalled();
+    await switching;
+    const shared = add("remote-share");
+    const bridges = [mic, during, shared];
+    for (const bridge of bridges)
+      expect(bridge).toMatchObject({
+        sinkId: "phones",
+        muted: true,
+        defaultMuted: true,
+        volume: 0,
+      });
+    await graph.setOutputDevice("default");
+    for (const bridge of bridges) {
+      expect(bridge.setSinkId.mock.calls).toEqual([["phones"], [""]]);
+      expect(bridge).toMatchObject({
+        sinkId: "",
+        muted: true,
+        defaultMuted: true,
+        volume: 0,
+      });
+      expect(bridge.play).toHaveBeenCalledOnce();
+    }
+    expect(mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    await graph.destroy();
+  });
+
+  it("coalesces a slow bridge switch without delaying the audible path or retargeting a detached bridge", async () => {
+    const { graph, add, gate, context } = routedGraph();
+    const bridge = add("first");
+    const detached = add("second");
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    for (const element of [bridge, detached])
+      element.setSinkId.mockImplementationOnce(async (id) => {
+        await wait;
+        element.sinkId = id;
+      });
+    await graph.setOutputDevice("a");
+    await graph.setOutputDevice("b");
+    await graph.setOutputDevice("");
+    expect(gate.value).toBe(1);
+    expect(context.sinkId).toBe("");
+    expect(bridge.setSinkId.mock.calls).toEqual([["a"]]);
+    graph.removeTrack("second");
+    finish();
+    await vi.waitFor(() =>
+      expect(bridge.setSinkId.mock.calls).toEqual([["a"], [""]]),
+    );
+    expect(bridge).toMatchObject({ sinkId: "", muted: true, volume: 0 });
+    expect(detached.setSinkId).toHaveBeenCalledOnce();
+    expect(detached.srcObject).toBeNull();
+    await graph.destroy();
+  });
+
+  it("isolates bridge rejection and never mirrors an unconfirmed or unavailable route", async () => {
+    const { graph, add, gate, context, states } = routedGraph();
+    const rejected = add("denied");
+    const working = add("working");
+    rejected.setSinkId.mockRejectedValueOnce(
+      new DOMException("denied", "NotAllowedError"),
+    );
+    await graph.setOutputDevice("phones");
+    expect(states.at(-1)).toBe("selected");
+    expect(gate.value).toBe(1);
+    expect(graph.playbackBlocked).toBe(false);
+    expect(working.sinkId).toBe("phones");
+    expect(rejected).toMatchObject({ sinkId: "", muted: true, volume: 0 });
+    context.route.mockRejectedValueOnce(
+      new DOMException("absent", "NotFoundError"),
+    );
+    await graph.setOutputDevice("missing");
+    expect(gate.value).toBe(0);
+    expect(states.at(-1)).toBe("unavailable");
+    const joined = add("joined");
+    expect(joined.setSinkId).not.toHaveBeenCalled();
+    expect(working.setSinkId.mock.calls).toEqual([["phones"]]);
+    rejected.setSinkId.mockImplementationOnce(() => {
+      throw new Error("not supported");
+    });
+    await graph.setOutputDevice("external");
+    expect(working.sinkId).toBe("external");
+    expect(joined.sinkId).toBe("external");
+    expect(gate.value).toBe(1);
+    expect(rejected).toMatchObject({
+      muted: true,
+      defaultMuted: true,
+      volume: 0,
+    });
+    await graph.destroy();
+  });
+
   it("keeps unsupported browsers on default only by explicit choice", async () => {
     const { graph, gate, states, window } = graphWith(new FakeAudioContext());
     expect(supportsVoiceOutputSelection()).toBe(false);
@@ -60,7 +182,7 @@ describe("voice-only output device", () => {
     await graph.destroy();
   });
 
-  it("routes only the existing audible path and leaves mic capture and decoder bridges alone", async () => {
+  it("preserves mic capture and silent bridges without element sink support", async () => {
     const { context, graph, states, gate, mediaDevices } = graphWith(
       new SinkContext(),
     );

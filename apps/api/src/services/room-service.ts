@@ -638,6 +638,7 @@ export class RoomService {
         commandAck: true,
         playbackStatus: true,
         livePipeline: true,
+        liveReceiver: true,
       },
     };
   }

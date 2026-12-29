@@ -8,6 +8,8 @@ import {
 import { Icon } from "./Prism.js";
 import {
   AudioLevelControl,
+  ShareStop,
+  SharedLevel,
   VoiceAvatar,
   VoicePanel,
   microphonePresentation,
@@ -68,6 +70,7 @@ function members({
       name: panel.selfName,
       connected,
       mic,
+      sharing: state.audioShare === "live",
       detail: connected
         ? self.micStatus
         : joined
@@ -86,6 +89,7 @@ function members({
         id,
         name,
         connected: !!p,
+        sharing: !!p?.sharingAudio,
         mic,
         detail: p ? "" : connected ? "在线 · 未连接语音" : "在线",
         speaking: mic && !!p?.speaking,
@@ -103,7 +107,13 @@ function status(person: Person) {
   const mic = person.speaking
     ? "发言中"
     : person.detail || (person.mic ? "已开麦" : "已关麦");
-  return person.volume === 0 ? mic + " · 我已静音" : mic;
+  return [
+    mic,
+    person.sharing && "共享声音中",
+    person.volume === 0 && "我已静音",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 function Portrait({ person }: { person: Person }) {
@@ -127,6 +137,11 @@ function Portrait({ person }: { person: Person }) {
           size={12}
         />
       </span>
+      {person.sharing && (
+        <span className="channel-note">
+          <Icon name="tab-audio" size={12} />
+        </span>
+      )}
       {person.volume === 0 && (
         <span className="channel-muted">
           <Icon name="volume-off" size={12} />
@@ -267,6 +282,14 @@ function MemberList({
                   onChange={change}
                 />
               )}
+              {memberId !== null && person.sharing && props.panel.share && (
+                <SharedLevel
+                  name={name}
+                  account={memberId}
+                  controls={props.panel.share}
+                  preferences={props.panel.preferences}
+                />
+              )}
             </section>
           );
         })}
@@ -381,6 +404,7 @@ export function ChannelDock(props: ChannelDockProps) {
   }, []);
   return (
     <aside className="channel-dock" aria-label="语音频道" ref={dock}>
+      <ShareStop controls={props.panel.share} />
       <div className="channel-console glass" data-joined={props.joined}>
         <div className="channel-roster">
           <ChannelPeers {...props} showAvatars />

@@ -15,7 +15,11 @@ import {
   isRelaxableCaptureError,
   noiseLevelFor,
 } from "./policy.js";
-import type { NoiseState } from "./types.js";
+import {
+  preferSystemEchoCancellation,
+  readInputProcessing,
+} from "./input-processing.js";
+import type { InputProcessing, NoiseState } from "./types.js";
 
 export type MicCheckState =
   | { step: "idle" }
@@ -23,6 +27,7 @@ export type MicCheckState =
   | { step: "recording"; seconds: number; level: number }
   | {
       step: "saved" | "playing";
+      inputProcessing?: InputProcessing | null;
       fallback: boolean;
       quiet: boolean;
       anonymous: boolean;
@@ -52,6 +57,7 @@ export class LocalMicCheck {
   private meter?: ReturnType<typeof setInterval>;
   private phase: MicCheckState["step"] = "idle";
   private fallback = false;
+  private inputProcessing: InputProcessing | null = null;
   private quiet = true;
   private anonymous = false;
   private permissionPending = false;
@@ -138,12 +144,13 @@ export class LocalMicCheck {
       ]);
       if (this.closed) return;
       let stream: MediaStream;
-      const capture = async (relaxed = false) => {
+      let constraints = captureConstraints(p);
+      const capture = async () => {
         this.checkForeground();
         this.permissionPending = true;
         try {
           return await navigator.mediaDevices.getUserMedia({
-            audio: captureConstraints(p, relaxed),
+            audio: constraints,
             video: false,
           });
         } finally {
@@ -154,7 +161,8 @@ export class LocalMicCheck {
         stream = await capture();
       } catch (reason) {
         if (this.closed || !isRelaxableCaptureError(reason)) throw reason;
-        stream = await capture(true);
+        constraints = captureConstraints(p, true);
+        stream = await capture();
       }
       if (this.closed) {
         releaseTracks(stream);
@@ -168,6 +176,11 @@ export class LocalMicCheck {
       track.addEventListener("ended", this.lostInput);
       this.publish({ step: "warming" });
       this.deadline(15, "准备超时，已停止采集");
+      if (p.mode === "system") {
+        await preferSystemEchoCancellation(track, constraints);
+        if (this.closed) return;
+        this.checkForeground();
+      }
       const settings = track.getSettings();
       const { channels } = captureChannels(settings);
       let id = concreteInputDeviceId(settings);
@@ -214,6 +227,7 @@ export class LocalMicCheck {
       this.checkForeground();
       // Device labels can become available during the worklet warm-up.
       const current = track.getSettings();
+      this.inputProcessing = readInputProcessing(track);
       const currentId = concreteInputDeviceId(current);
       if (currentId) checkSelection(id || p.inputDeviceId, currentId);
       if (
@@ -291,6 +305,7 @@ export class LocalMicCheck {
   private ready() {
     this.publish({
       step: "saved",
+      inputProcessing: this.inputProcessing,
       fallback: this.fallback,
       quiet: this.quiet,
       anonymous: this.anonymous,
@@ -312,6 +327,7 @@ export class LocalMicCheck {
       this.deadline(6, "试听已中断，录音已清除");
       this.publish({
         step: "playing",
+        inputProcessing: this.inputProcessing,
         anonymous: this.anonymous,
         fallback: this.fallback,
         quiet: this.quiet,

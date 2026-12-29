@@ -133,7 +133,7 @@ describe("live source session statistics", () => {
     }
   });
 
-  it("reports incompatible HEVC and ignores misleading metadata or stale fallback fields", async () => {
+  it("accepts OBS HEVC without mistaking profile text for the video codec", async () => {
     const test = harness();
     test.set({
       extra: {
@@ -144,11 +144,12 @@ describe("live source session statistics", () => {
       },
     });
     expect(await test.service.getLiveStatus("room")).toMatchObject({
-      state: "offline",
+      state: "online",
       videoCodec: "H265",
       audioCodec: "Opus",
       sourceHealth: "unknown",
     });
+    test.metricsFetch.mockClear();
     test.set({ extra: { online: false, available: true } });
     expect(await test.service.getLiveStatus("room")).toMatchObject({
       state: "offline",

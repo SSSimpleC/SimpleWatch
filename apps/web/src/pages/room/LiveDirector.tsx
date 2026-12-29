@@ -363,7 +363,10 @@ export function AudienceMonitor({
   const playing = listeners.filter(({ report }) => report.state === "playing");
   const spread = estimateSpread(playing);
   const advice = pipelineAdvice(listeners, trends);
-  const codecAdvice = receiverAdvice(listeners, hevc);
+  const codecAdvice = receiverAdvice(
+    listeners.filter((l) => onlineViewers.includes(l.memberId)),
+    hevc,
+  );
   return (
     <section className="audience-monitor" aria-label="直播接收情况">
       <h2>

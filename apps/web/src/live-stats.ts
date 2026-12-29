@@ -140,7 +140,11 @@ export class LiveStatsSampler {
         ? codec.mimeType.toLowerCase()
         : null;
     const videoCodec =
-      mime === "video/h265" ? "H265" : mime === "video/h264" ? "H264" : null;
+      mime === "video/h265" || mime === "video/hevc"
+        ? "H265"
+        : mime === "video/h264"
+          ? "H264"
+          : null;
     const sample: Sample = {
       id: `${video.id}:${typeof video.ssrc === "number" || typeof video.ssrc === "string" ? video.ssrc : ""}`,
       atMs: finite(video.timestamp) ?? context.atMs,

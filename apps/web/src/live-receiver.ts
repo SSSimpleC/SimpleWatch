@@ -49,7 +49,7 @@ export function receiverLabel(
   if (hevc && receiver === "hevc-decoding") return "正在解码";
   if (hevc && receiver === "hevc-failed") return "未能播放";
   if (receiver === "hevc-listed") return "已声明支持";
-  if (receiver === "hevc-unlisted") return "未声明支持";
+  if (receiver === "hevc-unlisted") return "待实测";
   return "待确认";
 }
 
@@ -58,7 +58,7 @@ export function receiverAdvice(listeners: Listener[], hevc: boolean) {
   if (hevc && failed.length) {
     return (
       failed.map((l) => l.nickname).join("、") +
-      " 未能播放 H.265。建议在 OBS 停止推流，切回 H.264 后重新推流。"
+      " 未能播放 H.265。可先在「连接诊断」检测并重试，仍无画面再切回 H.264。"
     );
   }
   return null;
@@ -73,7 +73,7 @@ export function codecPreview(
   if (tentative.length)
     return (
       tentative.map((l) => l.nickname).join("、") +
-      " 的浏览器未声明支持 H.265 直播，建议选 H.264。"
+      " 暂未报告 H.265 直播能力，开播后仍会尝试接收。"
     );
   if (
     onlineIds.length > 0 &&
@@ -84,5 +84,5 @@ export function codecPreview(
     )
   )
     return "当前观众的浏览器均声明支持 H.265，实际兼容性以开播后为准。";
-  return "尚未确认全部观众的 H.265 兼容性，推荐 H.264。";
+  return "尚未确认全部观众的 H.265 兼容性，开播后查看实收。";
 }

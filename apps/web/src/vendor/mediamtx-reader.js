@@ -4,7 +4,7 @@
 /**
  * @callback OnError
  * @param {string} err - error.
- * @param {'hevc'} [reason] - required HEVC video was not negotiated.
+ * @param {'hevc-offer'|'hevc-answer'} [reason] - HEVC unavailable at this SDP stage.
  */
 
 /**
@@ -105,7 +105,40 @@ class MediaMTXWebRTCReader {
 
   // Receiver capabilities are only a hint. Verify the payload is actually
   // offered/accepted on a live video m-line, not in an unrelated section.
-  static #missingHevc = new Error('H.265 video not negotiated');
+  static #noHevcOffer = new Error('H.265 video not offered');
+  static #noHevcAnswer = new Error('H.265 video not accepted');
+
+  // No setLocalDescription here: the local diagnostic uses exactly the same
+  // offer path without gathering ICE candidates or signalling to a server.
+  static async receiverOffer(pc, video, hevc) {
+    const offer = await pc.createOffer();
+    if (!hevc || MediaMTXWebRTCReader.#hasHevc(offer.sdp, true)) return offer;
+    // Some engines omit optional formats in their initial offer. Ask the
+    // browser itself to prioritise its native decoders, once, without ever
+    // manufacturing a payload type, fmtp or a codec it doesn't implement.
+    if (typeof video?.setCodecPreferences === 'function' && pc.signalingState !== 'closed') {
+      try {
+        const codecs = RTCRtpReceiver.getCapabilities('video')?.codecs ?? [];
+        const isHevc = c => /^video\/(?:h265|hevc)$/i.test(c.mimeType);
+        const native = codecs.filter(isHevc);
+        if (native.length) {
+          video.setCodecPreferences([...native, ...codecs.filter(c => !isHevc(c))]);
+          return await pc.createOffer();
+        }
+      } catch {
+        // A rejected preference must not turn a missing profile into a retry loop.
+      }
+    }
+    return offer;
+  }
+
+  static async canOfferHevc(pc) {
+    const video = pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    pc.createDataChannel('');
+    const offer = await MediaMTXWebRTCReader.receiverOffer(pc, video, true);
+    return MediaMTXWebRTCReader.#hasHevc(offer.sdp, true);
+  }
 
   static #hasHevc(sdp, local) {
     const [session, ...media] = sdp.split(/^m=/m);
@@ -114,8 +147,19 @@ class MediaMTXWebRTCReader {
       const [header, ...attributes] = section.split(/\r?\n/);
       const [kind, port, , ...ids] = header.split(/\s+/);
       const mode = direction(section) ?? direction(session);
-      if (kind !== 'video' || !Number(port) || mode === 'inactive'
+      if (kind !== 'video' || !/^\d+$/.test(port) || mode === 'inactive'
         || mode === (local ? 'sendonly' : 'recvonly')) return false;
+      // RFC 9143 §7.2 and RFC 8843: zero is not rejection when a bundled
+      // media section explicitly inherits the transport of its BUNDLE tag.
+      if (Number(port) === 0) {
+        const mid = /^a=mid:([^\s]+)\r?$/m.exec(section)?.[1];
+        if (!mid || !attributes.includes('a=bundle-only')) return false;
+        const group = session.split(/\r?\n/).find(line =>
+          line.startsWith('a=group:BUNDLE ') && line.trim().split(/\s+/).slice(2).includes(mid));
+        const tag = group?.split(/\s+/)[1];
+        if (!tag || !media.some(line => /^[^\s]+ [1-9]\d* /.test(line)
+          && line.split(/\r?\n/).includes('a=mid:' + tag))) return false;
+      }
       return attributes.some((line) => {
         const match = /^a=rtpmap:(\d+)\s+H265\/90000\s*$/i.exec(line);
         return match && ids.includes(match[1]);
@@ -224,7 +268,8 @@ class MediaMTXWebRTCReader {
 
       if (this.conf.onError !== undefined) {
         const message = this.conf.autoRetry === false ? String(err) : `${err}, retrying in some seconds`;
-        if (err === MediaMTXWebRTCReader.#missingHevc) this.conf.onError(message, 'hevc');
+        if (err === MediaMTXWebRTCReader.#noHevcOffer) this.conf.onError(message, 'hevc-offer');
+        else if (err === MediaMTXWebRTCReader.#noHevcAnswer) this.conf.onError(message, 'hevc-answer');
         else this.conf.onError(message);
       }
     }
@@ -291,7 +336,7 @@ class MediaMTXWebRTCReader {
     });
 
     const direction = 'recvonly';
-    this.pc.addTransceiver('video', { direction });
+    const video = this.pc.addTransceiver('video', { direction });
     this.pc.addTransceiver('audio', { direction });
     // Leave the browser's adaptive jitter buffer in control. Zero or a forced
     // target is not an end-to-end latency guarantee and can reduce stability.
@@ -304,11 +349,12 @@ class MediaMTXWebRTCReader {
     this.pc.ontrack = (evt) => this.#onTrack(evt);
     this.pc.ondatachannel = (evt) => this.#onDataChannel(evt);
 
-    return this.pc.createOffer()
+    return MediaMTXWebRTCReader.receiverOffer(this.pc, video, this.conf.requireH265)
       .then((offer) => {
+        if (this.state !== 'running') throw new Error('closed');
         offer.sdp = MediaMTXWebRTCReader.#editOffer(offer.sdp);
         if (this.conf.requireH265 && !MediaMTXWebRTCReader.#hasHevc(offer.sdp, true)) {
-          throw MediaMTXWebRTCReader.#missingHevc;
+          throw MediaMTXWebRTCReader.#noHevcOffer;
         }
         this.offerData = MediaMTXWebRTCReader.#parseOffer(offer.sdp);
 
@@ -366,16 +412,12 @@ class MediaMTXWebRTCReader {
     }
 
     if (this.conf.requireH265 && !MediaMTXWebRTCReader.#hasHevc(answer, false)) {
-      throw MediaMTXWebRTCReader.#missingHevc;
+      throw MediaMTXWebRTCReader.#noHevcAnswer;
     }
     return this.pc.setRemoteDescription(new RTCSessionDescription({
       type: 'answer',
       sdp: answer,
     }))
-      .catch((err) => {
-        if (this.conf.requireH265) throw MediaMTXWebRTCReader.#missingHevc;
-        throw err;
-      })
       .then(() => {
         if (this.state !== 'running') {
           return;

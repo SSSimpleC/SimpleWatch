@@ -33,8 +33,9 @@ SALON_LOGOUT_PAIR = Path("/opt/simplewatch/releases/20261228-prism-6a465601516d/
 SHIELD_PAIR = Path("/opt/simplewatch/releases/20261228-prism-f4341b5d4189/ops/compose.player.json")
 DECK_PAIR = Path("/opt/simplewatch/releases/20261228-prism-eedca0534c63/ops/compose.player.json")
 CHANNEL_BASE_PAIR = Path("/opt/simplewatch/releases/20261228-prism-40f54631fb00/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261229-prism-5f3a492f0d69/ops/compose.player.json")
-OLD_IMAGE = "sha256:4879f577f9c73d1e4de013c6b9171b2b7c8273c17437cc296fda57811297a9c8"
+CHANNEL_PAIR = Path("/opt/simplewatch/releases/20261229-prism-5f3a492f0d69/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261229-prism-0f9335f6b315/ops/compose.player.json")
+OLD_IMAGE = "sha256:9c28effce1576343bc9882ae85a97ed871a892014fed37c7c72482cf84bb4152"
 release = Path(sys.argv[1]).resolve()
 if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261229-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
@@ -139,7 +140,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, DECK_PAIR, CHANNEL_BASE_PAIR, PREVIOUS_PAIR]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, DECK_PAIR, CHANNEL_BASE_PAIR, CHANNEL_PAIR, PREVIOUS_PAIR]
 compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
 for layer in layers:
     compose.extend(["-f", str(layer)])

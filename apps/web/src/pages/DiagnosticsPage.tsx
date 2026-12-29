@@ -9,6 +9,7 @@ import {
   serializePlayerReport,
 } from "../player-report.js";
 import { SoundNavigation, useSoundAccount } from "./SettingsPage.js";
+import { HevcCheck } from "./HevcCheck.js";
 
 function captureSnapshot() {
   const report = serializePlayerReport({
@@ -195,6 +196,7 @@ export function DiagnosticsPage() {
             />
           </section>
         )}
+        <HevcCheck />
         <div className="sound-desk health-desk">
           <section
             className="sound-channel health-browser"

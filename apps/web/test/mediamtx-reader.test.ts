@@ -58,12 +58,30 @@ function harness(
   deleteFails = false,
   localSdp = offer,
   requireH265 = false,
+  native?: {
+    codecs: Array<{ mimeType: string }>;
+    nextOffer?: string;
+    rejectOffer?: boolean;
+    rejectAnswer?: boolean;
+  },
 ) {
   const peers: FakePeer[] = [];
+  const choose = vi.fn(() => {
+    if (native?.rejectOffer) throw Error("preference unavailable");
+  });
   class Peer extends FakePeer {
     public constructor() {
       super();
       this.createOffer.mockResolvedValue({ sdp: localSdp });
+      if (native) {
+        this.addTransceiver.mockReturnValue({ setCodecPreferences: choose });
+        if (native.nextOffer)
+          this.createOffer
+            .mockResolvedValueOnce({ sdp: localSdp })
+            .mockResolvedValue({ sdp: native.nextOffer });
+        if (native.rejectAnswer)
+          this.setRemoteDescription.mockRejectedValue(new Error("ICE failed"));
+      }
       peers.push(this);
     }
   }
@@ -93,6 +111,7 @@ function harness(
     {
       window,
       RTCPeerConnection: Peer,
+      RTCRtpReceiver: { getCapabilities: () => native },
       RTCSessionDescription: class {
         public constructor(public readonly init: unknown) {}
       },
@@ -115,7 +134,16 @@ function harness(
     onTrack,
     onError,
   });
-  return { reader, peers, fetch, schedule, onTrack, onError };
+  return {
+    reader,
+    peers,
+    fetch,
+    schedule,
+    onTrack,
+    onError,
+    choose,
+    Reader: window.MediaMTXWebRTCReader,
+  };
 }
 
 describe("MediaMTX reader single recovery owner", () => {
@@ -150,7 +178,7 @@ describe("MediaMTX reader single recovery owner", () => {
   ])("does not post an unusable offer for HEVC %#", async (local) => {
     const t = harness(undefined, false, local, true);
     await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
-    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc");
+    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc-offer");
     expect(t.fetch.mock.calls.map(([, init]) => init.method)).toEqual([
       "OPTIONS",
     ]);
@@ -166,7 +194,7 @@ describe("MediaMTX reader single recovery owner", () => {
   ])("closes the session on an incompatible HEVC answer %#", async (remote) => {
     const t = harness(answer(remote), false, both, true);
     await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
-    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc");
+    expect(t.onError.mock.calls[0]?.[1]).toBe("hevc-answer");
     expect(t.peers[0]?.setRemoteDescription).not.toHaveBeenCalled();
     t.reader.close();
     expect(t.fetch.mock.calls.map(([, init]) => init.method)).toEqual([
@@ -175,6 +203,89 @@ describe("MediaMTX reader single recovery owner", () => {
       "DELETE",
     ]);
   });
+  const native = [
+    { mimeType: "video/VP8" },
+    { mimeType: "video/H265" },
+    { mimeType: "video/rtx" },
+  ];
+  it("obtains a native HEVC preference after an incomplete first offer, without inventing a payload", async () => {
+    const t = harness(answer(hevc), false, offer, true, {
+      codecs: native,
+      nextOffer: both,
+    });
+    await vi.waitFor(() =>
+      expect(t.peers[0]?.setRemoteDescription).toHaveBeenCalledOnce(),
+    );
+    expect(t.peers[0]?.createOffer).toHaveBeenCalledTimes(2);
+    expect(t.choose).toHaveBeenCalledExactlyOnceWith([
+      native[1],
+      native[0],
+      native[2],
+    ]);
+    expect(t.fetch.mock.calls.map(([, i]) => i.method)).toEqual([
+      "OPTIONS",
+      "POST",
+    ]);
+    expect(t.onError).not.toHaveBeenCalled();
+    t.reader.close();
+  });
+  it.each([false, true])(
+    "cannot force absent video formats when a second native offer or preference fails (%s)",
+    async (rejectOffer) => {
+      const t = harness(undefined, false, offer, true, {
+        codecs: native,
+        rejectOffer,
+      });
+      await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+      expect(t.choose).toHaveBeenCalledOnce();
+      expect(t.fetch.mock.calls.map(([, i]) => i.method)).toEqual(["OPTIONS"]);
+      expect(t.onError.mock.calls[0]?.[1]).toBe("hevc-offer");
+      t.reader.close();
+    },
+  );
+  it("does not label remote description errors as a decoder problem", async () => {
+    const t = harness(answer(hevc), false, both, true, {
+      codecs: native,
+      rejectAnswer: true,
+    });
+    await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+    expect(t.onError.mock.calls[0]?.[1]).toBeUndefined();
+    expect(t.choose).not.toHaveBeenCalled();
+    expect(t.fetch.mock.calls.map(([, i]) => i.method)).toEqual([
+      "OPTIONS",
+      "POST",
+      "DELETE",
+    ]);
+    t.reader.close();
+  });
+  const bundle = (base: string) =>
+    base
+      .replace("v=0", "v=0\r\na=group:BUNDLE audio0 v1")
+      .replace("m=video 9", "m=video 0")
+      .replace("a=rtpmap:96", "a=mid:v1\r\na=bundle-only\r\na=rtpmap:96")
+      .replace("a=rtpmap:111", "a=mid:audio0\r\na=rtpmap:111");
+  it("accepts a bundle-only video section inheriting a real transport", async () => {
+    const t = harness(answer(bundle(hevc)), false, bundle(both), true);
+    await vi.waitFor(() =>
+      expect(t.peers[0]?.setRemoteDescription).toHaveBeenCalledOnce(),
+    );
+    expect(t.onError).not.toHaveBeenCalled();
+    t.reader.close();
+  });
+  it.each([
+    bundle(both).replace("a=bundle-only", "a=sendrecv"),
+    bundle(both).replace("audio0 v1", "audio0 v2"),
+    bundle(both).replace("m=audio 9", "m=audio 0"),
+    bundle(both).replace("audio0 v1", "v1 audio0"),
+  ])(
+    "rejects a disabled video section with no usable BUNDLE tag %#",
+    async (local) => {
+      const t = harness(undefined, false, local, true);
+      await vi.waitFor(() => expect(t.onError).toHaveBeenCalledOnce());
+      expect(t.onError.mock.calls[0]?.[1]).toBe("hevc-offer");
+      t.reader.close();
+    },
+  );
   it("does not label a permission error as incompatible HEVC", async () => {
     const t = harness(
       Promise.resolve(new Response(null, { status: 403 })),

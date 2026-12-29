@@ -1,4 +1,5 @@
 import type { LiveStatus } from "./api.js";
+import type { LiveViewerStats } from "./live-stats.js";
 
 type Signal = Pick<LiveStatus, "sourceType" | "videoCodec">;
 
@@ -22,8 +23,67 @@ export function liveSignalChange(
   return { signal: next, replace };
 }
 
-export const hevcRetryNotice =
-  "当前设备未能播放 H.265。可点击「观看直播」重试，或请主持人切回 H.264 重新推流。";
+export type HevcFailure = "hevc-offer" | "hevc-answer" | "hevc-decode";
+
+export function hevcNotice(reason: HevcFailure): string {
+  switch (reason) {
+    case "hevc-offer":
+      return "浏览器本次未提供 H.265 直播接收格式。请在「诊断」检测，检查图形加速后重试。";
+    case "hevc-answer":
+      return "本次直播未协商到 H.265 视频轨，请重新连接。";
+    case "hevc-decode":
+      return "浏览器未能解出 H.265 画面。请在「诊断」检测，检查图形加速和解码组件后重试。";
+  }
+}
+
+// A timeout, a late ICE connection or missing counters alone do not implicate HEVC.
+// Require inbound complete video frames, growing payload, no observed decode and a
+// fresh, foreground measurement from the current reader.
+export function hasUndecodedHevc(
+  sample: Pick<
+    LiveViewerStats,
+    | "videoCodec"
+    | "videoDataGrowing"
+    | "receivedFramesPerSecond"
+    | "decodedFramesPerSecond"
+  > | null,
+  ageMs: number,
+): boolean {
+  return (
+    !!sample &&
+    ageMs >= 0 &&
+    ageMs <= 2500 &&
+    sample.videoCodec === "H265" &&
+    sample.videoDataGrowing &&
+    (sample.receivedFramesPerSecond ?? 0) > 0 &&
+    sample.decodedFramesPerSecond === 0
+  );
+}
+
+export function noVodPicture(
+  video: Pick<
+    HTMLVideoElement,
+    | "paused"
+    | "seeking"
+    | "readyState"
+    | "videoWidth"
+    | "videoHeight"
+    | "currentTime"
+    | "error"
+  >,
+  playedSince: number,
+) {
+  if (
+    video.paused ||
+    video.seeking ||
+    video.error ||
+    video.readyState < 2 ||
+    video.videoWidth ||
+    video.videoHeight
+  )
+    return false;
+  return Number.isFinite(playedSince) && video.currentTime - playedSince >= 3;
+}
 
 export function reportCodec(codec: string | undefined | null) {
   return codec === "H265" ? "hevc" : codec === "H264" ? "h264" : null;

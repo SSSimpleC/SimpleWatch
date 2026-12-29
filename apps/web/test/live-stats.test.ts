@@ -58,6 +58,7 @@ function context(
 describe("live statistics windows", () => {
   it.each([
     ["video/H265", "H265"],
+    ["video/HEVC", "H265"],
     ["VIDEO/h264", "H264"],
     ["audio/opus", null],
     ["video/rtx", null],

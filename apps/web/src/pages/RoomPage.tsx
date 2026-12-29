@@ -47,7 +47,10 @@ import { adminQueryKeys, hasHostControls } from "../admin-data.js";
 import { decideProgramTrack, replaceRetryTimer } from "../live-program.js";
 import { LiveStatsSampler, type LiveViewerStats } from "../live-stats.js";
 import {
-  hevcRetryNotice,
+  hasUndecodedHevc,
+  hevcNotice,
+  noVodPicture,
+  type HevcFailure,
   liveSignalChange,
   reportCodec,
 } from "../live-video.js";
@@ -255,6 +258,10 @@ export function RoomPage() {
   const latestLiveSource = useRef<LiveStatus | undefined>(undefined);
   const pendingFreezesRef = useRef<number | null>(null);
   const firstFrameTimer = useRef(0);
+  const hevcProblem = useRef<HevcFailure>("hevc-offer");
+  const undecodedWindows = useRef(0);
+  const vodPlayStart = useRef<number | null>(null);
+  const [missingVodVideo, setMissingVodVideo] = useState(false);
   const liveAccessRequest = useRef<AbortController | null>(null);
   const liveClockRef = useRef(new LiveFrameClock());
   const frameRef = useRef<{
@@ -1474,7 +1481,7 @@ export function RoomPage() {
           liveRetryBlockedRef.current === "permission"
             ? "直播访问权限已失效，请返回门厅确认当前设备席位"
             : liveRetryBlockedRef.current === "hevc"
-              ? hevcRetryNotice
+              ? hevcNotice(hevcProblem.current)
               : "信号已恢复，请点击「观看直播」",
         );
       }
@@ -1695,6 +1702,8 @@ export function RoomPage() {
       frameRef.current = null;
       frameObservedAtMsRef.current = null;
       resetVodEffectCounters();
+      vodPlayStart.current = null;
+      setMissingVodVideo(false);
       transportWake.clear();
       vodControllerRef.current?.reset();
       seekDraftRef.current = null;
@@ -2357,15 +2366,19 @@ export function RoomPage() {
     if (event !== "periodic") writeProgramDiagnostics(video, event);
   }
 
-  function stopHevcPlayback(generation: number) {
+  function stopHevcPlayback(
+    generation: number,
+    reason: HevcFailure = "hevc-decode",
+  ) {
     if (generation !== liveReaderGenerationRef.current) return;
     closeLiveProgram();
     if (viewerPausedRef.current || !programEnabledRef.current) return;
     liveRetryBlockedRef.current = "hevc";
     liveStateRef.current = "error";
     setLiveProgramState("error");
-    setLiveNotice(hevcRetryNotice);
-    recordPlayerEvent("live-hevc-unavailable");
+    hevcProblem.current = reason;
+    setLiveNotice(hevcNotice(reason));
+    recordPlayerEvent("live-" + reason);
   }
 
   function confirmLegacyLivePlayback(video: HTMLVideoElement) {
@@ -2404,8 +2417,19 @@ export function RoomPage() {
       )
         return;
       if (readerSignal.current.videoCodec === "H265" && liveReaderRef.current) {
-        if (seesPageFrames()) stopHevcPlayback(generation);
-        return;
+        if (!seesPageFrames()) return;
+        if (
+          undecodedWindows.current >= 3 &&
+          hasUndecodedHevc(
+            liveStatsRef.current,
+            performance.now() - liveSampleAtRef.current,
+          ) &&
+          !liveHasFrameRef.current &&
+          !videoRef.current?.videoWidth
+        ) {
+          stopHevcPlayback(generation);
+          return;
+        }
       }
       scheduleLiveRetry("直播首帧等待超时，正在恢复连接");
     }, 12_000);
@@ -2464,6 +2488,7 @@ export function RoomPage() {
       await import("../vendor/mediamtx-reader.js");
       if (generation !== liveReaderGenerationRef.current) return;
       const requireH265 = readerSignal.current.videoCodec === "H265";
+      if (requireH265) watchForLiveFrame(generation);
       const reader = new window.MediaMTXWebRTCReader({
         url: credential.url,
         user: "",
@@ -2526,6 +2551,8 @@ export function RoomPage() {
             stream.getVideoTracks().length !== 1
           )
             return;
+          if (requireH265 && !liveHasFrameRef.current)
+            watchForLiveFrame(generation);
           void video
             .play()
             .then(() => {
@@ -2560,7 +2587,7 @@ export function RoomPage() {
             });
         },
         onError: (_error, reason) => {
-          if (reason === "hevc") return stopHevcPlayback(generation);
+          if (reason) return stopHevcPlayback(generation, reason);
           if (generation === liveReaderGenerationRef.current)
             scheduleLiveRetry("直播信号中断，正在恢复连接");
         },
@@ -2641,11 +2668,7 @@ export function RoomPage() {
     liveStateRef.current = "error";
     setLiveProgramState("error");
     setLiveNotice(
-      retry
-        ? message
-        : readerSignal.current.videoCodec === "H265"
-          ? hevcRetryNotice
-          : "直播自动恢复已达到上限，请检查信号后手动重新连接",
+      retry ? message : "直播自动恢复已达到上限，请检查信号后手动重新连接",
     );
     recordPlayerEvent(retry ? "live-recovery" : "live-recovery-stopped");
     if (!retry) return;
@@ -2662,6 +2685,7 @@ export function RoomPage() {
   }
 
   function clearLiveMeasurements() {
+    undecodedWindows.current = 0;
     liveClockRef.current.clear();
     liveSampleAtRef.current = -Infinity;
     pendingFreezesRef.current = null;
@@ -2739,6 +2763,12 @@ export function RoomPage() {
         (pendingFreezesRef.current ?? 0) + sample.freezes;
     const codecChanged = liveStatsRef.current?.videoCodec !== sample.videoCodec;
     liveStatsRef.current = sample;
+    undecodedWindows.current =
+      !liveHasFrameRef.current &&
+      seesPageFrames() &&
+      hasUndecodedHevc(sample, performance.now() - sampleAt)
+        ? undecodedWindows.current + 1
+        : 0;
     if (videoRef.current) {
       if (codecChanged)
         writeProgramDiagnostics(videoRef.current, "live-inbound-codec");
@@ -3091,6 +3121,27 @@ export function RoomPage() {
   }
 
   function updateProgramMetrics(video: HTMLVideoElement, event: string) {
+    if (
+      video === videoRef.current &&
+      latestSnapshotRef.current?.mode === "vod" &&
+      media.data?.video.codec === "hevc"
+    ) {
+      if (
+        video.videoWidth ||
+        video.error ||
+        video.seeking ||
+        video.paused ||
+        event === "loaded-metadata" ||
+        event === "waiting"
+      ) {
+        vodPlayStart.current = null;
+        if (missingVodVideo) setMissingVodVideo(false);
+      } else if (event === "playing" || event === "time-update") {
+        vodPlayStart.current ??= video.currentTime;
+        if (!missingVodVideo && noVodPicture(video, vodPlayStart.current))
+          setMissingVodVideo(true);
+      }
+    }
     setPlayheadSec(video.currentTime);
     const buffered = bufferedAhead(video);
     setBufferedAheadSec(buffered);
@@ -4071,7 +4122,7 @@ export function RoomPage() {
                                           : liveProgramState === "error"
                                             ? liveRetryBlockedRef.current ===
                                               "hevc"
-                                              ? "H.265 未能播放 · 请主持人切回 H.264"
+                                              ? "本次未能播放 H.265 · 可重试或改用 H.264"
                                               : "直播连接中断"
                                             : "正在连接直播"}
                           </span>
@@ -4104,7 +4155,11 @@ export function RoomPage() {
                     }}
                     onCanPlay={() => reconcileVod("can-play")}
                     onLoadedData={() => reconcileVod("loaded-data")}
-                    onSeeking={() => reconcileVod("seeking")}
+                    onSeeking={() => {
+                      vodPlayStart.current = null;
+                      if (missingVodVideo) setMissingVodVideo(false);
+                      reconcileVod("seeking");
+                    }}
                     onSeeked={() => reconcileVod("seeked")}
                     onTimeUpdate={(event) =>
                       updateProgramMetrics(event.currentTarget, "time-update")
@@ -4502,17 +4557,14 @@ export function RoomPage() {
                 </button>
               </div>
             )}
-            {isVod &&
-              media.data?.video.codec === "hevc" &&
-              !supportsHevcPlayback() && (
-                <div className="room-alert" role="status">
-                  <Icon name="info" size={20} />
-                  <span>
-                    当前浏览器未声明支持 H.265。若出现黑屏，请换用支持 H.265
-                    的设备或浏览器。
-                  </span>
-                </div>
-              )}
+            {isVod && media.data?.video.codec === "hevc" && missingVodVideo && (
+              <div className="room-alert" role="status">
+                <Icon name="info" size={20} />
+                <span>
+                  进度在走，但浏览器没有输出画面。可在「诊断」检测 H.265 播放。
+                </span>
+              </div>
+            )}
             {isVod && highLoadVod && media.data && (
               <div className="room-alert room-load" role="status">
                 <Icon name="info" size={20} />
@@ -4922,15 +4974,6 @@ export function RoomPage() {
 }
 function envelope(roomId: string, type: string, payload: unknown) {
   return { v: 1, type, id: uuidv7(), roomId, sentAtMs: Date.now(), payload };
-}
-
-function supportsHevcPlayback(): boolean {
-  if (typeof document === "undefined") return false;
-  const video = document.createElement("video");
-  return Boolean(
-    video.canPlayType('video/mp4; codecs="hvc1"') ||
-    video.canPlayType('video/mp4; codecs="hev1"'),
-  );
 }
 
 function clamp(value: number, minimum: number, maximum: number): number {

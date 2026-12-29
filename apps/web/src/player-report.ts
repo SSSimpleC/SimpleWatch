@@ -45,6 +45,9 @@ const events = new Set([
   "snapshot-accepted",
   "live-recovery",
   "live-buffer-rejoin",
+  "live-hevc-offer",
+  "live-hevc-answer",
+  "live-hevc-decode",
   "live-recovery-stopped",
   "media-stalled",
   ...[

@@ -1,10 +1,10 @@
 import { api } from "./api.js";
-import type { VoiceBootstrap } from "./voice-credentials.js";
+import type { ScreeningBootstrap } from "./voice-credentials.js";
 import { currentSessionGeneration } from "./session-generation.js";
 
 type Pending = {
   controller: AbortController;
-  read: Promise<VoiceBootstrap>;
+  read: Promise<ScreeningBootstrap>;
   subscribers: number;
 };
 
@@ -17,10 +17,10 @@ export function refreshSeat(
   roomId: string,
   stamp: string | null | undefined,
   signal: AbortSignal,
-): Promise<VoiceBootstrap> {
+): Promise<ScreeningBootstrap> {
   signal.throwIfAborted();
   const path = `/api/v1/rooms/${roomId}/bootstrap`;
-  if (!stamp) return api<VoiceBootstrap>(path, { signal });
+  if (!stamp) return api<ScreeningBootstrap>(path, { signal });
   const key = JSON.stringify([currentSessionGeneration(), roomId, stamp]);
   let pending = reads.get(key);
   if (!pending) {
@@ -28,7 +28,7 @@ export function refreshSeat(
     const task = {
       controller,
       subscribers: 0,
-      read: api<VoiceBootstrap>(path, {
+      read: api<ScreeningBootstrap>(path, {
         signal: controller.signal,
         headers: { "x-expected-seat": stamp },
       }),

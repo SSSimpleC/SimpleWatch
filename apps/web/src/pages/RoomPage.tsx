@@ -74,26 +74,23 @@ import {
 export { classifyViewerHealth, type LiveViewerStats } from "../live-stats.js";
 import { averageBitrateMbps, isHighLoadVod } from "../media-performance.js";
 import {
-  getMicrophoneGain,
   programOutputVolume,
   subscribeAudioPreferenceResets,
   withParticipantVolume,
 } from "../preferences.js";
 import { useAudioPreferences } from "../use-audio-preferences.js";
-import { useRoomVoice } from "../use-room-voice.js";
+import { usePlayerChannel } from "../VoiceChannel.js";
+import { channelSessionPath } from "../channel-access.js";
+import { ChannelPeers } from "../components/ChannelDock.js";
 import {
-  requestSeatCredential,
-  type VoiceBootstrap,
+  requestShareCredential,
+  type ScreeningBootstrap,
 } from "../voice-credentials.js";
 import { VoicePanel } from "../components/VoicePanel.js";
 import { BackgroundCall } from "./room/BackgroundCall.js";
 import { StudioReturn } from "./room/StudioReturn.js";
-import {
-  getStudioTask,
-  releaseStudioTransfer,
-} from "./admin/studio-transfer.js";
+import { releaseStudioTransfer } from "./admin/studio-transfer.js";
 import { sinkWarning } from "../voice/output-device.js";
-import { enumerateVoiceDevices } from "../voice/policy.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { Projector } from "../components/Projector.js";
 import { confirmAction } from "../components/ConfirmAction.js";
@@ -155,7 +152,7 @@ const stalledNotice = "画面已停，自动恢复次数已用完。请点击「
 export function liveCloseCopy(source: LiveStatus["sourceType"]) {
   if (source === "tab")
     return {
-      confirm: "网页共享和通话将停止，所有成员将离开。",
+      confirm: "网页共享将停止，所有人离开放映室。语音通话继续。",
       unconfirmed: "关房尚未确认。请在放映控制检查房间状态。",
     };
   const stopObs =
@@ -163,7 +160,7 @@ export function liveCloseCopy(source: LiveStatus["sourceType"]) {
       ? "请在 OBS 中停止推流。"
       : "如使用 OBS，请在 OBS 中停止推流。";
   return {
-    confirm: "所有成员将离开，通话和本场直播将结束。" + stopObs,
+    confirm: "本场直播将结束，语音通话继续。" + stopObs,
     unconfirmed: "关房尚未确认。" + stopObs + "请在放映控制检查房间状态。",
   };
 }
@@ -200,6 +197,7 @@ export function RoomPage() {
   const [mayRetryEntry, setMayRetryEntry] = useState(false);
   const [error, setError] = useState("");
   const [liveNotice, setLiveNotice] = useState("");
+  const [liveStalled, setLiveStalled] = useState(false);
   const latestPlayerBuild = usePlayerBuild();
   const [reportCopyState, setReportCopyState] = useState("");
   const [reportText, setReportText] = useState("");
@@ -366,32 +364,13 @@ export function RoomPage() {
   const [transientVoiceVolumes, setTransientVoiceVolumes] = useState<
     Record<string, number>
   >({});
-  const [inputDevices, setInputDevices] = useState<
-    Array<{ deviceId: string; label: string }>
-  >([]);
-  const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const present =
     joined &&
     !!memberId &&
     snapshot?.roomId === roomId &&
     snapshot.status === "active" &&
     snapshot.members.some((entry) => entry.id === memberId);
-  const voice = useRoomVoice({
-    seatStamp,
-    accountId: account?.id ?? null,
-    roomId,
-    memberId,
-    enabled: present,
-    away,
-    members: snapshot?.members ?? [],
-    preferences,
-    transientVolumes: transientVoiceVolumes,
-    onBootstrap: (bootstrap) => {
-      setAccount(bootstrap.account);
-      setRoomCsrf(bootstrap.csrfToken);
-      acceptRoomSnapshot(bootstrap.snapshot);
-    },
-  });
+  const { voice, dock, embedded } = usePlayerChannel(joined && !away);
   const voiceState = voice.state.connection;
   const routeWarning = sinkWarning[voice.state.sink ?? "default"];
   const interruptedAudio =
@@ -399,24 +378,6 @@ export function RoomPage() {
     (voice.state.output === "interrupted" || voice.state.output === "failed");
   const hearingSuspended = Boolean(routeWarning) || interruptedAudio;
   const anyoneSpeaking = voice.anyoneSpeaking;
-  useLayoutEffect(() => {
-    const mixer = call?.mixer;
-    const entry = call?.entry;
-    if (!mixer || !entry || !away || !present) return;
-    entry.current = voice.changeEntry;
-    mixer.current = voice.changePreferences;
-    return () => {
-      mixer.current = null;
-      entry.current = null;
-    };
-  }, [
-    call?.mixer,
-    call?.entry,
-    away,
-    present,
-    voice.changePreferences,
-    voice.changeEntry,
-  ]);
   // Keyed video and control elements are replaced on a new film. The local
   // mix belongs to the listener, not the current media or the WHEP reader.
   const programMix = useRef({
@@ -424,17 +385,7 @@ export function RoomPage() {
     priming: false,
   });
   const tabPublisher = useRef<{ stop(): void } | null>(null);
-  const mic = voice.state.microphone;
-  const micLive =
-    mic === "armed" || mic === "transmitting" || mic === "requesting";
-  const ongoingCall =
-    voiceState === "connected" ||
-    voiceState === "reconnecting" ||
-    voiceState === "connecting";
-  const keepRoom =
-    present &&
-    !closingRoom &&
-    (micLive || preferences.microphoneOnEntry || sharing || ongoingCall);
+  const keepRoom = present && !closingRoom;
   const retain = call?.retain;
   // Mark only a live, already mounted seat. Browser Back and Forward can
   // move to a tool page without ever clicking one of our links.
@@ -445,42 +396,17 @@ export function RoomPage() {
       dropCall.current?.();
   }, [keepRoom, away, retain, closingRoom]);
   useLayoutEffect(() => {
-    const check = call?.detachForCheck;
-    if (!check || !away || !present) return;
-    check.current = () => {
-      if (
-        !guardCurrentSeat()() ||
-        closingRoomRef.current ||
-        micLive ||
-        sharing ||
-        tabPublisher.current ||
-        isProgramInPictureInPicture(videoRef.current) ||
-        getStudioTask()
-      )
-        return false;
-      sendPlaybackProgress(false);
-      stopRoomMedia();
-      void voice.disconnect();
-      dropCall.current?.();
-      return true;
-    };
-    return () => {
-      check.current = null;
-    };
-  }, [call?.detachForCheck, away, present, micLive, sharing, voice.disconnect]);
-  useLayoutEffect(() => {
     const release = call?.releaseRoom;
     if (!release || !away || !present) return;
     release.current = (id) => {
       if (id !== roomId) return;
       sendPlaybackProgress(false);
       stopRoomMedia();
-      void voice.disconnect();
     };
     return () => {
       release.current = null;
     };
-  }, [call?.releaseRoom, away, present, roomId, voice.disconnect]);
+  }, [call?.releaseRoom, away, present, roomId]);
   const pendingProgramCommandsRef = useRef(new PendingProgramCommands());
   const activationTriggerRef = useRef<HTMLElement | null>(null);
   const activationStillValid = useRef<(() => boolean) | null>(null);
@@ -706,7 +632,7 @@ export function RoomPage() {
     !syncFailed &&
     !programBlocked &&
     !error &&
-    liveNotice !== stalledNotice &&
+    !liveStalled &&
     !closingRoom &&
     !reclaimingSync &&
     playbackComparison !== "native" &&
@@ -726,7 +652,7 @@ export function RoomPage() {
           (programEnabled && vodStatus?.phase !== "autoplay-blocked")
         : liveProgramState === "playing" || liveProgramState === "paused"),
     canControl: hostControlsReady && isVod,
-    keyToTalk: preferences.pushToTalk,
+    keyToTalk: dock.joined && preferences.pushToTalk,
     onTogglePlayback: () => void toggleVodPlayback(),
     onSkip: (delta) => commitSeek(displayedPositionSec + delta),
   });
@@ -787,9 +713,10 @@ export function RoomPage() {
   useEffect(() => {
     let active = true;
     const generation = currentSessionGeneration();
-    const request = openScreenRequest<VoiceBootstrap>(
+    const request = openScreenRequest<ScreeningBootstrap>(
       `/api/v1/rooms/${roomId}/bootstrap`,
     );
+    let cancelVoiceRestore: (() => void) | undefined;
     void request.response
       .then((bootstrap) => {
         if (!active || generation !== currentSessionGeneration()) return;
@@ -804,6 +731,25 @@ export function RoomPage() {
       })
       .catch((reason: unknown) => {
         if (!active || generation !== currentSessionGeneration()) return;
+        // An expired screening link is not a logout. Recover only the
+        // authenticated account, without allocating a new film seat.
+        const needsAccount = () =>
+          active &&
+          generation === currentSessionGeneration() &&
+          !useSession.getState().signedOut &&
+          !useSession.getState().account;
+        if (needsAccount()) {
+          const restore =
+            openScreenRequest<Pick<ScreeningBootstrap, "account">>(
+              channelSessionPath,
+            );
+          cancelVoiceRestore = () => restore.cancel();
+          void restore.response
+            .then((value) => {
+              if (value?.account && needsAccount()) setAccount(value.account);
+            })
+            .catch(() => undefined);
+        }
         if (
           reason instanceof ApiError &&
           [400, 401, 403, 404, 410].includes(reason.status)
@@ -821,6 +767,7 @@ export function RoomPage() {
     return () => {
       active = false;
       request.cancel();
+      cancelVoiceRestore?.();
     };
   }, [roomId, setAccount, setMemberId, setRoomCsrf, entryAttempt]);
 
@@ -851,32 +798,6 @@ export function RoomPage() {
     snapshot?.media?.id,
     snapshot?.mode,
   ]);
-
-  useEffect(() => {
-    let active = true;
-    let lastRead = 0;
-    const refresh = () => {
-      const request = ++lastRead;
-      void enumerateVoiceDevices().then((devices) => {
-        if (active && request === lastRead && devices) {
-          setOutputDevices(
-            devices.filter((device) => device.kind === "audiooutput"),
-          );
-          setInputDevices(
-            devices
-              .filter((device) => device.kind === "audioinput")
-              .map(({ deviceId, label }) => ({ deviceId, label })),
-          );
-        }
-      });
-    };
-    refresh();
-    navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
-    return () => {
-      active = false;
-      navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
-    };
-  }, [voice.state.microphone]);
 
   useEffect(() => {
     try {
@@ -1040,7 +961,6 @@ export function RoomPage() {
         if ([4001, 4003, 4010].includes(event.code)) {
           if (event.code !== 4010) releaseStudioTransfer();
           stopRoomMedia();
-          void voice.disconnect();
           if (awayRef.current) {
             dropCall.current?.();
             return;
@@ -1468,6 +1388,7 @@ export function RoomPage() {
         liveHasFrameRef.current = true;
         if (stalledNoticeSent.current) {
           stalledNoticeSent.current = false;
+          setLiveStalled(false);
           setLiveNotice((notice) => (notice === stalledNotice ? "" : notice));
         }
         if (liveStateRef.current !== "playing" && !video.paused) {
@@ -2162,9 +2083,9 @@ export function RoomPage() {
         title: standby ? "退出直播，回到待机？" : "离开直播并切换影片？",
         message:
           tab || sharing || live?.sourceType === "tab"
-            ? "网页共享会停止，房间通话保留。"
+            ? "网页共享会停止，语音通话继续。"
             : live?.sourceType === "obs" || live?.state === "online"
-              ? "服务器会断开本场推流，房间通话保留。"
+              ? "服务器会断开本场推流，语音通话继续。"
               : "继续会结束本场直播，服务器将断开推流。",
         confirm: standby ? "回到待机" : "切换影片",
       });
@@ -2670,6 +2591,7 @@ export function RoomPage() {
   function closeLiveProgram() {
     liveRefreshAfter.current = null;
     stalledNoticeSent.current = false;
+    setLiveStalled(false);
     setLiveNotice("");
     liveAccessRequest.current?.abort();
     liveAccessRequest.current = null;
@@ -2703,6 +2625,7 @@ export function RoomPage() {
     // until the next presented frame or reader replacement.
     if (stalledNoticeSent.current || liveStateRef.current !== "playing") return;
     stalledNoticeSent.current = true;
+    setLiveStalled(true);
     setLiveNotice(stalledNotice);
   }
 
@@ -3269,7 +3192,7 @@ export function RoomPage() {
     if (
       !(await confirmAction({
         title: "移出成员？",
-        message: target.nickname + " 将立即断开放映和语音，本场不能再次加入。",
+        message: target.nickname + " 将离开本场放映，仍可在语音频道通话。",
         confirm: "确认移出",
         danger: true,
       }))
@@ -3317,7 +3240,7 @@ export function RoomPage() {
     if (!active() || !account || !memberId || !snapshot)
       throw new Error("直播席位已变更");
     const seat = { accountId: account.id, memberId, roomId, stamp: seatStamp };
-    return requestSeatCredential(
+    return requestShareCredential(
       seat,
       signal,
       () =>
@@ -3335,7 +3258,7 @@ export function RoomPage() {
     if (
       !(await confirmAction({
         title: "离开放映室？",
-        message: "本场不再自动加入，下次开房时会重新入场。",
+        message: "本场不再自动加入，语音通话继续。",
         confirm: "离开放映室",
         danger: true,
       }))
@@ -3346,7 +3269,6 @@ export function RoomPage() {
     closingRoomRef.current = true;
     setClosingRoom(true);
     stopRoomMedia();
-    const release = voice.disconnect();
     try {
       await requestInSeat<void>(
         {
@@ -3362,8 +3284,6 @@ export function RoomPage() {
         AbortSignal.timeout(12000),
       );
       if (!current()) return;
-      await release;
-      if (!current()) return;
       setMemberId(null);
       void navigate("/", { replace: true });
     } catch (reason) {
@@ -3372,8 +3292,8 @@ export function RoomPage() {
         setClosingRoom(false);
         setError(
           reason instanceof ApiError
-            ? reason.message.replace(/。$/, "") + "。本机已停止播放和通话。"
-            : "本机已停止播放和通话，尚未确认离场。请检查连接后重试。",
+            ? reason.message.replace(/。$/, "") + "。本机已停止播放。"
+            : "本机已停止播放，尚未确认离场。请检查连接后重试。",
         );
       }
     }
@@ -3387,7 +3307,7 @@ export function RoomPage() {
         title: "关闭放映室？",
         message: isLive
           ? liveCloseCopy(latestLiveSource.current?.sourceType).confirm
-          : "放映和语音会同时结束，所有成员将立即离开。",
+          : "所有人将离开放映室，语音通话继续。",
         confirm: "关闭放映室",
         danger: true,
       }))
@@ -3405,7 +3325,6 @@ export function RoomPage() {
     const finalProgress = samplePlaybackProgress(false);
     setClosingRoom(true);
     stopRoomMedia();
-    const release = voice.disconnect();
     try {
       await requestInSeat<void>(
         {
@@ -3423,8 +3342,6 @@ export function RoomPage() {
         csrf,
         AbortSignal.timeout(12000),
       );
-      if (!currentRoom()) return;
-      await release;
       if (currentRoom()) void navigate("/admin", { replace: true });
     } catch (closeError) {
       if (currentRoom()) {
@@ -3442,7 +3359,7 @@ export function RoomPage() {
         else
           setError(
             detail
-              ? detail + "本机已停播和离开通话。"
+              ? detail + "本机已停播。"
               : "本机已停播，关房尚未确认。请在放映控制检查房间状态。",
           );
       }
@@ -3600,7 +3517,7 @@ export function RoomPage() {
     liveState,
     Boolean(liveIssue),
     liveProgramState === "playing" && !isHost ? liveStats : null,
-    !isHost && (liveNotice === stalledNotice || liveProgramState === "error"),
+    !isHost && (liveStalled || liveProgramState === "error"),
   );
   const returnState = { returnTo: "/room/" + roomId };
   const retainCall = (event: React.MouseEvent) => {
@@ -3814,18 +3731,6 @@ export function RoomPage() {
     <>
       {away && (
         <BackgroundCall
-          voice={voice}
-          volume={preferences.callVolume}
-          zeroGain={
-            voice.state.activeInputDeviceId
-              ? getMicrophoneGain(
-                  preferences,
-                  voice.state.activeInputDeviceId,
-                ) === 0
-              : voice.state.temporaryMicGain === 0
-          }
-          hearingSuspended={hearingSuspended}
-          warning={routeWarning}
           onReturn={() => {
             if (call?.beforeReturn.current) call.beforeReturn.current();
             else void navigate(returnState.returnTo, { replace: true });
@@ -3894,7 +3799,7 @@ export function RoomPage() {
               }}
             >
               <Icon name="users" size={19} />
-              <span>{onlinePlaybackEndpoints}</span>
+              <span>{dock.online.length || onlinePlaybackEndpoints}</span>
             </button>
             <button
               type="button"
@@ -4550,7 +4455,8 @@ export function RoomPage() {
               members={snapshot?.members ?? []}
               memberId={memberId}
               isHost={isHost}
-              onlineCount={onlinePlaybackEndpoints}
+              online={dock.online}
+              onAccountVolumeChange={dock.onParticipantVolumeChange}
               managingSeats={managingSeats}
               onManage={() => setManagingSeats((value) => !value)}
               onRemove={(id) => void removeMember(id)}
@@ -4579,76 +4485,17 @@ export function RoomPage() {
                   now={serverClockRef.current.serverNowMs()}
                 />
               )}
-            <VoicePanel
-              preferences={preferences}
-              onPreferencesChange={voice.changePreferences}
-              onEntryChange={voice.changeEntry}
-              selfName={account?.username ?? "自己"}
-              connection={voiceState === "closed" ? "idle" : voiceState}
-              output={voice.state.output}
-              noiseState={voice.state.noiseState ?? "off"}
-              onApplyNoise={voice.applyNoiseNow}
-              microphone={voice.state.microphone}
-              microphoneIssue={voice.state.microphoneIssue ?? null}
-              inputDevices={inputDevices}
-              outputDevices={outputDevices}
-              sink={voice.state.sink ?? "default"}
-              onRetryOutput={voice.retryOutputDevice}
-              restoreBlocked={voice.restoreBlocked}
-              effectiveInputDeviceId={voice.state.activeInputDeviceId}
-              microphoneLevel={voice.state.inputLevel}
-              microphoneOverloaded={voice.state.inputOverloaded}
-              outputOverloaded={voice.state.outputOverloaded}
-              channels={
-                voice.state.captureChannelsConfirmed
-                  ? voice.state.captureChannels
-                  : null
-              }
-              error={voice.state.error}
-              microphoneError={voice.state.microphoneError}
-              diagnostics={
-                voice.diagnostics
-                  ? [
-                      { label: "编码目标", value: "Opus 96 kbps" },
-                      {
-                        label: "实际发送",
-                        value: `${voice.diagnostics.sendBitrateKbps?.toFixed(1) ?? "—"} kbps`,
-                      },
-                      {
-                        label: "实际接收",
-                        value: `${voice.diagnostics.receiveBitrateKbps?.toFixed(1) ?? "—"} kbps`,
-                      },
-                      {
-                        label: "往返",
-                        value: `${voice.diagnostics.roundTripTimeMs?.toFixed(0) ?? "—"} ms`,
-                      },
-                      {
-                        label: "丢包",
-                        value: `${voice.diagnostics.packetLossPercent?.toFixed(1) ?? "—"}%`,
-                      },
-                      {
-                        label: "抖动",
-                        value: `${voice.diagnostics.jitterMs?.toFixed(1) ?? "—"} ms`,
-                      },
-                      {
-                        label: "接收缓冲",
-                        value: `${voice.diagnostics.jitterBufferMs?.toFixed(1) ?? "—"} ms`,
-                      },
-                      {
-                        label: "音频引擎",
-                        value: voice.diagnostics.contextState,
-                      },
-                    ]
-                  : []
-              }
-              onEnableAudio={voice.enableAudio}
-              onToggleMicrophone={voice.toggleMicrophone}
-              onTemporaryGain={voice.changeTemporaryGain}
-              temporaryGain={voice.state.temporaryMicGain ?? 100}
-              onRetry={voice.retry}
-              onTakeover={voice.takeOverTab}
-              onPushToTalk={voice.pressToTalk}
-            />
+            {embedded && dock.joined && !away ? (
+              <VoicePanel
+                {...dock.panel}
+                channel={<ChannelPeers {...dock} />}
+                immersive={immersive}
+              />
+            ) : embedded && !away ? (
+              <div className="voice-panel channel-rejoin">
+                <ChannelPeers {...dock} />
+              </div>
+            ) : null}
           </aside>
           <div className="room-understage">
             {isVod && !picking && hostSelection}

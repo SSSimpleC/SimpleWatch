@@ -20,10 +20,12 @@ export class VoiceTabCoordinator {
     private readonly onYield: () => Promise<void>,
   ) {
     this.name = `simplewatch.voice.owner:${accountId}`;
-    this.channel =
-      typeof BroadcastChannel === "undefined"
-        ? null
-        : new BroadcastChannel(this.name);
+    try {
+      this.channel = new BroadcastChannel(this.name);
+    } catch {
+      // Storage policies can deny the channel while Web Locks still work.
+      this.channel = null;
+    }
     this.channel?.addEventListener("message", this.handleMessage);
   }
 

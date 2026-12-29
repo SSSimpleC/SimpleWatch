@@ -1888,7 +1888,14 @@ async function createClient(
     mediaResponses: [],
     pageErrors: [],
   };
-  page.on("pageerror", (error) => evidence.pageErrors.push(error.message));
+  page.on("pageerror", (error) =>
+    evidence.pageErrors.push(
+      error.message.replace(
+        /([?&](?:access_token|token|s|jwt)=)[^\s&"']+/gi,
+        "$1[redacted]",
+      ),
+    ),
+  );
   page.on("response", (response) => {
     const path = new URL(response.url()).pathname;
     if (path.startsWith("/media-files/") || path.endsWith("/content")) {

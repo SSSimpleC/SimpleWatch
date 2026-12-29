@@ -162,44 +162,8 @@
 .room-call-bar button:hover {
   background: #ffffff20;
 }
-.room-call-bar .call-listen {
-  padding-inline: 12px;
-  color: var(--accent);
-  font-variant-numeric: tabular-nums;
-}
-.room-call-bar .call-offline {
-  color: #ffcca2;
-}
-.room-call-bar .call-listen[data-muted="true"] {
-  color: var(--paper);
-}
-.room-call-bar .call-warning {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: #ffcca2;
-  line-height: 1.45;
-}
-.room-call-bar .call-warning button {
-  flex-shrink: 0;
-}
-.room-call-bar .call-warning [role="alert"] {
-  text-wrap: balance;
-  text-align: center;
-}
-@media (max-width: 760px) {
-  .room-call-bar .call-warning {
-    justify-content: center;
-    flex: 1 1 100%;
-    border-top: 1px solid var(--line);
-    padding: 6px 8px 0;
-  }
-}
 html:has(.room-call-bar) {
   scroll-padding-top: calc(72px + env(safe-area-inset-top, 0px));
-}
-html:has(.room-call-bar .call-warning) {
-  scroll-padding-top: calc(134px + env(safe-area-inset-top, 0px));
 }
 @media (max-width: 520px) {
   .room-call-bar {
@@ -210,19 +174,5 @@ html:has(.room-call-bar .call-warning) {
   .room-call-bar button {
     padding-inline: 9px;
     gap: 4px;
-  }
-}
-@media (max-width: 360px) {
-  .room-call-bar button:not(.call-listen) svg {
-    display: none;
-  }
-}
-@media (max-width: 520px) {
-  .room-call-bar .call-listen:not([data-locked="true"]) span {
-    display: none;
-  }
-  .room-call-bar .call-listen:not([data-locked="true"]) {
-    width: 44px;
-    padding-inline: 0;
   }
 }

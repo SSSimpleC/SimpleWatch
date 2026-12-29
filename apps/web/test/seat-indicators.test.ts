@@ -93,7 +93,42 @@ it("separates voice quality from the local sync RTT", () => {
   expect(seatStatus({ ...seat, self: false, clockRttMs: 12 }).detail).toBe(
     "语音网络未知",
   );
-  expect(seatStatus({ ...seat, online: false }).detail).toBe("离线");
+  expect(seatStatus({ ...seat, online: false }).detail).toBe(
+    "观影离线 · 语音已连接",
+  );
+});
+
+it("ignores stale screening signals while the same account still sends voice", () => {
+  const offline = {
+    ...seat,
+    online: false,
+    roomQuality: "poor",
+    clockRttMs: 920,
+    liveRttMs: 810,
+    voice: { ...voice, microphone: "transmitting" },
+    diagnostics: { roundTripTimeMs: 35, sampledAtMs: Date.now() },
+  } as const;
+  expect(seatStatus(offline)).toMatchObject({
+    network: "good",
+    mic: true,
+    detail: "观影离线 · 语音已连接 · 语音往返 35 ms · 已开麦",
+  });
+  expect(
+    seatStatus({
+      ...offline,
+      voice: { ...offline.voice, microphoneIssue: "unpublished" },
+    }).mic,
+  ).toBe(false);
+  expect(
+    seatStatus({
+      ...offline,
+      voice: { ...offline.voice, connection: "reconnecting" },
+    }),
+  ).toMatchObject({
+    network: "poor",
+    mic: false,
+    detail: "观影离线 · 语音重连中",
+  });
 });
 
 it("does not treat online as good or mask loss with a quick ping", () => {
@@ -147,8 +182,34 @@ it("discards stale voice RTT, muted publications and reconnect leftovers", () =>
     mic: false,
   });
   expect(seatStatus({ ...peer, online: false })).toMatchObject({
+    network: "good",
+    mic: true,
+    detail: "观影离线 · 语音网络良好 · 已开麦",
+  });
+  expect(
+    seatStatus({
+      ...peer,
+      online: false,
+      participant: { ...peer.participant, connected: false },
+    }),
+  ).toMatchObject({
     network: "unknown",
     mic: false,
+    detail: "观影离线",
+  });
+  expect(
+    seatStatus({
+      ...peer,
+      online: false,
+      participant: {
+        ...peer.participant,
+        connectionQuality: ConnectionQuality.Lost,
+      },
+    }),
+  ).toMatchObject({
+    network: "poor",
+    mic: false,
+    detail: "观影离线 · 语音连接中断",
   });
 });
 

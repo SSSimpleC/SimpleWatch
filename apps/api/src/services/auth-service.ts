@@ -24,8 +24,12 @@ import {
 const IDLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ABSOLUTE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const ROTATE_AFTER_MS = 24 * 60 * 60 * 1000;
+const LOGOUT_GRACE_MS = 60_000;
+const LOGOUT_GRACE_LIMIT = 512;
 const TOUCH_INTERVAL_MS = 60_000;
 const GENERIC_LOGIN_ERROR = "用户名或密码错误";
+const ACTIVE_STREAM_SESSION = `s.revoked_at IS NULL AND a.enabled = 1
+  AND s.idle_expires_at > ? AND s.absolute_expires_at > ?`;
 
 export type AccountRole = "host" | "viewer";
 
@@ -68,6 +72,12 @@ export interface LoginResult {
   readonly absoluteExpiresAt: number;
 }
 
+interface LoginHandoff {
+  previousToken: string | undefined;
+  // Synchronous database changes only. Delay network effects until commit.
+  apply: (session: AccountSession, previous: AccountSession | null) => void;
+}
+
 export interface ResumeResult {
   readonly session: AccountSession;
   readonly sessionToken?: string;
@@ -82,6 +92,14 @@ export interface ProvisionedAccount {
 
 export class AuthService {
   private readonly admission: LoginAdmission;
+  private readonly logoutCsrfKey: Buffer;
+  // Only logoutRequest may follow an in-flight cookie rotation. Never retain
+  // raw tokens or resolve an old cookie by account ID alone.
+  private readonly rotatedLogouts = new Map<
+    string,
+    { successorHash: string; csrfHash: string; expiresAt: number }
+  >();
+  private readonly voiceCsrfKey = createOpaqueToken();
   private nextPrune = 0;
   private dummyPasswordHash: Promise<string> | undefined;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -91,12 +109,16 @@ export class AuthService {
     private readonly now: () => number = Date.now,
     private readonly passwordPepper = "test-password-pepper-not-for-production",
     sleep?: (milliseconds: number) => Promise<void>,
+    private readonly onSessionRevoked?: () => void,
   ) {
     this.sleep =
       sleep ??
       ((milliseconds) =>
         new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.admission = new LoginAdmission(this.sleep);
+    this.logoutCsrfKey = createHmac("sha256", passwordPepper)
+      .update("simplewatch:logout-csrf:v1")
+      .digest();
   }
 
   /** 测试夹具兼容入口；生产部署只允许使用 accounts:provision。 */
@@ -292,6 +314,7 @@ export class AuthService {
       this.database.prepare("DELETE FROM room_wait_queue").run();
       this.database.prepare("DELETE FROM room_device_leases").run();
     })();
+    this.onSessionRevoked?.();
     return identities;
   }
 
@@ -402,6 +425,7 @@ export class AuthService {
         });
       }
     })();
+    this.onSessionRevoked?.();
     return row;
   }
 
@@ -410,15 +434,29 @@ export class AuthService {
     password: string,
     requestIp: string,
     disconnected?: () => boolean,
+    handoff?: LoginHandoff,
   ): Promise<LoginResult> {
     const usernameFolded = foldUsername(usernameInput);
+    // Capture this browser's login before queueing. A concurrent session
+    // rotation can change its cookie during password verification.
+    const previous = handoff?.previousToken
+      ? this.findSession(hashToken(handoff.previousToken), false)
+      : null;
     return this.admission.run(
       `${usernameFolded}|${requestIp}`,
       () => {
         if (disconnected?.()) throw loginBusy();
         this.requireLoginAllowed(usernameFolded, requestIp);
       },
-      () => this.verifyLogin(usernameFolded, password, requestIp, disconnected),
+      () =>
+        this.verifyLogin(
+          usernameFolded,
+          password,
+          requestIp,
+          disconnected,
+          previous,
+          handoff?.apply,
+        ),
     );
   }
 
@@ -426,14 +464,15 @@ export class AuthService {
     usernameFolded: string,
     password: string,
     requestIp: string,
-    disconnected?: () => boolean,
+    disconnected: (() => boolean) | undefined,
+    previous: AccountSession | null,
+    apply?: LoginHandoff["apply"],
   ): Promise<LoginResult> {
-    const row = this.database
-      .prepare(
-        `SELECT id, username, role, password_hash, enabled
-         FROM accounts WHERE username_folded = ? LIMIT 1`,
-      )
-      .get(usernameFolded) as AccountRow | undefined;
+    const readAccount = this.database.prepare(
+      `SELECT id, username, role, password_hash, enabled
+       FROM accounts WHERE username_folded = ? LIMIT 1`,
+    );
+    const row = readAccount.get(usernameFolded) as AccountRow | undefined;
 
     const candidateHash =
       row?.password_hash ?? (await this.getDummyPasswordHash());
@@ -447,30 +486,55 @@ export class AuthService {
     }
 
     if (disconnected?.()) throw loginBusy();
-    this.clearLoginFailures(usernameFolded, requestIp);
-    const credential = createSessionCredential();
+    const deviceId = uuidv7();
+    const credential = createSessionCredential(this.sessionCsrf(deviceId));
     const createdAt = this.now();
     const idleExpiresAt = createdAt + IDLE_TTL_MS;
     const absoluteExpiresAt = createdAt + ABSOLUTE_TTL_MS;
-    const deviceId = uuidv7();
-    this.database
-      .prepare(
-        `INSERT INTO account_sessions(
+    const insert = this.database.prepare(
+      `INSERT INTO account_sessions(
           id_hash, account_id, csrf_hash, device_id, idle_expires_at,
           absolute_expires_at, last_seen_at, rotated_at, revoked_at, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-      )
-      .run(
-        credential.tokenHash,
-        row.id,
-        credential.csrfHash,
-        deviceId,
-        idleExpiresAt,
-        absoluteExpiresAt,
-        createdAt,
-        createdAt,
-        createdAt,
-      );
+    );
+    const replaced = this.database
+      .transaction(() => {
+        // An external maintenance process can rotate a password while Argon2
+        // runs. Check the same credential under the writer lock before insert.
+        const current = readAccount.get(usernameFolded) as
+          | AccountRow
+          | undefined;
+        if (
+          !current ||
+          current.enabled !== 1 ||
+          current.id !== row.id ||
+          current.username !== row.username ||
+          current.role !== row.role ||
+          current.password_hash !== row.password_hash
+        )
+          throw unauthorized(GENERIC_LOGIN_ERROR);
+        this.clearLoginFailures(usernameFolded, requestIp);
+        insert.run(
+          credential.tokenHash,
+          row.id,
+          credential.csrfHash,
+          deviceId,
+          idleExpiresAt,
+          absoluteExpiresAt,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        const old =
+          previous && previous.account_id !== row.id
+            ? this.findSession(previous, false)
+            : null;
+        apply?.(this.authenticate(credential.token), old);
+        if (old) this.revokeLogin(old.id_hash);
+        return !!old;
+      })
+      .immediate();
+    if (replaced) this.onSessionRevoked?.();
     return {
       account: { id: row.id, username: row.username, role: row.role },
       sessionToken: credential.token,
@@ -482,7 +546,42 @@ export class AuthService {
 
   public authenticate(sessionToken: string | undefined): AccountSession {
     if (!sessionToken) throw unauthorized();
+    const session = this.findSession(hashToken(sessionToken));
+    if (!session) throw unauthorized();
+    return session;
+  }
+
+  // Only for an already authenticated stream. New HTTP requests must still
+  // present the current cookie. Each fresh login creates a new device_id.
+  public refreshStream(session: AccountSession): AccountSession | null {
+    return this.findSession(session);
+  }
+
+  // As for refreshStream, device IDs come only from authenticated requests.
+  // One read for all live streams; passive presence does not renew idle time.
+  public refreshPresence(deviceIds: readonly string[]) {
+    if (!deviceIds.length) return [];
+    const now = this.now();
+    return this.database
+      .prepare(
+        `SELECT s.account_id AS accountId, s.device_id AS deviceId, a.username AS nickname
+         FROM account_sessions s JOIN accounts a ON a.id = s.account_id
+        WHERE s.device_id IN (${deviceIds.map(() => "?").join(",")})
+          AND ${ACTIVE_STREAM_SESSION} ORDER BY a.role, a.username_folded`,
+      )
+      .all(...deviceIds, now, now) as Array<{
+      accountId: string;
+      deviceId: string;
+      nickname: string;
+    }>;
+  }
+
+  private findSession(
+    lookup: string | AccountSession,
+    touch = true,
+  ): AccountSession | null {
     const timestamp = this.now();
+    const byHash = typeof lookup === "string";
     const row = this.database
       .prepare(
         `SELECT s.id_hash, s.account_id, a.username, a.role, s.csrf_hash,
@@ -490,14 +589,16 @@ export class AuthService {
                 s.last_seen_at, s.rotated_at
          FROM account_sessions s
          JOIN accounts a ON a.id = s.account_id
-         WHERE s.id_hash = ? AND s.revoked_at IS NULL AND a.enabled = 1
-           AND s.idle_expires_at > ? AND s.absolute_expires_at > ?`,
+         WHERE ${byHash ? "s.id_hash = ?" : "s.account_id = ? AND s.device_id = ?"}
+           AND ${ACTIVE_STREAM_SESSION}`,
       )
-      .get(hashToken(sessionToken), timestamp, timestamp) as
-      | Omit<AccountSession, "admin_id" | "expires_at">
-      | undefined;
-    if (!row) throw unauthorized();
-    if (timestamp - row.last_seen_at >= TOUCH_INTERVAL_MS) {
+      .get(
+        ...(byHash ? [lookup] : [lookup.account_id, lookup.device_id]),
+        timestamp,
+        timestamp,
+      ) as Omit<AccountSession, "admin_id" | "expires_at"> | undefined;
+    if (!row) return null;
+    if (touch && timestamp - row.last_seen_at >= TOUCH_INTERVAL_MS) {
       const idleExpiresAt = Math.min(
         row.absolute_expires_at,
         timestamp + IDLE_TTL_MS,
@@ -526,7 +627,9 @@ export class AuthService {
 
   public resume(sessionToken: string | undefined): ResumeResult {
     const session = this.authenticate(sessionToken);
-    const credential = createSessionCredential();
+    const credential = createSessionCredential(
+      this.sessionCsrf(session.device_id),
+    );
     const timestamp = this.now();
     if (timestamp - session.rotated_at < ROTATE_AFTER_MS) {
       this.database
@@ -571,6 +674,19 @@ export class AuthService {
         .prepare("DELETE FROM account_sessions WHERE id_hash = ?")
         .run(session.id_hash);
     })();
+    for (const [key, entry] of this.rotatedLogouts) {
+      if (
+        entry.expiresAt > timestamp &&
+        this.rotatedLogouts.size < LOGOUT_GRACE_LIMIT
+      )
+        break;
+      this.rotatedLogouts.delete(key);
+    }
+    this.rotatedLogouts.set(session.id_hash, {
+      successorHash: credential.tokenHash,
+      csrfHash: session.csrf_hash,
+      expiresAt: timestamp + LOGOUT_GRACE_MS,
+    });
     return {
       session: {
         ...session,
@@ -588,6 +704,36 @@ export class AuthService {
     if (session.role !== "host") throw forbidden("仅放映管理员可以执行此操作");
   }
 
+  // Every login gets a new device_id; only cookie rotation preserves it.
+  // Keep this binding private, and still hash the entire token for normal writes.
+  private sessionCsrf(deviceId: string, nonce = createOpaqueToken()): string {
+    const tag = createHmac("sha256", this.logoutCsrfKey)
+      .update(JSON.stringify([deviceId, nonce]))
+      .digest("base64url");
+    return `${nonce}.${tag}`;
+  }
+
+  private requireLogoutCsrf(
+    session: AccountSession,
+    token: string | undefined,
+  ): void {
+    // Another tab may have refreshed the CSRF or rotated the cookie. Only
+    // logout may use a previous token, and only within this exact login.
+    const nonce =
+      token && /^([a-z0-9_-]{43})\.[A-Za-z0-9_-]{43}$/.exec(token)?.[1];
+    if (
+      token &&
+      nonce &&
+      verifyTokenHash(
+        token,
+        hashToken(this.sessionCsrf(session.device_id, nonce)),
+      )
+    )
+      return;
+    // Also honor the current token of a session created before the upgrade.
+    this.requireCsrf(session, token);
+  }
+
   public requireCsrf(
     session: AccountSession,
     csrfToken: string | undefined,
@@ -597,8 +743,21 @@ export class AuthService {
     }
   }
 
+  // Voice-only recovery must not rotate a screening tab's CSRF token.
+  public voiceCsrf(session: AccountSession): string {
+    return createHmac("sha256", this.voiceCsrfKey)
+      .update(session.id_hash)
+      .digest("base64url");
+  }
+
+  public requireVoiceCsrf(session: AccountSession, token: string | undefined) {
+    if (token && verifyTokenHash(token, hashToken(this.voiceCsrf(session))))
+      return;
+    this.requireCsrf(session, token);
+  }
+
   public rotateCsrf(session: AccountSession): string {
-    const token = createOpaqueToken();
+    const token = this.sessionCsrf(session.device_id);
     const result = this.database
       .prepare(
         "UPDATE account_sessions SET csrf_hash = ? WHERE id_hash = ? AND revoked_at IS NULL",
@@ -608,8 +767,40 @@ export class AuthService {
     return token;
   }
 
+  public logoutRequest<T>(
+    token: string | undefined,
+    csrf: string | undefined,
+    release: (session: AccountSession) => T,
+  ): T {
+    if (!token) throw unauthorized();
+    const hash = hashToken(token);
+    const rotated = this.rotatedLogouts.get(hash);
+    const result = this.database
+      .transaction(() => {
+        if (rotated && this.now() >= rotated.expiresAt) throw unauthorized();
+        const session = this.findSession(rotated?.successorHash ?? hash, false);
+        if (!session) throw unauthorized();
+        // A pre-upgrade CSRF can only be compared against its original hash.
+        this.requireLogoutCsrf(
+          rotated ? { ...session, csrf_hash: rotated.csrfHash } : session,
+          csrf,
+        );
+        const released = release(session);
+        this.revokeLogin(session.id_hash);
+        return released;
+      })
+      .immediate();
+    this.rotatedLogouts.delete(hash);
+    this.onSessionRevoked?.();
+    return result;
+  }
+
   public logout(sessionToken: string): void {
-    const tokenHash = hashToken(sessionToken);
+    this.revokeLogin(hashToken(sessionToken));
+    this.onSessionRevoked?.();
+  }
+
+  private revokeLogin(tokenHash: string): void {
     this.database.transaction(() => {
       const leases = this.database
         .prepare(

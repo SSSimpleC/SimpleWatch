@@ -16,8 +16,9 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
       static readonly CLOSED = 2;
       readyState = 1;
       onerror: (() => void) | null = null;
-      constructor() {
+      constructor(url: string) {
         super();
+        if (!url.endsWith("/lobby/events")) return;
         lobby.push(this);
         window.addEventListener("notice", (e) => {
           if (lobby.at(-1) !== this) return;
@@ -62,7 +63,7 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
     return route.fulfill({ status: 401 });
   });
   await page.goto("/", { waitUntil: "networkidle" });
-  await expect(page.getByText("正在候场")).toBeVisible();
+  await expect(page.getByText("等待开场")).toBeVisible();
   await send("disconnect");
   await expect(page.getByText("连接中断，正在重连…")).toBeVisible();
   await send(
@@ -73,10 +74,8 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
       roomId: id,
     }),
   );
-  await expect(page.getByText("等待序号 2")).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "正在等候空位" }),
-  ).toBeVisible();
+  await expect(page.getByText("观影排位 2")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "放映室已满" })).toBeVisible();
   const retry = page.getByRole("button", { name: "重新连接", exact: true });
   for (const message of [
     "end",
@@ -88,7 +87,7 @@ test("a closed or malformed waiting feed requests a manual recheck, and logout w
     await expect(page.getByText("连接中断，正在重连…")).toHaveCount(0);
     const previous = checks;
     await retry.click();
-    await expect(page.getByText("正在候场")).toBeVisible();
+    await expect(page.getByText("等待开场")).toBeVisible();
     expect(checks).toBe(previous + 1);
   }
   await page.getByRole("button", { name: "退出账户" }).click();

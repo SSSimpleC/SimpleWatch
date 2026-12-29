@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $livekit = Join-Path $repoRoot ".cache\livekit-1.13.1\livekit-server.exe"
-$logRoot = Join-Path $repoRoot ".local\livekit-five-client"
+$logRoot = Join-Path $repoRoot ".local\livekit-channel"
 New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
 $process = $null
 
@@ -18,7 +18,7 @@ try {
   }
   if (-not $ready) { throw "LiveKit 未在 15 秒内就绪" }
   & pwsh -File tools/environment/run-dev.ps1 pnpm exec playwright test --config playwright.rtc.config.ts --workers=1
-  if ($LASTEXITCODE -ne 0) { throw "LiveKit 五客户端测试失败" }
+  if ($LASTEXITCODE -ne 0) { throw "LiveKit 六人通话测试失败" }
 } finally {
   if ($null -ne $process -and -not $process.HasExited) {
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue

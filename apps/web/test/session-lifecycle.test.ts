@@ -6,7 +6,7 @@ import {
   logoutAccount,
   SESSION_RELEASE_EVENT,
 } from "../src/session-lifecycle.js";
-import { useSession } from "../src/store.js";
+import { sessionRestoreBlocked, useSession } from "../src/store.js";
 import {
   currentSessionGeneration,
   invalidateSessionOperations,
@@ -124,32 +124,25 @@ describe("logout privacy and preference boundary", () => {
     expect(useSession.getState().adminCsrf).toBe("new-session-csrf");
   });
 
-  it("does not retry logout with the new session token returned by delayed recovery", async () => {
+  it("does not resume or adopt a same-account session from another tab on CSRF rejection", async () => {
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(
         Response.json({ error: { code: "CSRF_INVALID" } }, { status: 401 }),
       )
-      .mockImplementationOnce(() => {
-        invalidateSessionOperations();
-        useSession
-          .getState()
-          .setAccount({ id: "account-a", username: "Simple", role: "viewer" });
-        useSession.getState().setAdminCsrf("new-session-csrf");
-        return Promise.resolve(
-          Response.json({
-            account: { id: "account-a" },
-            csrfToken: "recovery-from-new-session",
-          }),
-        );
-      });
+      .mockResolvedValueOnce(
+        Response.json({
+          account: { id: "account-a" },
+          csrfToken: "recovery-from-new-session",
+        }),
+      );
     vi.stubGlobal("fetch", fetch);
     await expect(logoutAccount(new QueryClient())).rejects.toMatchObject({
-      code: "SESSION_CHANGED",
+      code: "CSRF_INVALID",
     });
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(useSession.getState().adminCsrf).toBe("new-session-csrf");
-    expect(useSession.getState().account?.id).toBe("account-a");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(useSession.getState().logoutUnconfirmed).toBe(true);
+    expect(useSession.getState().account).toBeNull();
   });
 
   it("does not invalidate a new pending login even when its account is not populated yet", async () => {
@@ -168,30 +161,20 @@ describe("logout privacy and preference boundary", () => {
     expect(currentSessionGeneration()).toBe(latestGeneration);
   });
 
-  it("recovers an unchanged session CSRF once and completes its logout", async () => {
+  it("retries a lost response with only the original logout token", async () => {
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(
-        Response.json({ error: { code: "CSRF_INVALID" } }, { status: 401 }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({
-          account: { id: "account-a" },
-          csrfToken: "refreshed-csrf",
-        }),
-      )
+      .mockRejectedValueOnce(new Error("connection interrupted"))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);
     await logoutAccount(new QueryClient());
-    expect(fetch).toHaveBeenCalledTimes(3);
-    expect(
-      (fetch.mock.calls[2]?.[1] as RequestInit | undefined)?.headers,
-    ).toBeInstanceOf(Headers);
-    expect(
-      new Headers(
-        (fetch.mock.calls[2]?.[1] as RequestInit | undefined)?.headers,
-      ).get("x-csrf-token"),
-    ).toBe("refreshed-csrf");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe("/api/v1/auth/logout");
+      expect(
+        new Headers((init as RequestInit).headers).get("x-csrf-token"),
+      ).toBe("csrf-a");
+    }
     expect(useSession.getState().account).toBeNull();
   });
 
@@ -231,11 +214,13 @@ describe("logout privacy and preference boundary", () => {
     expect(useSession.getState().account).toBeNull();
     expect(queryClient.getQueryData(["room-media"])).toBeUndefined();
     expect(sessionStorage.getItem("simplewatch.room-state")).toBeNull();
+    expect(sessionRestoreBlocked()).toBe(true);
     expect(video.pause).toHaveBeenCalled();
     expect(video.removeAttribute).toHaveBeenCalledWith("src");
     expect(video.srcObject).toBeNull();
     expect(video.load).toHaveBeenCalled();
     await done;
+    expect(sessionRestoreBlocked()).toBe(false);
   });
 
   it("a cross-tab logout clears this tab's session without sending another server request", () => {

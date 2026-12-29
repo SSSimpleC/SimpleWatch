@@ -37,6 +37,11 @@ const { app } = await buildApp({
   livekitApiKey: config.livekitApiKey,
   livekitApiSecret: config.livekitApiSecret,
   livekitUrl: config.livekitUrl,
+  livekitInternalUrl:
+    process.env.LIVEKIT_INTERNAL_URL ??
+    (process.env.NODE_ENV === "production"
+      ? "http://livekit:7880"
+      : "http://127.0.0.1:7880"),
   mediamtxControlUrl: config.mediamtxControlUrl,
   logger: true,
   passwordPepper: config.passwordPepper,

@@ -1,0 +1,212 @@
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  ChannelDock,
+  type ChannelDockProps,
+} from "./components/ChannelDock.js";
+import type { VoicePanelProps } from "./components/VoicePanel.js";
+import { useOnlineMembers } from "./use-online-members.js";
+import { useAudioPreferences } from "./use-audio-preferences.js";
+import { useAccountVoice } from "./use-room-voice.js";
+import { withParticipantVolume } from "./preferences.js";
+import { enumerateVoiceDevices } from "./voice/policy.js";
+import { useSession } from "./store.js";
+
+type ChannelValue = {
+  voice: ReturnType<typeof useAccountVoice>;
+  dock: ChannelDockProps;
+  embedded: boolean;
+  embed: (active: boolean) => void;
+};
+const Context = createContext<ChannelValue | null>(null);
+
+export function useVoiceChannel() {
+  const channel = useContext(Context);
+  if (!channel) throw new Error("语音频道尚未初始化");
+  return channel;
+}
+
+// The RTC owner outlives every route, including the screening room. A
+// mounted player provides its own presentation of the *same* controls;
+// navigation, lazy loading and admission errors fall back to the dock.
+export function VoiceChannelProvider({ children }: { children: ReactNode }) {
+  const account = useSession((s) => s.account);
+  const accountId = account?.id ?? null;
+  const { preferences, setPreferences } = useAudioPreferences(accountId);
+  const online = useOnlineMembers(accountId);
+  const voice = useAccountVoice(accountId, preferences, online);
+  const [embedded, embed] = useState(false);
+  const voiceState = voice.state.connection;
+  const [inputDevices, setInputDevices] = useState<
+    Array<{ deviceId: string; label: string }>
+  >([]);
+  const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
+  useEffect(() => {
+    if (!accountId || !voice.joined) {
+      setInputDevices([]);
+      setOutputDevices([]);
+      return;
+    }
+    let active = true;
+    let lastRead = 0;
+    const refresh = () => {
+      const request = ++lastRead;
+      void enumerateVoiceDevices().then((devices) => {
+        if (active && request === lastRead && devices) {
+          setOutputDevices(
+            devices.filter((device) => device.kind === "audiooutput"),
+          );
+          setInputDevices(
+            devices
+              .filter((device) => device.kind === "audioinput")
+              .map(({ deviceId, label }) => ({ deviceId, label })),
+          );
+        }
+      });
+    };
+    refresh();
+    navigator.mediaDevices?.addEventListener?.("devicechange", refresh);
+    return () => {
+      active = false;
+      navigator.mediaDevices?.removeEventListener?.("devicechange", refresh);
+    };
+  }, [accountId, voice.joined, voice.state.microphone]);
+
+  const panel: VoicePanelProps = {
+    preferences,
+    onPreferencesChange: voice.changePreferences,
+    onEntryChange: voice.changeEntry,
+    selfName: account?.username ?? "自己",
+    connection: voiceState === "closed" ? "idle" : voiceState,
+    output: voice.state.output,
+    noiseState: voice.state.noiseState ?? "off",
+    onApplyNoise: voice.applyNoiseNow,
+    microphone: voice.state.microphone,
+    microphoneIssue: voice.state.microphoneIssue ?? null,
+    inputDevices,
+    outputDevices,
+    sink: voice.state.sink ?? "default",
+    onRetryOutput: voice.retryOutputDevice,
+    restoreBlocked: voice.restoreBlocked,
+    effectiveInputDeviceId: voice.state.activeInputDeviceId,
+    microphoneLevel: voice.state.inputLevel,
+    microphoneOverloaded: voice.state.inputOverloaded,
+    outputOverloaded: voice.state.outputOverloaded,
+    channels: voice.state.captureChannelsConfirmed
+      ? voice.state.captureChannels
+      : null,
+    error: voice.state.error,
+    microphoneError: voice.state.microphoneError,
+    diagnostics: voice.diagnostics
+      ? [
+          { label: "编码目标", value: "Opus 96 kbps" },
+          {
+            label: "实际发送",
+            value: `${voice.diagnostics.sendBitrateKbps?.toFixed(1) ?? "—"} kbps`,
+          },
+          {
+            label: "实际接收",
+            value: `${voice.diagnostics.receiveBitrateKbps?.toFixed(1) ?? "—"} kbps`,
+          },
+          {
+            label: "往返",
+            value: `${voice.diagnostics.roundTripTimeMs?.toFixed(0) ?? "—"} ms`,
+          },
+          {
+            label: "丢包",
+            value: `${voice.diagnostics.packetLossPercent?.toFixed(1) ?? "—"}%`,
+          },
+          {
+            label: "抖动",
+            value: `${voice.diagnostics.jitterMs?.toFixed(1) ?? "—"} ms`,
+          },
+          {
+            label: "接收缓冲",
+            value: `${voice.diagnostics.jitterBufferMs?.toFixed(1) ?? "—"} ms`,
+          },
+          {
+            label: "音频引擎",
+            value: voice.diagnostics.contextState,
+          },
+        ]
+      : [],
+    onEnableAudio: voice.enableAudio,
+    onToggleMicrophone: voice.toggleMicrophone,
+    onTemporaryGain: voice.changeTemporaryGain,
+    temporaryGain: voice.state.temporaryMicGain ?? 100,
+    onRetry: voice.retry,
+    onTakeover: voice.takeOverTab,
+    onPushToTalk: voice.pressToTalk,
+  };
+  const dock: ChannelDockProps = {
+    online,
+    accountId,
+    panel,
+    state: voice.state,
+    joined: voice.joined,
+    onJoin: voice.retry,
+    onLeave: voice.disconnect,
+    onParticipantVolumeChange(id, value) {
+      if (
+        !accountId ||
+        useSession.getState().account?.id !== accountId ||
+        id === accountId ||
+        (!voice.state.participants.some(
+          (p) => p.connected && p.accountId === id,
+        ) &&
+          !online.some((p) => p.accountId === id))
+      )
+        return;
+      setPreferences((current) => withParticipantVolume(current, id, value));
+    },
+  };
+
+  return (
+    <Context.Provider value={{ voice, dock, embed, embedded }}>
+      {children}
+      {account && !embedded && <ChannelDock key={account.id} {...dock} />}
+    </Context.Provider>
+  );
+}
+
+export function usePlayerChannel(visible: boolean) {
+  const channel = useVoiceChannel();
+  const { embed } = channel;
+  useLayoutEffect(() => {
+    if (!visible) return;
+    // A lobby user may be changing a microphone/volume when the Host
+    // opens a screening. Finish their dialog before relocating the controls.
+    const surface = document.querySelector(".channel-dock");
+    let frame = 0;
+    const place = (event?: Event) => {
+      if (surface?.querySelector("dialog[open]")) return;
+      embed(true);
+      if (!event) return;
+      const target = event.target;
+      const selector =
+        target instanceof HTMLElement && target.matches(".voice-options")
+          ? ".dock-more[aria-label='语音设置']"
+          : ".channel-peers";
+      frame = requestAnimationFrame(() => {
+        if (document.activeElement === document.body)
+          document
+            .querySelector<HTMLElement>(".room-shell .voice-panel " + selector)
+            ?.focus({ preventScroll: true });
+      });
+    };
+    place();
+    surface?.addEventListener("close", place, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      surface?.removeEventListener("close", place, true);
+      embed(false);
+    };
+  }, [visible, embed, channel.dock.joined]);
+  return channel;
+}

@@ -5,13 +5,21 @@ import {
   type BrowserContext,
   type Page,
 } from "@playwright/test";
-import { RoomServiceClient } from "livekit-server-sdk";
+import {
+  channelName,
+  connections,
+  expectChannelSize,
+  participants,
+  rtc,
+} from "./channel.js";
 import {
   closeFixtureRoom,
   logoutFixtureSession,
   stopFixturePageActivity,
 } from "./cleanup.js";
 import {
+  channelDock,
+  leaveChannel,
   closeVoiceSettings,
   enableVoiceOutput,
   expectRemoteLevel,
@@ -26,11 +34,6 @@ const hostPassword = "player-host-test-password-24-characters";
 const viewerPassword = "player-viewer-test-password-24-characters";
 const inputA = "voice-lifecycle-fake-input-a";
 const inputB = "voice-lifecycle-fake-input-b";
-const rtc = new RoomServiceClient(
-  "http://127.0.0.1:17880",
-  "local-voice-gate-key",
-  "local-voice-gate-secret-not-production-32-bytes",
-);
 
 type Mode = "dialogue" | "original";
 
@@ -252,19 +255,6 @@ async function resources(page: Page) {
       ),
     };
   });
-}
-
-async function participants(roomId: string) {
-  try {
-    return await rtc.listParticipants(`voice:${roomId}`);
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      /room.+(?:does not exist|not found)|not found/i.test(error.message)
-    )
-      return [];
-    throw error;
-  }
 }
 
 async function voiceJoined(
@@ -531,6 +521,9 @@ test("standalone mic check stops capture before replay and never publishes or ch
   try {
     await login(host);
     await expect(page).toHaveURL(/\/admin/);
+    await expectVoiceJoined(page);
+    await leaveChannel(page);
+    await expectChannelSize(0);
     await page.goto("/settings");
     const section = page.getByRole("region", { name: "本机试音" });
     await expect(section).toBeVisible();
@@ -541,7 +534,7 @@ test("standalone mic check stops capture before replay and never publishes or ch
       if (!["GET", "HEAD"].includes(request.method()))
         writes.push(new URL(request.url()).pathname);
     });
-    const entry = page.getByRole("checkbox", { name: "下次进房自动开麦" });
+    const entry = page.getByRole("checkbox", { name: /下次.*自动开麦/ });
     await expect(entry).not.toBeChecked();
     const record = section.getByRole("button", { name: "麦克风试音" });
     await record.click();
@@ -577,7 +570,7 @@ test("standalone mic check stops capture before replay and never publishes or ch
     throw new AggregateError(failures, "Mic check cleanup failed");
 });
 
-test("a voice-only retry does not consume next-room consent or switch on an idle microphone", async ({
+test("a voice-only retry does not consume remembered microphone consent or switch on an idle microphone", async ({
   browser,
 }) => {
   const host: Client = await client(browser, "Host");
@@ -596,15 +589,17 @@ test("a voice-only retry does not consume next-room consent or switch on an idle
     const room = roomId;
     await voiceJoined(host, room, 0);
     const entry = (await openVoiceSettings(page)).getByRole("checkbox", {
-      name: "下次进房自动开麦",
+      name: /下次.*自动开麦/,
     });
     await entry.check();
     await closeVoiceSettings(page);
-    await expect.poll(async () => (await participants(room)).length).toBe(1);
-    const [participant] = await participants(room);
+    await expect.poll(async () => (await participants()).length).toBe(1);
+    const [participant] = await participants();
     if (!participant) throw new Error("Missing test voice participant");
-    await rtc.removeParticipant("voice:" + room, participant.identity);
-    await page.getByRole("button", { name: "重新连接语音" }).click();
+    await rtc.removeParticipant(channelName, participant.identity);
+    await page
+      .getByRole("button", { name: "加入语音频道", exact: true })
+      .click();
     await voiceJoined(host, room, 0);
     await openVoiceSettings(page);
     await expect(entry).toBeChecked();
@@ -627,7 +622,7 @@ test("a voice-only retry does not consume next-room consent or switch on an idle
     throw new AggregateError(failures, "Voice retry cleanup failed");
 });
 
-test("room continuity keeps both original microphones across tools, isolates PTT and stops before admin close", async ({
+test("channel continuity keeps microphones and PTT across tools and admin close", async ({
   browser,
 }, testInfo) => {
   const host = await client(browser, "Host");
@@ -654,15 +649,19 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         const first = await receivedAudio(viewer, host);
         const v = viewer.page;
         await v.getByRole("link", { name: "设置", exact: true }).click();
-        await expect(bar(v)).toContainText("麦克风已关");
+        await expect(voiceStatus(v)).toContainText("麦克风关闭");
         const next = await receivedAudio(viewer, host, true);
         expect(next.receivedBytes).toBeGreaterThan(first.receivedBytes);
-        await bar(v).getByRole("button", { name: "静音所有语音" }).click();
-        await bar(v).getByRole("button", { name: "恢复语音总音量" }).click();
+        await channelDock(v)
+          .getByRole("button", { name: "静音所有语音" })
+          .click();
+        await channelDock(v)
+          .getByRole("button", { name: "恢复语音总音量" })
+          .click();
         await v.goBack();
         await expect(v).toHaveURL(origin + "/room/" + roomId);
         await v.goForward();
-        await expect(bar(v)).toContainText("麦克风已关");
+        await expect(voiceStatus(v)).toContainText("麦克风关闭");
         const back = await receivedAudio(viewer, host, true);
         expect(back.receivedBytes).toBeGreaterThan(next.receivedBytes);
         expect((await resources(v)).calls).toBe(0);
@@ -693,7 +692,7 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         await expect(fader).toHaveValue("0");
         await closeVoiceSettings(page);
         await page.getByRole("link", { name: "设置", exact: true }).click();
-        await expect(bar(page)).toContainText("增益 0% · 关麦");
+        await expect(voiceStatus(page)).toContainText("增益为零");
         await expect
           .poll(async () => (await samplePlayout(listener)).rms)
           .toBeLessThan(0.0003);
@@ -742,7 +741,10 @@ test("room continuity keeps both original microphones across tools, isolates PTT
           ).toBeVisible();
         } else {
           await expect(
-            bar(page).getByRole("button", { name: "麦开 · 关麦" }),
+            channelDock(page).getByRole("button", {
+              name: "关闭麦克风",
+              exact: true,
+            }),
           ).toBeVisible();
           await expect(page.locator(".room-shell")).toBeHidden();
         }
@@ -863,9 +865,7 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         /麦克风开启 · 正在发送$/,
       );
       await page.getByRole("link", { name: "设置", exact: true }).click();
-      await expect(
-        bar(page).getByRole("button", { name: "待命 · 关麦" }),
-      ).toBeVisible();
+      await expect(channelDock(page)).toBeVisible();
     } finally {
       await page.keyboard.up("Space");
     }
@@ -883,9 +883,15 @@ test("room continuity keeps both original microphones across tools, isolates PTT
               ),
             ),
         );
-        await expect(
-          bar(page).getByRole("button", { name: "待命 · 关麦" }),
-        ).toBeVisible();
+        await expect(voiceStatus(page)).toHaveAttribute(
+          "title",
+          /麦克风开启 · 正在发送$/,
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+        await expect(voiceStatus(page)).toHaveAttribute(
+          "title",
+          /按键待命 · 麦克风仍在使用$/,
+        );
         expect(await resources(page)).toMatchObject({
           calls: 2,
           liveTracks: 1,
@@ -896,13 +902,18 @@ test("room continuity keeps both original microphones across tools, isolates PTT
       }
     }
 
-    // Delay the actual PATCH: a successful SFU disconnect must not mask a
-    // missing synchronous stop in the admin confirmation path.
+    // Check both sides of the PATCH to catch brief stop-and-rejoin cycles.
+    const original = await connections();
+    const sending = (await resources(host.page)).sendingTrackId;
+    expect(sending).toBeTruthy();
     await host.page
       .getByRole("link", { name: "返回放映控制", exact: true })
       .click();
     await expect(
-      bar(host.page).getByRole("button", { name: "麦开 · 关麦" }),
+      channelDock(host.page).getByRole("button", {
+        name: "关闭麦克风",
+        exact: true,
+      }),
     ).toBeVisible();
     let resume!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -925,7 +936,12 @@ test("room continuity keeps both original microphones across tools, isolates PTT
         .getByRole("button", { name: "关闭放映室", exact: true })
         .click();
       await expect.poll(() => requested).toBe(true);
-      await released(host, 1);
+      expect(await resources(host.page)).toMatchObject({
+        calls: 1,
+        liveTracks: 1,
+        sendingTrackId: sending,
+      });
+      expect(await connections()).toEqual(original);
       expect((await resources(page)).liveTracks).toBe(1);
     } finally {
       resume();
@@ -933,10 +949,24 @@ test("room continuity keeps both original microphones across tools, isolates PTT
     await expect(bar(host.page)).toHaveCount(0);
     await expect(bar(page)).toHaveCount(0);
     await expect(page).toHaveURL(origin + "/diagnostics");
-    await released(viewer, 2);
-    const closed = roomId;
-    await expect.poll(async () => (await participants(closed)).length).toBe(0);
     roomId = undefined;
+    expect(await connections()).toEqual(original);
+    expect(await resources(host.page)).toMatchObject({
+      calls: 1,
+      liveTracks: 1,
+      sendingTrackId: sending,
+    });
+    expect(await resources(viewer.page)).toMatchObject({
+      calls: 2,
+      liveTracks: 1,
+      sendingTrackId: null,
+    });
+    await receivedAudio(viewer, host, true);
+    await leaveChannel(host.page);
+    await leaveChannel(viewer.page);
+    await released(host, 1);
+    await released(viewer, 2);
+    await expectChannelSize(0);
   } finally {
     failures = await cleanup(clients, roomId);
     await testInfo.attach("room-continuity-audio", {
@@ -948,7 +978,7 @@ test("room continuity keeps both original microphones across tools, isolates PTT
     throw new AggregateError(failures, "Room continuity cleanup failed");
 });
 
-test("twenty distinct room lifecycles remember explicit microphone choices and release every owned resource", async ({
+test("twenty screenings preserve one voice connection without reacquiring microphones and release on explicit leave", async ({
   browser,
 }, testInfo) => {
   test.setTimeout(20 * 45_000 + 90_000);
@@ -970,6 +1000,7 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
   let cleanupFailures: unknown[] = [];
   try {
     await login(host);
+    let initial: Awaited<ReturnType<typeof connections>> | undefined;
     for (let cycle = 0; cycle < 20; cycle += 1) {
       await test.step(`room ${cycle + 1}: verify saved choice → input A → input B → mode → mute → reopen → leave live`, async () => {
         await expect(
@@ -994,19 +1025,17 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
         await voiceJoined(
           listener,
           createdRoom,
-          cycle ? nextCall(listener) : calls.get(listener)!,
+          calls.get(listener)!,
           cycle ? modes.get(listener) : undefined,
         );
-        await expect
-          .poll(async () => (await participants(createdRoom)).length)
-          .toBe(2);
+        await expect.poll(async () => (await participants()).length).toBe(2);
         await expect
           .poll(async () =>
-            (await participants(createdRoom))
-              .map((entry) => entry.tracks.length)
-              .sort(),
+            (await participants()).map((entry) => entry.tracks.length).sort(),
           )
           .toEqual(cycle ? [0, 1] : [0, 0]);
+        initial ??= await connections();
+        expect(await connections()).toEqual(initial);
         const restored = cycle ? await receivedAudio(speaker, listener) : null;
         if (cycle)
           await closeMicrophone(listener, speaker, calls.get(listener)!);
@@ -1056,8 +1085,9 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
           calls.get(listener),
         );
 
-        // Leave while capture is live: this exercises room teardown, rather
-        // than hiding a cleanup defect by always muting before departure.
+        // Closing a screening must not reacquire or stop an open microphone.
+        const track = (await resources(speaker.page)).sendingTrackId;
+        expect(track).toBeTruthy();
         await host.page
           .getByRole("button", { name: "关闭房间", exact: true })
           .click();
@@ -1067,11 +1097,14 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
           .click();
         await expect(host.page).toHaveURL(`${origin}/admin`);
         await expect(viewer.page).toHaveURL(`${origin}/`);
-        for (const current of clients)
-          await released(current, calls.get(current)!);
-        await expect
-          .poll(async () => (await participants(createdRoom)).length)
-          .toBe(0);
+        for (const current of clients) await expectVoiceJoined(current.page);
+        expect(await connections()).toEqual(initial);
+        expect(await resources(speaker.page)).toMatchObject({
+          calls: calls.get(speaker),
+          liveTracks: 1,
+          sendingTrackId: track,
+          activeContexts: 1,
+        });
         observations.push({
           cycle: cycle + 1,
           speaker: speaker.username,
@@ -1088,10 +1121,13 @@ test("twenty distinct room lifecycles remember explicit microphone choices and r
       });
     }
     expect(rooms.size).toBe(20);
-    // Four captures per speaking turn, plus the 19 cross-room restorations.
-    expect(calls.get(host)).toBe(50);
-    expect(calls.get(viewer)).toBe(49);
-    expect([...calls.values()].reduce((sum, value) => sum + value, 0)).toBe(99);
+    // Four captures per speaking turn; no extra cross-screening capture.
+    for (const current of clients) {
+      expect(calls.get(current)).toBe(40);
+      await leaveChannel(current.page);
+      await released(current, 40);
+    }
+    await expectChannelSize(0);
   } finally {
     await testInfo.attach("twenty-room-lifecycle-evidence", {
       body: JSON.stringify({

@@ -59,7 +59,7 @@ afterEach(() => {
 });
 
 function stored(preferences: AudioPreferences): string {
-  return JSON.stringify({ version: 2, preferences });
+  return JSON.stringify({ version: 3, preferences });
 }
 
 describe("local program ducking", () => {
@@ -348,6 +348,29 @@ describe("microphone entry intent", () => {
 });
 
 describe("account-scoped audio preferences", () => {
+  it("does not expand a prior screening opt-in into background capture at sign-in", () => {
+    const key = audioPreferencesKey(owner)!;
+    const previous = {
+      ...createDefaultAudioPreferences(),
+      microphoneOnEntry: true,
+      callVolume: 34,
+      inputDeviceId: "portable",
+      microphoneGains: { portable: 148 },
+    };
+    localStorage.setItem(
+      key,
+      JSON.stringify({ version: 2, preferences: previous }),
+    );
+    expect(loadPreferences(owner)).toEqual({
+      ...previous,
+      microphoneOnEntry: false,
+    });
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    savePreferences((current) => ({ ...current, callVolume: 65 }), owner);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(false);
+    setMicrophoneOnEntry(owner, true);
+    expect(recheckMicrophoneOnEntry(owner)).toBe(true);
+  });
   it("starts at 50% master and 100% input gain without a persisted open-mic flag", () => {
     const preferences = loadPreferences(owner);
     expect(preferences.callVolume).toBe(50);

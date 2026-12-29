@@ -31,10 +31,11 @@ SALON_STATUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-b8b157184281/
 SALON_RAIL_PAIR = Path("/opt/simplewatch/releases/20261228-prism-1a648cfa36b1/ops/compose.player.json")
 SALON_LOGOUT_PAIR = Path("/opt/simplewatch/releases/20261228-prism-6a465601516d/ops/compose.player.json")
 SHIELD_PAIR = Path("/opt/simplewatch/releases/20261228-prism-f4341b5d4189/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-eedca0534c63/ops/compose.player.json")
-OLD_IMAGE = "sha256:c457103c01452339a196b926a568869e6541a057264027b74d55dceaef98bf61"
+DECK_PAIR = Path("/opt/simplewatch/releases/20261228-prism-eedca0534c63/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261228-prism-40f54631fb00/ops/compose.player.json")
+OLD_IMAGE = "sha256:af9d42f3599934fd53d568678ac2327f3053509e4c5ea9930be5285daed744db"
 release = Path(sys.argv[1]).resolve()
-if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261228-prism-[0-9a-f]{12}", release.name):
+if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261229-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
 source = release / "source"
 ops = release / "ops"
@@ -118,8 +119,14 @@ const packages=readdirSync('node_modules/.pnpm');
 for(const name of packages){
  if(name.startsWith('fast-uri@')&&!/^fast-uri@(3\\.1\\.9|4\\.2\\.3)$/.test(name)) throw Error('fast-uri patch missing');
  if(name.startsWith('zod@')&&name!=='zod@4.6.7') throw Error('Zod patch missing');
- if(name.startsWith('brace-expansion@5.')&&name!=='brace-expansion@5.0.12') throw Error('brace patch missing');
+ if(name.startsWith('brace-expansion@5.')&&name!=='brace-expansion@5.1.6') throw Error('brace patch missing');
+ if(name.startsWith('ws@')&&name!=='ws@8.23.4') throw Error('ws patch missing');
+ if(name.startsWith('cross-spawn@')&&name!=='cross-spawn@7.1.2') throw Error('cross-spawn patch missing');
+ if(name.startsWith('semver@')&&name!=='semver@7.8.6') throw Error('semver patch missing');
+ if(name.startsWith('glob@')&&name!=='glob@14.0.9') throw Error('glob patch missing');
+ if(name.startsWith('minimatch@')&&name!=='minimatch@11.0.30') throw Error('minimatch patch missing');
 }
+if (require('ws/package.json').version !== '8.23.4' || require('@fastify/static/package.json').version !== '10.1.12') throw Error('API runtime dependencies do not match the lock');
 const Database=require('better-sqlite3');const db=new Database(':memory:');db.exec('CREATE TABLE proof(v TEXT)');db.close();
 await require('argon2').hash('isolated-runtime-probe',{memoryCost:4096,timeCost:1,parallelism:1});
 execFileSync(process.execPath,['--check','dist/api.mjs']);
@@ -131,7 +138,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, PREVIOUS_PAIR]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, DECK_PAIR, PREVIOUS_PAIR]
 compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
 for layer in layers:
     compose.extend(["-f", str(layer)])

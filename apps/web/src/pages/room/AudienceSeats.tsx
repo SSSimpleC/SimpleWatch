@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RoomSnapshot, RoomSignal } from "@simplewatch/contracts";
+import type { OnlineMember } from "../../use-online-members.js";
 import { Icon } from "../../components/Prism.js";
 import { followStripControl } from "../../components/strip-flyout.js";
 import { AudioLevelControl, VoiceAvatar } from "../../components/VoicePanel.js";
@@ -10,12 +11,64 @@ import "./audience-seats.css";
 
 type Member = RoomSnapshot["members"][number];
 
+// Only a real room member can be removed or send playback reports. An
+// online person without a seat has an account mixer but no screening id.
+type Person = Member & { hasSeat: boolean; present: boolean; inVoice: boolean };
+export function audiencePeople(
+  seats: readonly Member[],
+  self: string | null,
+  online: readonly OnlineMember[],
+  voice: VoiceSessionState,
+  managing: boolean,
+) {
+  const people: Person[] = [];
+  const known = new Set<string>();
+  const speakingChannel = new Map(
+    (voice.connection === "connected" ? voice.participants : [])
+      .filter((p) => p.connected && p.accountId)
+      .map((p) => [p.accountId, p]),
+  );
+  for (const seat of seats) {
+    const inVoice =
+      seat.id === self
+        ? voice.connection === "connected"
+        : !!seat.accountId && speakingChannel.has(seat.accountId);
+    const present =
+      seat.online ||
+      seat.id === self ||
+      inVoice ||
+      online.some((m) => m.accountId === seat.accountId);
+    if (!present && !managing) continue;
+    if (seat.accountId) known.add(seat.accountId);
+    people.push({ ...seat, hasSeat: true, present, inVoice });
+  }
+  for (const { accountId, nickname } of [
+    ...online,
+    ...speakingChannel.values(),
+  ]) {
+    if (!accountId || known.has(accountId)) continue;
+    known.add(accountId);
+    people.push({
+      accountId,
+      nickname,
+      id: "online-" + accountId,
+      role: "member",
+      online: false,
+      hasSeat: false,
+      present: true,
+      inVoice: speakingChannel.has(accountId),
+    });
+  }
+  return people;
+}
+
 interface AudienceSeatsProps {
   signals?: ReadonlyMap<string, RoomSignal["quality"]>;
   members: readonly Member[];
   memberId: string | null;
   isHost: boolean;
-  onlineCount: number;
+  online: readonly OnlineMember[];
+  onAccountVolumeChange(this: void, id: string, value: number): void;
   managingSeats: boolean;
   onManage(this: void): void;
   onRemove(this: void, id: string): void;
@@ -32,10 +85,11 @@ interface AudienceSeatsProps {
 
 export function AudienceSeats({
   signals,
-  members,
+  members: screening,
   memberId,
   isHost,
-  onlineCount,
+  online,
+  onAccountVolumeChange,
   managingSeats,
   onManage,
   onRemove,
@@ -49,18 +103,48 @@ export function AudienceSeats({
   transientVolumes,
   onParticipantVolumeChange,
 }: AudienceSeatsProps) {
+  const members = audiencePeople(
+    screening,
+    memberId,
+    online,
+    voice,
+    managingSeats,
+  );
   const [expanded, setExpanded] = useState(false);
-  const [short, setShort] = useState(false);
-  useLayoutEffect(() => {
-    const query = window.matchMedia("(width > 960px) and (max-height: 595px)");
-    const sync = () => setShort(query.matches);
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
-  }, []);
-  const docked = immersive || (short && !compact);
+  const docked = immersive;
   const [selected, setSelected] = useState<string | null>(null);
   const root = useRef<HTMLElement>(null);
+  const count = members.length;
+  useLayoutEffect(() => {
+    const list = root.current?.querySelector<HTMLOListElement>(".seat-list");
+    if (
+      !list ||
+      docked ||
+      compact ||
+      !count ||
+      typeof ResizeObserver === "undefined"
+    )
+      return;
+    const fit = () => {
+      const step = Math.floor((list.clientHeight - 8) / count);
+      const density =
+        step < 43
+          ? "pairs"
+          : step < 57
+            ? "avatars"
+            : step < 68
+              ? "tight"
+              : "normal";
+      if (list.dataset.density !== density) list.dataset.density = density;
+    };
+    fit();
+    const measure = new ResizeObserver(fit);
+    measure.observe(list);
+    return () => {
+      measure.disconnect();
+      delete list.dataset.density;
+    };
+  }, [docked, compact, count]);
   const launcher = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -139,7 +223,9 @@ export function AudienceSeats({
     );
   }
 
-  function change(m: Member, volume: number) {
+  function change(m: Person, volume: number) {
+    if (!m.hasSeat && m.accountId)
+      return onAccountVolumeChange(m.accountId, volume);
     if (!m.accountId) {
       const last = volume || volumeFor(m);
       if (last > 0) guestVolumes.current.set(m.id, last);
@@ -149,8 +235,10 @@ export function AudienceSeats({
 
   const seats = members.map((member) => {
     const self = member.id === memberId;
-    const participant = voice.participants.find(
-      (entry) => entry.memberId === member.id,
+    const participant = voice.participants.find((entry) =>
+      member.accountId
+        ? entry.accountId === member.accountId
+        : entry.memberId === member.id,
     );
     const status = seatStatus({
       roomQuality: signals?.get(member.id),
@@ -162,7 +250,25 @@ export function AudienceSeats({
       clockRttMs,
       liveRttMs,
     });
-    return { member, self, participant, status };
+    const extra =
+      !member.online && member.present
+        ? member.inVoice
+          ? "仅在语音频道"
+          : "在线 · 未在放映室"
+        : "";
+    return {
+      member,
+      self,
+      participant,
+      status: extra
+        ? {
+            ...status,
+            detail: [extra, status.detail.replace(/^观影离线( · )?/, "")]
+              .filter(Boolean)
+              .join(" · "),
+          }
+        : status,
+    };
   });
   const activeStatus = seats.find((s) => s.member.id === activeId)?.status;
   const roster = (
@@ -173,10 +279,7 @@ export function AudienceSeats({
           <span>同场观众</span>
         </h2>
         <div className="room-seat-actions">
-          <span className="room-online-count" title={onlineCount + " / 5 在线"}>
-            {onlineCount} / 5 <span>在线</span>
-          </span>
-          {isHost && members.length > 1 && (
+          {isHost && screening.length > 1 && (
             <button
               type="button"
               className="room-light-action room-manage-seats"
@@ -185,12 +288,17 @@ export function AudienceSeats({
               aria-label={managingSeats ? "完成成员管理" : "管理同场成员"}
               onClick={onManage}
             >
-              {managingSeats ? "完成" : "管理"}
+              <Icon name={managingSeats ? "check" : "sliders"} size={18} />
+              <span>{managingSeats ? "完成" : "管理"}</span>
             </button>
           )}
         </div>
       </header>
-      <ol className="seat-list" id="room-seat-list">
+      <ol
+        className="seat-list"
+        id="room-seat-list"
+        style={{ "--people": Math.max(count, 1) } as React.CSSProperties}
+      >
         {seats.map(({ member, self, participant, status }) => {
           const locallyMuted = !self && volumeFor(member) === 0;
           const speaking =
@@ -210,14 +318,16 @@ export function AudienceSeats({
           return (
             <li
               key={member.id}
-              data-online={member.online}
+              data-online={member.present}
+              data-screening={member.online}
+              data-voice={member.inVoice}
               data-speaking={speaking}
               data-self={self}
               title={[
                 member.nickname,
                 self && "我",
                 member.role === "host" && "主持",
-                member.online ? (speaking ? "发言中" : "在线") : "离线",
+                member.present ? (speaking ? "发言中" : "在线") : "离线",
                 status.detail,
                 locallyMuted && "我已将其静音",
                 !self && !managingSeats && `收听音量 ${volumeFor(member)}%`,
@@ -260,12 +370,12 @@ export function AudienceSeats({
                 <span className="sr-only">
                   {self ? "，我" : ""}
                   {member.role === "host" ? "，主持" : ""}
-                  {member.online ? (speaking ? "，发言中" : "") : "，离线"}，
+                  {member.present ? (speaking ? "，发言中" : "") : "，离线"}，
                   {status.detail}
                   {locallyMuted ? "，我已将其静音" : ""}
                 </span>
               </strong>
-              {isHost && !self && managingSeats && (
+              {isHost && member.hasSeat && !self && managingSeats && (
                 <button
                   type="button"
                   className="room-remove"
@@ -304,6 +414,7 @@ export function AudienceSeats({
     <section
       ref={root}
       className={docked ? "room-seat-dock" : "room-roster"}
+      data-count={members.length}
       aria-label="同场观众"
     >
       {docked ? (
@@ -320,8 +431,7 @@ export function AudienceSeats({
               setExpanded(!opened);
             }}
           >
-            <Icon name="users" size={17} />{" "}
-            {immersive ? onlineCount : `同场 ${onlineCount}`}
+            <Icon name="users" size={17} /> {members.length}
             <Icon name={opened ? "chevron-up" : "chevron-down"} size={15} />
           </button>
           {opened && (

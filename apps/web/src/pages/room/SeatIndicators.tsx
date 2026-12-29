@@ -43,10 +43,10 @@ export function seatStatus({
   clockRttMs,
   liveRttMs,
 }: SeatInput) {
+  // The screening heartbeat can lapse while the account is still speaking.
   const connected =
-    online &&
-    voice.connection === "connected" &&
-    (self || participant?.connected);
+    voice.connection === "connected" && (self || participant?.connected);
+  const reconnecting = self && voice.connection === "reconnecting";
   const quality = connected
     ? self
       ? voice.localConnectionQuality
@@ -58,21 +58,23 @@ export function seatStatus({
     connected &&
     rating !== "poor" &&
     (self
-      ? voice.microphone === "transmitting" && voice.localMicrophoneEnabled
+      ? voice.microphone === "transmitting" &&
+        voice.localMicrophoneEnabled &&
+        !voice.microphoneIssue
       : participant?.microphoneEnabled && !participant.muted),
   );
   // Even a receiver's WebRTC transport RTT measures our path to the SFU,
   // not the publisher's. Never assign it to another seat.
   let rtt: number | null = null;
   let source = "";
-  if (online && self) {
+  if (self) {
     const age =
       diagnostics?.sampledAtMs == null
         ? Infinity
         : Date.now() - diagnostics.sampledAtMs;
     const samples: [string, number | null][] = [
-      ["同步", clockRttMs],
-      ["直播", liveRttMs],
+      ["同步", online ? clockRttMs : null],
+      ["直播", online ? liveRttMs : null],
       [
         "语音",
         connected && age >= 0 && age < 6000
@@ -97,7 +99,7 @@ export function seatStatus({
   if (
     signal === "poor" ||
     rating === "poor" ||
-    (self && online && voice.connection === "reconnecting") ||
+    reconnecting ||
     (rtt !== null && rtt >= 400)
   )
     network = "poor";
@@ -117,28 +119,28 @@ export function seatStatus({
   ]
     .filter(Boolean)
     .join(" · ");
-  const voiceLink =
-    voice.connection === "reconnecting" && self
-      ? "语音重连中"
-      : !connected
-        ? self
-          ? "语音未连接"
-          : "语音网络未知"
-        : rating === "poor"
-          ? "语音连接中断"
+  const voiceLink = reconnecting
+    ? "语音重连中"
+    : !connected
+      ? self
+        ? "语音未连接"
+        : "语音网络未知"
+      : rating === "poor"
+        ? "语音连接中断"
+        : rating === "unknown"
+          ? "语音已连接"
           : "语音" + ratings[rating].label;
-  const detail = online
-    ? [
-        signal !== "unknown" &&
-          (rtt === null || signal !== "good") &&
-          "房间" + ratings[signal].label,
-        (rating !== "unknown" || signal === "unknown" || self) && voiceLink,
-        rtt !== null && `${source}往返 ${Math.round(rtt)} ms`,
-        mic && "已开麦",
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : "离线";
+  const detail = [
+    !online && "观影离线",
+    signal !== "unknown" &&
+      (rtt === null || signal !== "good") &&
+      "房间" + ratings[signal].label,
+    (connected || self || (online && signal === "unknown")) && voiceLink,
+    rtt !== null && `${source}往返 ${Math.round(rtt)} ms`,
+    mic && "已开麦",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return { network, mic, label, detail };
 }
 

@@ -20,7 +20,7 @@ room:
   auto_create: true
   empty_timeout: 300
   departure_timeout: 20
-  max_participants: 5
+  max_participants: 6
   enabled_codecs:
     - mime: audio/opus
     # Browser SDK subscription negotiation reserves video transceivers. Camera

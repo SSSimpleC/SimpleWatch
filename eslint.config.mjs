@@ -5,6 +5,10 @@ import tseslint from "typescript-eslint";
 const checkedSources = [
   "**/*.ts",
   "apps/web/src/main.tsx",
+  "apps/web/src/VoiceChannel.tsx",
+  "apps/web/src/components/ChannelDock.tsx",
+  "apps/web/src/pages/{HomePage,DiagnosticsPage}.tsx",
+  "apps/web/src/pages/room/BackgroundCall.tsx",
   "apps/web/src/components/VoicePanel.tsx",
   "apps/web/src/components/LocalVoiceCheck.tsx",
   "apps/web/src/components/Prism.tsx",

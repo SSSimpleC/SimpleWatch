@@ -2470,7 +2470,7 @@ body:has(.departure-dialog[open]) {
     height: 44px;
     width: 44px;
   }
-  @container room-player (415px <= width < 495px) {
+  @container room-player (370px <= width < 495px) {
     .room-shell[data-host="true"][data-immersive="false"] .room-transport {
       padding-inline: 6px;
     }
@@ -2493,7 +2493,7 @@ body:has(.departure-dialog[open]) {
       translate: -35% 0;
     }
   }
-  @container room-player (415px <= width < 445px) {
+  @container room-player (370px <= width < 445px) {
     .room-shell[data-host="true"][data-immersive="false"] .room-speed select {
       width: 44px;
     }

@@ -13,12 +13,15 @@ import {
 } from "./preferences.js";
 import { SESSION_RELEASE_EVENT } from "./session-lifecycle.js";
 import { useSession } from "./store.js";
+import type { OnlineMember } from "./use-online-members.js";
+import { ApiError } from "./api.js";
 import {
-  requestSeatCredential,
-  type VoiceBootstrap,
-} from "./voice-credentials.js";
+  channelIntent,
+  setChannelIntent,
+  requestChannel,
+} from "./channel-access.js";
 import type { PushToTalkSource, VoiceSession } from "./voice/session.js";
-import { RoomEntryCues } from "./voice/sound-cues.js";
+import { ChannelEntryCues } from "./voice/sound-cues.js";
 import { noiseLevelFor } from "./voice/policy.js";
 import { canStartGlobalPushToTalk } from "./voice/push-to-talk-key.js";
 import {
@@ -32,25 +35,21 @@ import {
   type VoiceSessionState,
 } from "./voice/types.js";
 
-interface RoomVoiceOptions {
-  seatStamp?: string | null;
+interface VoiceMix {
   accountId: string | null;
-  roomId: string;
-  memberId: string | null;
-  enabled: boolean;
-  away: boolean;
-  members: readonly VoiceMember[];
   preferences: AudioPreferences;
+  members: readonly VoiceMember[];
   transientVolumes: Readonly<Record<string, number>>;
-  onBootstrap(value: VoiceBootstrap): void;
 }
+const noTransientVolumes = {};
+const channel = "account-voice";
 
 // Activity lights reflect actual senders. Local ducking follows only speech
 // in this listener's mix, not SDK activity from a muted or unroutable peer.
 export function audibleSpeech(
   active: readonly string[],
   options: Pick<
-    RoomVoiceOptions,
+    VoiceMix,
     "accountId" | "members" | "preferences" | "transientVolumes"
   >,
   state: VoiceSessionState,
@@ -97,22 +96,27 @@ export async function microphoneAlreadyAllowed(): Promise<boolean> {
   return false;
 }
 
-/** A retry is not a new room entry. Only a microphone that actually went
- * live (or armed) on this seat can be resumed, in the same PTT mode. */
-export class SeatMicrophoneIntent {
-  private seat = "";
+/** A connection retry is not a login. Resume only a previously live or
+ * armed microphone, and only when the key-to-talk mode still matches. */
+export class ChannelMicrophoneIntent {
+  private first = true;
   private liveMode: boolean | null = null;
   private manualCommand = -1;
 
-  begin(accountId: string, roomId: string, memberId: string, ptt: boolean) {
-    const seat = JSON.stringify([accountId, roomId, memberId]);
-    const eligible = this.seat !== seat || this.liveMode === ptt;
-    this.seat = seat;
+  begin(ptt: boolean) {
+    const eligible = this.first || this.liveMode === ptt;
     this.revoke();
     return eligible;
   }
 
+  reset() {
+    this.revoke();
+    this.first = true;
+  }
+
   revoke() {
+    // Leaving or handing off can happen before the first connect even starts.
+    this.first = false;
     this.liveMode = null;
     this.manualCommand = -1;
   }
@@ -129,41 +133,87 @@ export class SeatMicrophoneIntent {
   shouldRemember(command: number) {
     return this.manualCommand === command;
   }
+}
 
-  enterTools(
-    owner: Pick<
-      VoiceSession,
-      "getState" | "closeMicrophone" | "setPushToTalkPressed"
-    > | null,
-    command: { current: number },
-  ) {
-    // Invalidate delayed permission checks even if the user returns immediately.
-    ++command.current;
-    if (!owner) return;
-    if (owner.getState().microphone === "requesting") {
-      this.revoke();
-      // Cancel this capture only. The user's saved entry choice is independent.
-      void owner.closeMicrophone();
-    }
-    owner.setPushToTalkPressed(false);
+// sessionStorage can be copied into a new tab. Its identity is a resume
+// precondition, never proof that this document may disconnect the sender.
+export class ChannelLease {
+  readonly microphone = new ChannelMicrophoneIntent();
+  private issuedHere = false;
+  previousIdentity: string | null = null;
+
+  resume(previous: string | null) {
+    this.previousIdentity = previous === "left" ? null : previous;
+    this.issuedHere = false;
+    if (previous === "left") this.microphone.revoke();
+    else this.microphone.reset();
+  }
+
+  granted(identity: string) {
+    this.previousIdentity = identity;
+    this.issuedHere = true;
+  }
+
+  release() {
+    const identity = this.issuedHere ? this.previousIdentity : null;
+    this.previousIdentity = null;
+    this.issuedHere = false;
+    this.microphone.revoke();
+    return identity;
   }
 }
 
-export function useRoomVoice(options: RoomVoiceOptions) {
+// Authenticated presence can supply a newly enabled account while its peer
+// keeps the same SFU connection. Absence from presence does not imply a mute:
+// the event stream can be reconnecting while the audio track is healthy.
+export function extendVoiceDirectory(
+  known: readonly VoiceMember[],
+  online: readonly OnlineMember[],
+): readonly VoiceMember[] {
+  if (!known.length || !online.length) return known;
+  const next = new Map(known.map((member) => [member.id, member]));
+  for (const { accountId, nickname } of online) {
+    if (!next.has(accountId))
+      next.set(accountId, { id: accountId, accountId, nickname });
+  }
+  return next.size === known.length ? known : [...next.values()];
+}
+
+export function useAccountVoice(
+  accountId: string | null,
+  preferences: AudioPreferences,
+  online: readonly OnlineMember[],
+) {
+  const [members, setMembers] = useState<readonly VoiceMember[]>([]);
+  const options = {
+    accountId,
+    preferences,
+    enabled: !!accountId,
+    members,
+    transientVolumes: noTransientVolumes,
+  };
   const latest = useRef(options);
   latest.current = options;
   const session = useRef<VoiceSession | null>(null);
-  const [entryCues] = useState(() => new RoomEntryCues());
+  const [entryCues] = useState(() => new ChannelEntryCues());
   const teardown = useRef<Promise<void>>(Promise.resolve());
   const [state, setState] = useState(initialVoiceState);
   const [diagnostics, setDiagnostics] = useState<VoiceDiagnostics | null>(null);
   const [retry, setRetry] = useState(0);
-  const [released, setReleased] = useState(false);
+  const [releasedFor, setReleasedFor] = useState<{
+    id: string | null;
+    left: boolean;
+  }>(() => ({ id: accountId, left: channelIntent(accountId) === "left" }));
+  const released =
+    releasedFor.id === accountId
+      ? releasedFor.left
+      : channelIntent(accountId) === "left";
+  const [lease] = useState(() => new ChannelLease());
   const [speakers, setSpeakers] = useState<readonly string[]>([]);
   const anyoneSpeaking = audibleSpeech(speakers, options, state);
   const [restoreBlocked, setRestoreBlocked] = useState(false);
   const command = useRef(0);
-  const [micIntent] = useState(() => new SeatMicrophoneIntent());
+  const micIntent = lease.microphone;
   const cancelRestore = useRef<(() => void) | null>(null);
   const appliedPtt = useRef(options.preferences.pushToTalk);
 
@@ -180,15 +230,63 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     [options.preferences, options.transientVolumes, state.activeInputDeviceId],
   );
 
+  useLayoutEffect(() => {
+    entryCues.reset();
+    const previous = channelIntent(accountId);
+    lease.resume(previous);
+    setReleasedFor({ id: accountId, left: previous === "left" });
+    setMembers([]);
+  }, [accountId]);
+
   useEffect(() => {
-    setReleased(false);
-  }, [options.accountId, options.roomId]);
+    if (!accountId || released) return;
+    const extended = extendVoiceDirectory(members, online);
+    if (extended === members) return;
+    setMembers(extended);
+    session.current?.updateMembers(extended);
+  }, [accountId, released, members, online]);
+
+  function releaseOwnership() {
+    const identity = lease.release();
+    cancelRestore.current?.();
+    ++command.current;
+    setRestoreBlocked(false);
+    return identity;
+  }
+
+  function leaveChannel(notify: boolean) {
+    const id = latest.current.accountId;
+    if (!id || useSession.getState().account?.id !== id) return;
+    const identity = releaseOwnership();
+    setChannelIntent(id, "left");
+    setReleasedFor({ id, left: true });
+    void session.current?.disconnect();
+    setState(initialVoiceState);
+    setSpeakers([]);
+    if (notify && identity) {
+      const departing = requestChannel(
+        id,
+        { action: "leave", identity },
+        channelContext,
+      ).catch(() => undefined);
+      // A quick rejoin must start after our own server-side release too,
+      // otherwise the old leave can invalidate an in-flight grant.
+      void trackVoiceOwnerRelease(id, departing);
+    }
+  }
+
+  function channelContext() {
+    const auth = useSession.getState();
+    return auth.account && !auth.signedOut
+      ? { accountId: auth.account.id, csrf: auth.adminCsrf }
+      : null;
+  }
 
   useEffect(() => {
     const release = () => {
       ++command.current;
       micIntent.revoke();
-      setReleased(true);
+      setReleasedFor({ id: latest.current.accountId, left: true });
       void session.current?.disconnect();
     };
     // BFCache can return to a room whose previous session is no longer valid.
@@ -205,13 +303,13 @@ export function useRoomVoice(options: RoomVoiceOptions) {
   }, []);
 
   useEffect(() => {
-    const { accountId, roomId, memberId, enabled } = latest.current;
-    // A lost seat or a released session has no new owner to update the UI.
+    const { accountId, enabled } = latest.current;
+    // No account or an explicit leave means no active audio owner.
     setState(initialVoiceState);
     setDiagnostics(null);
     setSpeakers([]);
     setRestoreBlocked(false);
-    if (!enabled || !accountId || !memberId || released) return;
+    if (!enabled || !accountId || released) return;
     let active = true;
     let owner: VoiceSession | null = null;
     const intent = ++command.current;
@@ -223,14 +321,10 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       session.current === owner &&
       latest.current.enabled &&
       latest.current.accountId === accountId &&
-      latest.current.memberId === memberId &&
-      latest.current.roomId === roomId &&
-      useSession.getState().account?.id === accountId &&
-      useSession.getState().memberId === memberId;
+      useSession.getState().account?.id === accountId;
     const maybeRestore = async () => {
       const canRestore = () =>
         restore &&
-        !latest.current.away &&
         intent === command.current &&
         current() &&
         recheckMicrophoneOnEntry(accountId) &&
@@ -270,7 +364,6 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       const ptt = loadPreferences(accountId).pushToTalk;
       const allowRestore = () =>
         current() &&
-        !latest.current.away &&
         document.visibilityState === "visible" &&
         loadPreferences(accountId).pushToTalk === ptt &&
         recheckMicrophoneOnEntry(accountId);
@@ -297,48 +390,64 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       .then(({ VoiceSession: Session }) => {
         if (!active) return;
         // Do not consume entry in StrictMode's discarded first effect.
-        restore =
-          micIntent.begin(accountId, roomId, memberId, appliedPtt.current) &&
-          restore;
+        restore = micIntent.begin(appliedPtt.current) && restore;
         let previous = initialVoiceState;
         owner = new Session({
           accountId,
-          roomId,
+          channelId: channel,
           entryCues,
           cuesEnabled: () => latest.current.preferences.soundCues !== false,
           members: [...latest.current.members],
           settings: settings(),
           resolveMicrophoneGain: (deviceId) =>
             getMicrophoneGain(latest.current.preferences, deviceId),
-          getCredentials: (signal) =>
-            requestSeatCredential(
-              {
+          getCredentials: async (signal) => {
+            const previousIdentity = lease.previousIdentity;
+            try {
+              const grant = await requestChannel(
                 accountId,
-                roomId,
-                memberId,
-                stamp: latest.current.seatStamp ?? null,
-              },
-              signal,
-              () => {
-                const value = latest.current;
-                const auth = useSession.getState();
-                return active &&
-                  value.enabled &&
-                  value.accountId &&
-                  value.memberId &&
-                  auth.account?.id === accountId
-                  ? {
-                      accountId: value.accountId,
-                      roomId: value.roomId,
-                      memberId: value.memberId,
-                      csrf: auth.roomCsrf,
-                    }
-                  : null;
-              },
-              (bootstrap) => latest.current.onBootstrap(bootstrap),
-            ),
+                {
+                  action: "credentials",
+                  ...(previousIdentity ? { previousIdentity } : {}),
+                },
+                () => (current() ? channelContext() : null),
+                signal,
+              );
+              signal.throwIfAborted();
+              if (!current())
+                throw new DOMException("语音会话已结束", "AbortError");
+              if (grant.listenOnlyOnEntry) {
+                restore = false;
+                micIntent.revoke();
+              }
+              lease.granted(grant.identity);
+              setChannelIntent(accountId, grant.identity);
+              setMembers(grant.members);
+              owner?.updateMembers(grant.members);
+              return grant;
+            } catch (error) {
+              if (
+                current() &&
+                error instanceof ApiError &&
+                ["VOICE_REPLACED", "SESSION_CHANGED", "UNAUTHORIZED"].includes(
+                  error.code,
+                )
+              )
+                leaveChannel(false);
+              throw error;
+            }
+          },
+          onRemoved: () => {
+            if (current()) leaveChannel(false);
+          },
           onState: (next) => {
             if (!active) return;
+            if (
+              next.connection === "other-tab" &&
+              previous.connection !== "other-tab" &&
+              current()
+            )
+              releaseOwnership();
             if (
               previous.microphone === "requesting" &&
               (next.microphone === "armed" ||
@@ -388,38 +497,12 @@ export function useRoomVoice(options: RoomVoiceOptions) {
           owner.disconnect(),
         );
     };
-  }, [
-    options.accountId,
-    options.roomId,
-    options.memberId,
-    options.enabled,
-    released,
-    retry,
-  ]);
+  }, [options.accountId, options.enabled, released, retry]);
 
   useEffect(() => {
     session.current?.updateSettings(settings());
   }, [mixKey, state.activeInputDeviceId]);
-  useEffect(() => {
-    if (options.enabled && options.memberId && !released)
-      entryCues.observe(
-        options.roomId,
-        options.memberId,
-        options.members,
-        options.preferences.soundCues !== false &&
-          options.preferences.callVolume > 0,
-      );
-    session.current?.updateMembers([...options.members]);
-  }, [
-    entryCues,
-    options.enabled,
-    options.memberId,
-    options.members,
-    options.preferences.callVolume,
-    options.preferences.soundCues,
-    options.roomId,
-    released,
-  ]);
+
   useEffect(() => {
     if (appliedPtt.current === options.preferences.pushToTalk) return;
     appliedPtt.current = options.preferences.pushToTalk;
@@ -439,12 +522,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     [],
   );
   useLayoutEffect(() => {
-    if (options.away) {
-      cancelRestore.current?.();
-      micIntent.enterTools(session.current, command);
-      return;
-    }
-    if (!options.preferences.pushToTalk) return;
+    if (!options.enabled || released || !options.preferences.pushToTalk) return;
     const keyDown = (event: KeyboardEvent) => {
       // VoiceSession observes the matching keyup even if focus moved.
       if (!canStartGlobalPushToTalk(event)) return;
@@ -455,14 +533,15 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     };
     window.addEventListener("keydown", keyDown);
     return () => window.removeEventListener("keydown", keyDown);
-  }, [options.preferences.pushToTalk, options.away, micIntent]);
+  }, [options.preferences.pushToTalk, options.enabled, released]);
   useEffect(() => {
+    if (!options.enabled || released) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible")
         setDiagnostics(session.current?.getDiagnostics() ?? null);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [options.enabled, released]);
 
   // Honor the rendered action, not a later track state. In particular a
   // delayed click on "close" must never open a new microphone.
@@ -491,7 +570,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     )
       return;
     const mic = owner.getState().microphone;
-    if (latest.current.away || (mic !== "off" && mic !== "error")) return;
+    if (mic !== "off" && mic !== "error") return;
     cancelRestore.current?.();
     const id = ++command.current;
     setRestoreBlocked(false);
@@ -506,17 +585,12 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     ptt: boolean,
   ) {
     micIntent.rememberOnSuccess(id);
-    const { memberId, roomId } = latest.current;
     const current = () =>
       id === command.current &&
       session.current === owner &&
       latest.current.accountId === accountId &&
-      latest.current.memberId === memberId &&
-      latest.current.roomId === roomId &&
       latest.current.enabled &&
-      !latest.current.away &&
-      useSession.getState().account?.id === accountId &&
-      useSession.getState().memberId === memberId;
+      useSession.getState().account?.id === accountId;
     void owner.openMicrophone(ptt, true, current).then(() => {
       if (!current()) return;
       const next = owner.getState().microphone;
@@ -525,8 +599,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     });
   }
 
-  // The settings page can also edit the retained room's mixer. Only the
-  // foreground room may carry a healthy capture across an explicit edit.
+  // Both the global mixer and the dedicated settings page share this edit path.
   function changePreferences(edit: AudioPreferenceEdit) {
     const accountId = latest.current.accountId;
     if (!accountId || useSession.getState().account?.id !== accountId) return;
@@ -544,10 +617,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     const blocked =
       changedSource &&
       owner &&
-      (latest.current.away ||
-        !latest.current.enabled ||
-        latest.current.memberId !== useSession.getState().memberId ||
-        !owner.canRecaptureOnSourceChange());
+      (!latest.current.enabled || !owner.canRecaptureOnSourceChange());
     if (changedPTT) {
       // Arming a key is not permission to switch to an always-live mic.
       ++command.current;
@@ -562,7 +632,7 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       ++command.current;
       micIntent.revoke();
       // Keep the existing zero-gain safeguard. An interruption alone revokes
-      // this seat's retry, not the user's preference for the next room.
+      // this retry, not the user's preference for the next sign-in.
       if (silenced) setMicrophoneOnEntry(accountId, false);
       void owner?.closeMicrophone();
       return;
@@ -626,10 +696,9 @@ export function useRoomVoice(options: RoomVoiceOptions) {
     },
     toggleMicrophone,
     applyNoiseNow: () => {
-      const { accountId, enabled, away } = latest.current;
+      const { accountId, enabled } = latest.current;
       if (
         enabled &&
-        !away &&
         accountId &&
         useSession.getState().account?.id === accountId
       )
@@ -652,21 +721,29 @@ export function useRoomVoice(options: RoomVoiceOptions) {
       regularRelease = false,
       source?: PushToTalkSource,
     ) => session.current?.setPushToTalkPressed(pressed, regularRelease, source),
+    joined: Boolean(accountId) && !released,
     retry: () => {
-      setReleased(false);
+      if (accountId && released) {
+        // A refresh with a stored leave skipped begin(). Rejoining is not
+        // a new login, even when this is the document's first connection.
+        releaseOwnership();
+        setChannelIntent(accountId, null);
+        setReleasedFor({ id: accountId, left: false });
+      }
       setRetry((value) => value + 1);
     },
     takeOverTab: () => {
-      void session.current?.takeOverTab();
+      const owner = session.current;
+      if (
+        !accountId ||
+        useSession.getState().account?.id !== accountId ||
+        owner?.getState().connection !== "other-tab"
+      )
+        return;
+      releaseOwnership();
+      setChannelIntent(accountId, null);
+      void owner.takeOverTab();
     },
-    disconnect: async () => {
-      ++command.current;
-      micIntent.revoke();
-      setReleased(true);
-      const stopped = session.current?.disconnect();
-      setState(initialVoiceState);
-      setSpeakers([]);
-      await stopped;
-    },
+    disconnect: () => leaveChannel(true),
   };
 }

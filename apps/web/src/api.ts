@@ -1,3 +1,5 @@
+import type { SCREENING_CAPACITY } from "@simplewatch/contracts";
+
 export class ApiError extends Error {
   public constructor(
     public readonly status: number,
@@ -16,11 +18,17 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     !headers.has("content-type")
   )
     headers.set("content-type", "application/json");
-  const response = await fetch(path, {
-    ...init,
-    credentials: "same-origin",
-    headers,
-  });
+  const send = () =>
+    fetch(path, {
+      ...init,
+      credentials: "same-origin",
+      headers,
+    });
+  // Login, rotation and logout can all change the same HttpOnly cookie.
+  // Record ordering before fetch: JS cannot reject a late Set-Cookie header.
+  const response = /^\/api\/v1\/auth\/(login|logout|session)$/.test(path)
+    ? await orderedSessionResponse(send, init.signal)
+    : await send();
   if (!response.ok) {
     const payload = (await response.json().catch(() => null)) as {
       error?: { code?: string; message?: string };
@@ -36,6 +44,37 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+async function orderedSessionResponse(
+  send: () => Promise<Response>,
+  signal?: AbortSignal | null,
+): Promise<Response> {
+  let started = false;
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (locks?.request) {
+      return await locks.request(
+        "simplewatch.account-cookie.v1",
+        { mode: "exclusive", ...(signal ? { signal } : {}) },
+        () => {
+          started = true;
+          return send();
+        },
+      );
+    }
+  } catch (error) {
+    // Web Locks may be denied by browser storage policy. Never replay a
+    // started request, or submit after the page cancelled its pending read.
+    if (
+      started ||
+      signal?.aborted ||
+      !(error instanceof DOMException) ||
+      error.name !== "SecurityError"
+    )
+      throw error;
+  }
+  return send();
 }
 
 /** Limit both the headers and response body. An observer leaving the room
@@ -123,7 +162,7 @@ export interface ActiveRoomSummary {
   createdAt: string;
   memberCount: number;
   onlineCount: number;
-  maxMembers: 5;
+  maxMembers: typeof SCREENING_CAPACITY;
   host: { id: string; nickname: string; online: boolean } | null;
   mode: "idle" | "vod" | "live";
   content:

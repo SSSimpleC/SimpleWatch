@@ -45,8 +45,10 @@ import { registerEdgeAgentRoutes } from "./edge-agent-routes.js";
 import { registerEdgeInternalRoutes } from "./edge-internal-routes.js";
 import { registerMediaRoutes } from "./media-routes.js";
 import { registerOutboxRoutes } from "./outbox-routes.js";
+import { Presence } from "./presence.js";
 import { PublicRateLimiter } from "./public-rate-limiter.js";
 import { RoomHub } from "./room-hub.js";
+import { AccountVoice } from "./services/account-voice.js";
 import { AuthService } from "./services/auth-service.js";
 import { EdgeAuthService } from "./services/edge-auth-service.js";
 import { EdgeAdminService } from "./services/edge-admin-service.js";
@@ -113,6 +115,7 @@ export interface BuildAppOptions {
   readonly livekitApiKey?: string;
   readonly livekitApiSecret?: string;
   readonly livekitUrl?: string;
+  readonly livekitInternalUrl?: string;
   readonly mediamtxControlUrl?: string;
   readonly webRoot?: string;
   readonly migrationsPath?: string;
@@ -127,6 +130,7 @@ export interface BuiltApp {
   readonly app: FastifyInstance;
   readonly database: AppDatabase;
   readonly authService: AuthService;
+  readonly voice: AccountVoice;
   readonly roomService: RoomService;
   readonly mediaService: MediaService;
   readonly transportService: TransportService;
@@ -148,12 +152,6 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       : {}),
     now,
   });
-  const authService = new AuthService(
-    database,
-    now,
-    options.passwordPepper ?? "test-password-pepper-not-for-production",
-    options.authFailureDelay,
-  );
   const edgeLifecycle = new EdgeTransferLifecycleService(
     database,
     options.uploadRoot ?? "tmp/uploads",
@@ -199,10 +197,30 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     livekitApiKey: options.livekitApiKey ?? "test-api-key",
     livekitApiSecret:
       options.livekitApiSecret ?? "test-livekit-secret-at-least-32-bytes",
+    ...(options.livekitInternalUrl && {
+      livekitInternalUrl: options.livekitInternalUrl,
+    }),
     livekitUrl: options.livekitUrl ?? "ws://127.0.0.1:7880",
     mediamtxControlUrl: options.mediamtxControlUrl ?? "http://127.0.0.1:9997",
     now,
   });
+  const voice = new AccountVoice(
+    database,
+    now,
+    outboxService,
+    transportService,
+  );
+  const authService = new AuthService(
+    database,
+    now,
+    options.passwordPepper ?? "test-password-pepper-not-for-production",
+    options.authFailureDelay,
+    () => {
+      presence.refresh();
+      voice.sweep();
+    },
+  );
+  const presence = new Presence(authService);
   const app = Fastify({
     logger: options.logger ?? false,
     logController: new LogController({ disableRequestLogging: true }),
@@ -243,6 +261,19 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       ]) {
         if (body && !("$ref" in body)) body.required = false;
       }
+      const stream = openapiObject.paths?.["/api/v1/presence/events"]?.get;
+      if (stream) {
+        stream.description =
+          "已登录页面实时在线列表，按账户去重，含本人。presence 数据为 {members:[{accountId,nickname}]}；session-expired 事件表示登录失效，客户端应关闭连接。";
+        stream.responses = {
+          200: {
+            description: "在线列表快照及后续变更",
+            content: { "text/event-stream": { schema: { type: "string" } } },
+          },
+          401: { description: "需要有效登录" },
+          429: { description: "在线连接或请求过多" },
+        };
+      }
       return openapiObject;
     },
   });
@@ -253,18 +284,24 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   app.addHook("onRequest", (request, reply, done) => {
     const route = request.routeOptions.url;
     const login = route === "/api/v1/auth/login";
+    const presenceRequest = route === "/api/v1/presence/events";
     if (
       login ||
+      presenceRequest ||
       route === "/api/v1/auth/session" ||
+      route === "/api/v1/voice/session" ||
       route === "/*" ||
       route === "/" ||
       route === "/index.html"
     ) {
       const group = login
         ? "login"
-        : route === "/api/v1/auth/session"
-          ? "session"
-          : "entry";
+        : presenceRequest
+          ? "presence"
+          : route === "/api/v1/auth/session" ||
+              route === "/api/v1/voice/session"
+            ? "session"
+            : "entry";
       const source = `${group}:${sourceIp(request)}`;
       if (
         !entryLimiter.isAllowed(source, login ? 12 : 240) ||
@@ -292,25 +329,28 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
       return;
     }
     const path = request.url.split("?", 1)[0] ?? request.url;
+    const voiceCredential = route === "/api/v1/voice/credentials";
     const isCredentialRequest =
       ["GET", "POST"].includes(request.method) &&
-      (/^\/api\/v1\/rooms\/[^/]+\/credentials$/.test(path) ||
+      (voiceCredential ||
+        /^\/api\/v1\/rooms\/[^/]+\/credentials$/.test(path) ||
         /^\/api\/v1\/rooms\/[^/]+\/live\/(?:publish-config|tab-credential)$/.test(
           path,
         ));
     const roomSession = getAccountCookie(request);
-    const credentialKey = roomSession
+    const sourceKey = roomSession
       ? createHash("sha256").update(roomSession).digest("hex")
       : sourceIp(request);
+    // Voice retries cannot consume the separate WHEP / WHIP ticket budget.
+    const credentialKey = `${voiceCredential ? "voice" : "credential"}:${sourceKey}`;
     if (
       isCredentialRequest &&
-      !publicRateLimiter.isAllowed(`credential:${credentialKey}`, 20)
+      !publicRateLimiter.isAllowed(credentialKey, 20)
     ) {
       done(new AppError(429, "RATE_LIMITED", "请求过于频繁，请稍后重试"));
       return;
     }
-    if (isCredentialRequest)
-      publicRateLimiter.record(`credential:${credentialKey}`, 60_000);
+    if (isCredentialRequest) publicRateLimiter.record(credentialKey, 60_000);
     done();
   });
 
@@ -392,6 +432,15 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     now,
     sourceIp,
   );
+  app.get("/api/v1/presence/events", (request, reply) => {
+    if (request.method !== "GET")
+      throw new AppError(405, "METHOD_NOT_ALLOWED", "请使用 GET 订阅在线状态");
+    presence.open(reply, authService.authenticate(getAccountCookie(request)));
+  });
+  app.addHook("preClose", (done) => {
+    presence.dispose();
+    done();
+  });
   registerMediaRoutes(
     app,
     authService,
@@ -430,11 +479,18 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
         );
     },
   );
-  registerTransportRoutes(app, roomService, transportService, outboxService);
+  registerTransportRoutes(
+    app,
+    roomService,
+    transportService,
+    authService,
+    voice,
+  );
   registerOutboxRoutes(
     app,
     outboxService,
     options.internalHookToken ?? "test-internal-service-token-32-bytes",
+    voice,
   );
   registerWebSocketRoute(
     app,
@@ -490,6 +546,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
     app,
     database,
     authService,
+    voice,
     roomService,
     mediaService,
     transportService,
@@ -589,6 +646,21 @@ function registerUnifiedApiRoutes(
     return toPublicEntry(entry);
   };
 
+  type ReleasedHost = ReturnType<RoomService["releaseAccountSession"]>;
+  const notifyHostLogout = (host: ReleasedHost) => {
+    if (!host) return;
+    hub.closeMember(host.room_id, host.member_id, 4001, "host logout");
+    hub.broadcast(
+      host.room_id,
+      createEnvelope(
+        host.room_id,
+        "room.snapshot",
+        roomService.getSnapshot(host.room_id),
+        now,
+      ),
+    );
+  };
+
   app.post(
     "/api/v1/auth/login",
     {
@@ -599,13 +671,22 @@ function registerUnifiedApiRoutes(
       },
     },
     async (request, reply) => {
+      let releasedHost: ReleasedHost;
+      let destination!: ReturnType<typeof destinationFor>;
       const result = await authService.login(
         request.body.username,
         request.body.password,
         sourceIp(request),
         () => reply.raw.destroyed,
+        {
+          previousToken: getAccountCookie(request),
+          apply(session, old) {
+            if (old) releasedHost = roomService.releaseAccountSession(old);
+            destination = destinationFor(session, true);
+          },
+        },
       );
-      const session = authService.authenticate(result.sessionToken);
+      notifyHostLogout(releasedHost);
       setAccountCookie(reply, result.sessionToken, result.absoluteExpiresAt);
       reply.header("Cache-Control", "no-store");
       return {
@@ -613,7 +694,7 @@ function registerUnifiedApiRoutes(
         csrfToken: result.csrfToken,
         idleExpiresAt: new Date(result.idleExpiresAt).toISOString(),
         absoluteExpiresAt: new Date(result.absoluteExpiresAt).toISOString(),
-        destination: destinationFor(session, true),
+        destination,
       };
     },
   );
@@ -647,27 +728,44 @@ function registerUnifiedApiRoutes(
     },
   );
 
+  // Normal account resume performs room admission for viewers. Voice-only
+  // CSRF recovery must not enter a room or mutate the waiting queue.
+  app.get(
+    "/api/v1/voice/session",
+    {
+      schema: {
+        response: {
+          200: authSessionResponseSchema.pick({
+            account: true,
+            csrfToken: true,
+          }),
+        },
+      },
+    },
+    (request, reply) => {
+      const session = authService.authenticate(getAccountCookie(request));
+      reply.header("Cache-Control", "private, no-store");
+      return {
+        account: {
+          id: session.account_id,
+          username: session.username,
+          role: session.role,
+        },
+        csrfToken: authService.voiceCsrf(session),
+      };
+    },
+  );
+
   app.post(
     "/api/v1/auth/logout",
     { schema: { response: { 204: emptyResponseSchema } } },
     (request, reply) => {
-      const token = getAccountCookie(request);
-      const session = authService.authenticate(token);
-      authService.requireCsrf(session, getHeader(request, "x-csrf-token"));
-      const host = roomService.releaseAccountSession(session);
-      if (token) authService.logout(token);
-      if (host) {
-        hub.closeMember(host.room_id, host.member_id, 4001, "host logout");
-        hub.broadcast(
-          host.room_id,
-          createEnvelope(
-            host.room_id,
-            "room.snapshot",
-            roomService.getSnapshot(host.room_id),
-            now,
-          ),
-        );
-      }
+      const host = authService.logoutRequest(
+        getAccountCookie(request),
+        getHeader(request, "x-csrf-token"),
+        (session) => roomService.releaseAccountSession(session),
+      );
+      notifyHostLogout(host);
       reply.clearCookie("__Host-sw_session", {
         secure: true,
         httpOnly: true,
@@ -745,7 +843,13 @@ function registerUnifiedApiRoutes(
     const emit = () => {
       if (reply.raw.destroyed || reply.raw.writableEnded) return;
       try {
-        const currentSession = authService.authenticate(token);
+        const currentSession = authService.refreshStream(session);
+        if (!currentSession) {
+          reply.raw.end(
+            `event: session-expired\ndata: {"state":"expired"}\n\n`,
+          );
+          return;
+        }
         const payload = JSON.stringify(
           toPublicEntry(roomService.getAccountRoomState(currentSession)),
         );
@@ -756,9 +860,8 @@ function registerUnifiedApiRoutes(
           reply.raw.write(": keepalive\n\n");
         }
       } catch {
-        reply.raw.write(
-          `event: session-expired\ndata: {"state":"expired"}\n\n`,
-        );
+        // A transient database or admission failure isn't a logout. EventSource
+        // will reconnect with the current cookie without ending the voice call.
         reply.raw.end();
       }
     };
@@ -1013,7 +1116,7 @@ function registerUnifiedApiRoutes(
         snapshot: roomService.getSnapshot(identity.roomId),
         memberId: identity.memberId,
         seatStamp,
-        csrfToken: roomService.rotateCsrf(identity),
+        csrfToken: authService.rotateCsrf(account),
         serverNow: new Date(now()).toISOString(),
         account: {
           id: account.account_id,

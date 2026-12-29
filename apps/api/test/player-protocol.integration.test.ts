@@ -47,9 +47,18 @@ beforeEach(async () => {
     now: () => currentNow,
     authFailureDelay: () => Promise.resolve(),
   });
+  await createScreening();
+});
+
+async function createScreening(extraViewers: string[] = []) {
   await built.authService.provisionAccounts([
     { username: "Host", role: "host", password },
     { username: "Simple", role: "viewer", password },
+    ...extraViewers.map((username) => ({
+      username,
+      role: "viewer" as const,
+      password,
+    })),
   ]);
   const host = await built.authService.login("Host", password, "127.0.0.1");
   hostToken = host.sessionToken;
@@ -64,7 +73,7 @@ beforeEach(async () => {
   );
   if (entry.state !== "room") throw new Error("Viewer did not enter test room");
   viewerMemberId = entry.memberId;
-});
+}
 
 afterEach(async () => {
   for (const socket of sockets.splice(0)) socket.close();
@@ -403,9 +412,23 @@ describe("bounded host-only playback observations", () => {
     expect(replaced.reports[0]?.liveStats).toEqual(liveStats);
   });
 
-  it("fits 24 frames in an upstream message and parses a full five-seat summary", async () => {
+  it("fits 24 frames in each upstream message and delivers six distinct playback reports to Host", async () => {
+    built.roomService.closeByHost(built.roomService.authenticate(hostToken));
+    const extras = ["Second", "Third", "Fourth", "Fifth"];
+    await createScreening(extras);
     const host = await connect(hostToken);
     const viewer = await connect(viewerToken);
+    const clients = [host, viewer];
+    for (const username of extras) {
+      const login = await built.authService.login(
+        username,
+        password,
+        "127.0.0.3",
+      );
+      const session = built.authService.authenticate(login.sessionToken);
+      expect(built.roomService.enterAccountRoom(session).state).toBe("room");
+      clients.push(await connect(login.sessionToken));
+    }
     const frames = Array.from({ length: 24 }, (_, n) => ({
       rtp: 0xffff_ffff - n,
       atMs: currentNow - n * 40,
@@ -424,17 +447,31 @@ describe("bounded host-only playback observations", () => {
     };
     const raw = JSON.stringify(envelope);
     expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(4096);
-    const first = next(host, "playback.status.summary");
-    viewer.send(raw);
-    const received = playbackStatusSummarySchema.parse((await first).payload);
-    expect(received.reports[0]?.liveStats?.frames).toEqual(frames);
-    const summary = {
-      ...received,
-      reports: Array.from({ length: 5 }, () => ({
-        ...received.reports[0],
-        memberId: uuidv7(),
-      })),
-    };
+    let summary = playbackStatusSummarySchema.parse({
+      reports: [],
+      serverNowMs: currentNow,
+    });
+    for (const client of clients) {
+      const received = next(host, "playback.status.summary");
+      send(client, "playback.status", envelope.payload);
+      summary = playbackStatusSummarySchema.parse((await received).payload);
+    }
+    expect(summary.reports.map((report) => report.nickname)).toEqual([
+      "Host",
+      "Simple",
+      ...extras,
+    ]);
+    expect(new Set(summary.reports.map((report) => report.memberId)).size).toBe(
+      6,
+    );
+    for (const report of summary.reports)
+      expect(report.liveStats?.frames).toEqual(frames);
+    expect(
+      playbackStatusSummarySchema.safeParse({
+        ...summary,
+        reports: [...summary.reports, summary.reports[0]],
+      }).success,
+    ).toBe(false);
     const serialized = JSON.stringify(summary);
     expect(Buffer.byteLength(serialized)).toBeGreaterThan(4096);
     expect(Buffer.byteLength(serialized)).toBeLessThan(64 * 1024);

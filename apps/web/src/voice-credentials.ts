@@ -6,7 +6,7 @@ import {
 } from "./api.js";
 import { refreshSeat } from "./refresh-seat.js";
 
-export interface VoiceBootstrap {
+export interface ScreeningBootstrap {
   seatStamp?: string;
   account: AccountSession["account"];
   snapshot: RoomSnapshot;
@@ -14,7 +14,7 @@ export interface VoiceBootstrap {
   csrfToken: string;
 }
 
-export interface VoiceCredentialContext {
+export interface TabCredentialContext {
   stamp?: string | null;
   accountId: string;
   roomId: string;
@@ -22,13 +22,13 @@ export interface VoiceCredentialContext {
   csrf: string | null;
 }
 
-/** One owner, one timed request and at most one explicit CSRF recovery. */
-export async function requestSeatCredential(
-  expected: Omit<VoiceCredentialContext, "csrf">,
+/** Tab sharing only: one timed request and at most one explicit CSRF recovery. */
+export async function requestShareCredential(
+  expected: Omit<TabCredentialContext, "csrf">,
   signal: AbortSignal,
-  current: () => VoiceCredentialContext | null,
-  acceptBootstrap: (value: VoiceBootstrap) => void,
-  tabRevision?: number,
+  current: () => TabCredentialContext | null,
+  acceptBootstrap: (value: ScreeningBootstrap) => void,
+  tabRevision: number,
 ): Promise<{ url: string; token: string }> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -54,17 +54,11 @@ export async function requestSeatCredential(
         throw new ApiError(401, "SESSION_UNAVAILABLE", "房间身份尚未就绪");
       try {
         const credential = await api<{ url: string; token: string }>(
-          tabRevision === undefined
-            ? `/api/v1/rooms/${expected.roomId}/credentials`
-            : `/api/v1/rooms/${expected.roomId}/live/tab-credential`,
+          `/api/v1/rooms/${expected.roomId}/live/tab-credential`,
           {
             method: "POST",
             headers: { "x-csrf-token": context.csrf },
-            body: JSON.stringify(
-              tabRevision === undefined
-                ? { purpose: "voice" }
-                : { revision: tabRevision },
-            ),
+            body: JSON.stringify({ revision: tabRevision }),
             signal: controller.signal,
           },
         );
@@ -90,11 +84,10 @@ export async function requestSeatCredential(
           bootstrap.memberId !== expected.memberId ||
           bootstrap.snapshot.roomId !== expected.roomId ||
           bootstrap.snapshot.status !== "active" ||
-          (tabRevision !== undefined &&
-            (bootstrap.account.role !== "host" ||
-              bootstrap.snapshot.mode !== "live" ||
-              bootstrap.snapshot.revision !== tabRevision ||
-              bootstrap.snapshot.hostMemberId !== expected.memberId))
+          bootstrap.account.role !== "host" ||
+          bootstrap.snapshot.mode !== "live" ||
+          bootstrap.snapshot.revision !== tabRevision ||
+          bootstrap.snapshot.hostMemberId !== expected.memberId
         )
           throw new ApiError(
             401,

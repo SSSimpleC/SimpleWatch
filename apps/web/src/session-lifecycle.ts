@@ -1,8 +1,13 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { api, ApiError, type AccountSession } from "./api.js";
+import { api, ApiError } from "./api.js";
 import { purgeNonAudioStorage } from "./preferences.js";
-import { useSession } from "./store.js";
+import {
+  confirmSessionLogout,
+  markSessionChange,
+  readSessionMarker,
+  useSession,
+} from "./store.js";
 import {
   currentSessionGeneration,
   invalidateSessionOperations,
@@ -32,8 +37,43 @@ export function clearLocalSession(queryClient: QueryClient): void {
   purgeNonAudioStorage();
 }
 
+// Notify other documents before waiting for the server: they may still
+// have a live microphone or an in-flight session restore. Storage events
+// and BroadcastChannel deliver the same signal; consume it only once.
+let observedMarker = readSessionMarker();
+function announce(kind: "in" | "out") {
+  const marker = markSessionChange(kind);
+  observedMarker = marker;
+  try {
+    const channel = new BroadcastChannel(SESSION_CHANNEL);
+    channel.postMessage({ type: "logout", version: 1, marker });
+    channel.close();
+  } catch {
+    // Storage events work independently of BroadcastChannel.
+  }
+  return marker;
+}
+
+export function newLogin() {
+  announce("in");
+}
+
+export function receiveSessionChange(marker: string, client: QueryClient) {
+  if (marker === observedMarker || !/^(in|out):[a-f0-9-]{36}$/.test(marker))
+    return;
+  const latest = readSessionMarker();
+  if (latest && latest !== marker) return;
+  observedMarker = marker;
+  clearLocalSession(client);
+}
+
 let pendingLogout: Promise<void> | null = null;
-let retry: { id: string; csrf: string; generation: number } | null = null;
+let retry: {
+  id: string;
+  csrf: string;
+  generation: number;
+  marker: string;
+} | null = null;
 
 export function retryLogout() {
   if (
@@ -42,9 +82,9 @@ export function retryLogout() {
     retry.generation !== currentSessionGeneration()
   )
     return;
-  const { id, csrf, generation } = retry;
+  const { id, csrf, generation, marker } = retry;
   useSession.setState({ logoutUnconfirmed: false });
-  void sendLogout(id, csrf, generation);
+  void sendLogout(id, csrf, generation, marker);
 }
 
 export function logoutInFlight() {
@@ -57,16 +97,18 @@ export function logoutAccount(queryClient: QueryClient): Promise<void> {
   if (pendingLogout) return pendingLogout;
   const { account, adminCsrf } = useSession.getState();
   clearLocalSession(queryClient);
-  return sendLogout(account?.id, adminCsrf, currentSessionGeneration());
+  const marker = announce("out");
+  return sendLogout(account?.id, adminCsrf, currentSessionGeneration(), marker);
 }
 
 function sendLogout(
   id: string | undefined,
   csrf: string | null,
   generation: number,
+  marker: string,
 ) {
   retry = null;
-  const work = performLogout(id, csrf, generation);
+  const work = performLogout(id, csrf, generation, marker);
   pendingLogout = work;
   void work.then(
     () => {
@@ -78,7 +120,7 @@ function sendLogout(
         generation === currentSessionGeneration() &&
         useSession.getState().signedOut
       ) {
-        if (id && csrf) retry = { id, csrf, generation };
+        if (id && csrf) retry = { id, csrf, generation, marker };
         useSession.setState({ logoutUnconfirmed: true });
       }
     },
@@ -90,6 +132,7 @@ async function performLogout(
   accountId: string | undefined,
   csrf: string | null,
   generation: number,
+  marker: string,
 ): Promise<void> {
   if (!accountId || !csrf)
     throw new ApiError(
@@ -110,14 +153,7 @@ async function performLogout(
 
   const finish = () => {
     assertCurrent();
-    try {
-      if (typeof BroadcastChannel === "undefined") return;
-      const channel = new BroadcastChannel(SESSION_CHANNEL);
-      channel.postMessage({ type: "logout", version: 1 });
-      channel.close();
-    } catch {
-      // Cross-tab messaging is optional; the server already revoked this session.
-    }
+    confirmSessionLogout(marker);
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -148,37 +184,15 @@ async function performLogout(
       }
       // The server may have revoked the cookie before its response was
       // interrupted. Retry once with the original CSRF, not a new login's.
-      if (!(error instanceof ApiError) || error.status >= 500) {
-        if (attempt === 0 && globalThis.navigator?.onLine !== false) continue;
-        throw error;
-      }
-      if (error.code !== "CSRF_INVALID" || attempt > 0) throw error;
-      let session: AccountSession;
-      try {
-        assertCurrent();
-        session = await api<AccountSession>("/api/v1/auth/session", {
-          signal: AbortSignal.timeout(3000),
-        });
-      } catch (recoveryError) {
-        assertCurrent();
-        if (
-          recoveryError instanceof ApiError &&
-          recoveryError.status === 401 &&
-          recoveryError.code === "UNAUTHORIZED"
-        ) {
-          finish();
-          return;
-        }
-        throw recoveryError;
-      }
-      assertCurrent();
-      if (session.account.id !== accountId)
-        throw new ApiError(
-          401,
-          "SESSION_CHANGED",
-          "账户已变化，请刷新后再退出",
-        );
-      csrf = session.csrfToken;
+      if (
+        attempt === 0 &&
+        (!(error instanceof ApiError) || error.status >= 500) &&
+        globalThis.navigator?.onLine !== false
+      )
+        continue;
+      // The server already accepts rotated tokens for this login only.
+      // Session resume could admit a viewer or select a different login.
+      throw error;
     }
   }
 }

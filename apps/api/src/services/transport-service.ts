@@ -10,6 +10,7 @@ import { TextEncoder } from "node:util";
 import { jwtVerify, SignJWT } from "jose";
 import {
   AccessToken,
+  RoomServiceClient,
   TrackSource,
   WebhookReceiver,
   type WebhookEvent,
@@ -19,9 +20,10 @@ import { z } from "zod";
 import type { liveStatusSchema } from "@simplewatch/contracts";
 
 import type { AppDatabase } from "../database.js";
-import { conflict, forbidden, unauthorized } from "../errors.js";
+import { AppError, conflict, forbidden, unauthorized } from "../errors.js";
 import { createOpaqueToken, hashToken } from "../security.js";
 import { enqueueMediaSessionKicks } from "./media-session-outbox.js";
+import type { AccountSession } from "./auth-service.js";
 import type { RoomIdentity } from "./room-service.js";
 import {
   getRtcLease,
@@ -36,6 +38,7 @@ interface TransportOptions {
   readonly livekitApiKey: string;
   readonly livekitApiSecret: string;
   readonly livekitUrl: string;
+  readonly livekitInternalUrl?: string;
   readonly mediamtxControlUrl: string;
   readonly now?: () => number;
 }
@@ -69,6 +72,7 @@ export class TransportService {
   private readonly mediaKey: Uint8Array;
   private readonly obsEncryptionKey: Buffer;
   private readonly webhookReceiver: WebhookReceiver;
+  private readonly voiceAdmin?: RoomServiceClient;
   private readonly liveMetricSamples = new Map<string, SourceMetricSample>();
   private readonly liveRequests = new Map<string, Promise<LiveStatus>>();
   // One active room. This is an observation, not authority: a stale path can
@@ -86,6 +90,13 @@ export class TransportService {
     this.obsEncryptionKey = createHash("sha256")
       .update(options.obsCredentialEncryptionKey)
       .digest();
+    if (options.livekitInternalUrl)
+      this.voiceAdmin = new RoomServiceClient(
+        options.livekitInternalUrl,
+        options.livekitApiKey,
+        options.livekitApiSecret,
+        { requestTimeout: 3 },
+      );
     this.webhookReceiver = new WebhookReceiver(
       options.livekitApiKey,
       options.livekitApiSecret,
@@ -103,10 +114,88 @@ export class TransportService {
     }
   }
 
-  public async issueCredential(
-    identity: RoomIdentity,
-    purpose: "voice" | "whep",
+  // Call only after enqueuing the exact identity. Fast-path the disconnect,
+  // but never block logout or fail a webhook when LiveKit is unavailable.
+  public async removeVoiceParticipant(channel: string, identity: string) {
+    if (!this.voiceAdmin) return true;
+    const name = `voice:${channel}`;
+    try {
+      await this.voiceAdmin.removeParticipant(name, identity);
+      return true;
+    } catch {
+      // A tab may have disconnected itself or the worker already removed it.
+      // If absence cannot be confirmed, withhold the successor's ticket and
+      // leave the durable outbox and reconciliation to retry the removal.
+      try {
+        const participants = await this.voiceAdmin.listParticipants(name);
+        return !participants.some(
+          (participant) => participant.identity === identity,
+        );
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  public async signVoiceCredential(
+    session: AccountSession,
+    channel: string,
+    identity: string,
   ) {
+    const name = `voice:${channel}`;
+    if (this.voiceAdmin) {
+      // Override the five-seat server default for this channel alone. Never
+      // recreate or delete an occupied room to change its capacity.
+      try {
+        const room = await this.voiceAdmin.createRoom({
+          name,
+          maxParticipants: 6,
+        });
+        if (room.name !== name || room.maxParticipants !== 6)
+          throw new Error("Unexpected voice capacity");
+      } catch {
+        throw new AppError(
+          503,
+          "VOICE_UNAVAILABLE",
+          "语音频道暂不可用，请稍后重试",
+        );
+      }
+    }
+    const accountId = session.account_id;
+    const token = new AccessToken(
+      this.options.livekitApiKey,
+      this.options.livekitApiSecret,
+      {
+        identity,
+        name: session.username,
+        ttl: "30s",
+        metadata: JSON.stringify({
+          version: 3,
+          memberId: accountId,
+          accountId,
+        }),
+      },
+    );
+    token.addGrant({
+      room: name,
+      roomJoin: true,
+      canSubscribe: true,
+      canPublish: true,
+      canPublishData: false,
+      canPublishSources: [TrackSource.MICROPHONE],
+    });
+    return {
+      purpose: "voice" as const,
+      url: this.options.livekitUrl,
+      token: await token.toJwt(),
+      identity,
+      memberId: accountId,
+      accountId,
+      expiresAt: new Date(this.now() + 30_000).toISOString(),
+    };
+  }
+
+  public async issueCredential(identity: RoomIdentity, purpose: "whep") {
     this.requireActiveMember(identity.roomId, identity.memberId);
     const lease = getRtcLease(this.database, identity.memberId);
     if (
@@ -125,41 +214,6 @@ export class TransportService {
       )
     )
       throw unauthorized();
-    if (purpose === "voice") {
-      const token = new AccessToken(
-        this.options.livekitApiKey,
-        this.options.livekitApiSecret,
-        {
-          identity: leaseIdentity,
-          name: identity.nickname,
-          ttl: "2m",
-          metadata: JSON.stringify({
-            version: 2,
-            roomId: identity.roomId,
-            memberId: identity.memberId,
-            accountId: identity.accountId,
-          }),
-        },
-      );
-      token.addGrant({
-        room: `voice:${identity.roomId}`,
-        roomJoin: true,
-        canSubscribe: true,
-        canPublish: true,
-        canPublishData: false,
-        canPublishSources: [TrackSource.MICROPHONE],
-      });
-      return {
-        purpose,
-        url: this.options.livekitUrl,
-        token: await token.toJwt(),
-        identity: leaseIdentity,
-        memberId: identity.memberId,
-        accountId: identity.accountId,
-        expiresAt: new Date(this.now() + 2 * 60_000).toISOString(),
-      };
-    }
-
     const seat = this.tabSeat(identity.roomId);
     if (!seat) {
       if (this.isDraining(identity.roomId))

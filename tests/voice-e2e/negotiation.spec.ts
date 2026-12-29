@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
-import { RoomServiceClient } from "livekit-server-sdk";
+import { participants } from "./channel.js";
 import {
   closeFixtureRoom,
   logoutFixtureSession,
@@ -13,11 +13,6 @@ import {
 } from "./voice-ui.js";
 
 const origin = "https://127.0.0.1:18443";
-const rtc = new RoomServiceClient(
-  "http://127.0.0.1:17880",
-  "local-voice-gate-key",
-  "local-voice-gate-secret-not-production-32-bytes",
-);
 
 interface CaptureEvidence {
   channels: number | null;
@@ -345,7 +340,6 @@ for (const scenario of matrix) {
       await expect(host).toHaveURL(/\/room\//);
       roomId = new URL(host.url()).pathname.split("/").at(-1);
       if (!roomId) throw new Error("Missing isolated negotiation room");
-      const currentRoom = roomId;
       const viewerContext = await browser.newContext({
         baseURL: origin,
         ignoreHTTPSErrors: true,
@@ -353,6 +347,7 @@ for (const scenario of matrix) {
       contexts.push(viewerContext);
       const viewer = await viewerContext.newPage();
       await login(viewer, "Simple");
+      await expect(viewer).toHaveURL(host.url());
       await expectVoiceJoined(host);
       await expectVoiceJoined(viewer);
       const hostPanel = await openVoiceSettings(host);
@@ -409,9 +404,9 @@ for (const scenario of matrix) {
       const speech = rates(beforeSpeech, afterSpeech);
       const silence = rates(beforeSilence, afterSilence);
       const active = await sample(host);
-      const published = (
-        await rtc.listParticipants(`voice:${currentRoom}`)
-      ).find((entry) => entry.name === "Host")?.tracks;
+      const published = (await participants()).find(
+        (entry) => entry.name === "Host",
+      )?.tracks;
       expect(published).toHaveLength(1);
       const track = published![0]!;
       const effectiveMode = await hostPanel

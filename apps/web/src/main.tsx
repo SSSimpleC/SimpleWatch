@@ -1,6 +1,7 @@
 import "./capture-guard.js";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./styles.css";
+import { VoiceChannelProvider } from "./VoiceChannel.js";
 import {
   lazy,
   StrictMode,
@@ -51,7 +52,7 @@ function UnavailablePage() {
 }
 
 // Keep a stable boundary per screen. In particular, waiting for a settings
-// chunk must not keep an old room (and its microphone) active behind it.
+// chunk must not keep an old screening room active behind it.
 function screen(load: () => Promise<ComponentType>) {
   const Page = lazy<ComponentType>(() =>
     load().then(
@@ -118,10 +119,7 @@ function Screens() {
   const beforeReturn = useRef<(() => void) | null>(null);
   const pickOnReturn = useRef<RoomContinuity["pickOnReturn"]["current"]>(null);
   const releaseRoom = useRef<RoomContinuity["releaseRoom"]["current"]>(null);
-  const entry = useRef<RoomContinuity["entry"]["current"]>(null);
-  const mixer = useRef<RoomContinuity["mixer"]["current"]>(null);
-  const detachForCheck =
-    useRef<RoomContinuity["detachForCheck"]["current"]>(null);
+
   const toolPage = ["/settings", "/diagnostics", "/admin"].includes(
     location.pathname.replace(/\/$/, "").toLowerCase(),
   );
@@ -198,9 +196,6 @@ function Screens() {
         beforeReturn,
         pickOnReturn,
         releaseRoom,
-        detachForCheck,
-        entry,
-        mixer,
       }}
     >
       {(!toolPage || away) && (
@@ -223,7 +218,9 @@ createRoot(document.querySelector("#root")!).render(
         <ScenePosition />
         <SessionLifecycleBoundary />
         <ConfirmationLayer />
-        <Screens />
+        <VoiceChannelProvider>
+          <Screens />
+        </VoiceChannelProvider>
       </BrowserRouter>
     </QueryClientProvider>
   </StrictMode>,

@@ -50,7 +50,7 @@ describe("voice mixer UI contract", () => {
       },
     });
     expect(html).toContain("麦克风仍在使用");
-    expect(html).toContain("下次进房自动开麦");
+    expect(html).toContain("下次登录自动开麦");
     expect(html).toContain("重试收听");
     expect(html).toContain("改用系统默认");
     expect(html).not.toContain("通话已静音");

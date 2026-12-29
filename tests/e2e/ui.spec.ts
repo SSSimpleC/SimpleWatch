@@ -222,15 +222,38 @@ test("room entry separates a failed connection from an invalid seat and never ta
   expect(takeovers).toBe(0);
 });
 
+const soundSession = {
+  account: { id: accountId(2), username: "Simple", role: "viewer" },
+  csrfToken: "voice-only-test",
+};
+
+test("login help opens local diagnostics without rejoining a session", async ({
+  page,
+}) => {
+  let voiceRequests = 0;
+  await page.route("**/api/v1/auth/session", (route) =>
+    route.fulfill({ status: 204 }),
+  );
+  await page.route("**/api/v1/voice/**", (route) => {
+    voiceRequests++;
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "帮助", exact: true }).click();
+  await page.getByRole("link", { name: "连接诊断" }).click();
+  await expect(page.getByRole("heading", { name: "连接诊断" })).toBeVisible();
+  await page.getByText("查看脱敏报告").click();
+  await expect(page.getByLabel("脱敏报告原文")).toBeVisible();
+  expect(voiceRequests).toBe(0);
+});
+
 test("audio settings keep controls private until a manual retry verifies the account", async ({
   page,
 }) => {
   let ready = false;
-  await page.route("**/api/v1/auth/session", (route) =>
+  await page.route("**/api/v1/voice/session", (route) =>
     route.fulfill(
-      ready
-        ? { status: 200, body: hostSession(), contentType: "application/json" }
-        : { status: 503 },
+      ready ? { status: 200, json: soundSession } : { status: 503 },
     ),
   );
   await page.goto("/settings");
@@ -246,18 +269,27 @@ test("audio settings keep controls private until a manual retry verifies the acc
 test("settings persist local audio preferences and diagnostics stay redacted", async ({
   page,
 }) => {
-  await page.route("**/api/v1/auth/session", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: hostSession(),
-    }),
+  let admissions = 0;
+  await page.route("**/api/v1/auth/session", (route) => {
+    admissions++;
+    return route.abort();
+  });
+  await page.route("**/api/v1/voice/session", (route) =>
+    route.fulfill({ json: soundSession }),
+  );
+  // Keep this UI fixture independent of RTC infrastructure.
+  await page.route("**/api/v1/voice/credentials", (route) =>
+    route.fulfill({ status: 503 }),
   );
   await page.goto("/settings");
-  await expect(page.getByRole("heading", { name: "声音与设备" })).toBeVisible();
+  const settings = page.locator(".settings-shell");
+  const ptt = settings.getByRole("checkbox", { name: "按键说话", exact: true });
+  await expect(
+    settings.getByRole("heading", { name: "声音与设备" }),
+  ).toBeVisible();
   await page.getByRole("slider", { name: "节目音量" }).fill("42");
   await page.getByRole("slider", { name: "语音总音量" }).fill("67");
-  await page.getByLabel("按键说话").check();
+  await ptt.check();
   await page.reload();
   await expect(page.getByRole("slider", { name: "节目音量" })).toHaveValue(
     "42",
@@ -265,10 +297,26 @@ test("settings persist local audio preferences and diagnostics stay redacted", a
   await expect(page.getByRole("slider", { name: "语音总音量" })).toHaveValue(
     "67",
   );
-  await expect(page.getByLabel("按键说话")).toBeChecked();
+  await expect(ptt).toBeChecked();
+  await expect(
+    settings.getByRole("checkbox", { name: "下次登录自动待命" }),
+  ).toBeVisible();
+  const check = settings.getByRole("region", { name: "本机试音" });
+  await check.getByRole("button", { name: "退出频道再试音" }).click();
+  await page
+    .getByRole("dialog", { name: "退出语音频道？" })
+    .getByRole("button", { name: "退出频道", exact: true })
+    .click();
+  await expect(check).toHaveAttribute("data-step", "idle");
+  await page.getByRole("button", { name: "加入语音频道", exact: true }).click();
+  await expect(check.getByRole("button", { name: "麦克风试音" })).toHaveCount(
+    0,
+  );
 
   await page.goto("/diagnostics");
   await expect(page.getByRole("heading", { name: "连接诊断" })).toBeVisible();
+  await expect(page.locator(".channel-dock")).toBeVisible();
+  expect(admissions).toBe(0);
   await expect(page.getByText(/报告不包含账户、房间或影片标识/)).toBeVisible();
   await expect(page.locator("body")).not.toContainText(
     /__Host-sw_session|sw_admin|sw_room|Bearer /,
@@ -278,7 +326,7 @@ test("settings persist local audio preferences and diagnostics stay redacted", a
 test("unauthenticated settings never expose account audio preferences", async ({
   page,
 }) => {
-  await page.route("**/api/v1/auth/session", (route) =>
+  await page.route("**/api/v1/voice/session", (route) =>
     route.fulfill({
       status: 401,
       contentType: "application/json",
@@ -405,7 +453,7 @@ test("a pending close is cancellable and only the confirmed room can be closed",
               host: { nickname: "Host" },
               memberCount: 1,
               onlineCount: 1,
-              maxMembers: 5,
+              maxMembers: 6,
               mode: "idle",
               content: null,
               live: { state: "offline" },
@@ -452,7 +500,7 @@ test("a replaced Host credential does not replay an old destructive action", asy
         host: { nickname: "Host" },
         memberCount: 1,
         onlineCount: 1,
-        maxMembers: 5,
+        maxMembers: 6,
         mode: "idle",
         content: null,
         live: { state: "offline" },

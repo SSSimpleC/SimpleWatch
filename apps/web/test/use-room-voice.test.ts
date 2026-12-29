@@ -1,5 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
-import { audibleSpeech, SeatMicrophoneIntent } from "../src/use-room-voice.js";
+import { describe, expect, it } from "vitest";
+import {
+  audibleSpeech,
+  ChannelLease,
+  ChannelMicrophoneIntent,
+  extendVoiceDirectory,
+} from "../src/use-room-voice.js";
 import {
   createDefaultAudioPreferences,
   programOutputVolume,
@@ -8,6 +13,17 @@ import {
   initialVoiceState,
   type VoiceSessionState,
 } from "../src/voice/types.js";
+
+it("adds a newly enabled peer once without muting on a presence reconnect", () => {
+  const self = { id: "a", accountId: "a", nickname: "A" };
+  const joined = { accountId: "b", nickname: "B" };
+  const current = [self];
+  expect(extendVoiceDirectory([], [joined])).toEqual([]);
+  const merged = extendVoiceDirectory(current, [joined, joined]);
+  expect(merged).toEqual([self, { ...joined, id: "b" }]);
+  expect(extendVoiceDirectory(merged, [])).toBe(merged);
+  expect(extendVoiceDirectory(merged, [self, joined])).toBe(merged);
+});
 
 it("ducks only audible voices or your own active mic, even without another speaker event", () => {
   const options = {
@@ -54,72 +70,75 @@ it("ducks only audible voices or your own active mic, even without another speak
   expect(level()).toBe(1);
 });
 
-describe("seat microphone intent", () => {
-  it("invalidates a pending open across an immediate tool visit and return", () => {
-    const intent = new SeatMicrophoneIntent();
-    intent.begin("account", "room", "member", false);
-    const command = { current: 3 };
-    const pending = command.current;
-    intent.rememberOnSuccess(pending);
-    const closeMicrophone = vi.fn(async () => {});
-    intent.enterTools(
-      {
-        getState: () => ({ ...initialVoiceState, microphone: "requesting" }),
-        closeMicrophone,
-        setPushToTalkPressed: vi.fn(),
-      },
-      command,
-    );
-    expect(closeMicrophone).toHaveBeenCalledOnce();
-    expect(command.current).not.toBe(pending);
-    expect(intent.shouldRemember(pending)).toBe(false);
-    expect(intent.begin("account", "room", "member", false)).toBe(false);
-    expect(intent.begin("account", "next", "member", false)).toBe(true);
-  });
-
-  it.each(["armed", "transmitting"] as const)(
-    "preserves an established %s microphone and its retry intent on tool entry",
-    (microphone) => {
-      const intent = new SeatMicrophoneIntent();
-      const ptt = microphone === "armed";
-      intent.begin("account", "room", "member", ptt);
-      intent.opened(ptt);
-      const closeMicrophone = vi.fn(async () => {});
-      const setPushToTalkPressed = vi.fn();
-      intent.enterTools(
-        {
-          getState: () => ({
-            ...initialVoiceState,
-            connection: "reconnecting",
-            microphone,
-          }),
-          closeMicrophone,
-          setPushToTalkPressed,
-        },
-        { current: 3 },
-      );
-      expect(closeMicrophone).not.toHaveBeenCalled();
-      expect(setPushToTalkPressed).toHaveBeenCalledWith(false);
-      expect(intent.begin("account", "room", "member", ptt)).toBe(true);
+describe("channel ownership", () => {
+  it.each([false, true])(
+    "a saved leave suppresses first-use microphone restore after reload (PTT %s)",
+    (ptt) => {
+      const lease = new ChannelLease();
+      lease.resume("left");
+      expect(lease.previousIdentity).toBeNull();
+      expect(lease.microphone.begin(ptt)).toBe(false);
+      lease.resume(null);
+      expect(lease.microphone.begin(ptt)).toBe(true);
+      // A leave during lazy module loading precedes the first begin().
+      lease.resume(null);
+      lease.release();
+      expect(lease.microphone.begin(ptt)).toBe(false);
     },
   );
 
+  it("a cloned tab may resume but cannot release the original tab's grant", () => {
+    const lease = new ChannelLease();
+    lease.resume("v3:me:original");
+    expect(lease.previousIdentity).toBe("v3:me:original");
+    expect(lease.release()).toBeNull();
+    lease.granted("v3:me:new");
+    expect(lease.previousIdentity).toBe("v3:me:new");
+    expect(lease.release()).toBe("v3:me:new");
+    expect(lease.release()).toBeNull();
+  });
+
+  it.each([false, true])(
+    "handing back and retrying cannot revive the prior owner's microphone (PTT %s)",
+    (ptt) => {
+      const lease = new ChannelLease();
+      lease.microphone.begin(ptt);
+      lease.granted("v3:me:first");
+      lease.microphone.opened(ptt);
+      lease.release();
+      lease.granted("v3:me:returned");
+      expect(lease.microphone.begin(ptt)).toBe(false);
+      lease.microphone.opened(ptt);
+      expect(lease.microphone.begin(ptt)).toBe(true);
+    },
+  );
+});
+
+describe("channel microphone intent", () => {
+  it("resets remembered retry intent only on authentication changes", () => {
+    const intent = new ChannelMicrophoneIntent();
+    expect(intent.begin(false)).toBe(true);
+    intent.opened(false);
+    expect(intent.begin(false)).toBe(true);
+    intent.revoke();
+    expect(intent.begin(false)).toBe(false);
+    intent.reset();
+    expect(intent.begin(false)).toBe(true);
+  });
   it("does not consume a future entry preference on a receive-only retry or after a failed open", () => {
-    const intent = new SeatMicrophoneIntent();
-    const begin = () => intent.begin("account", "room", "member", false);
+    const intent = new ChannelMicrophoneIntent();
+    const begin = () => intent.begin(false);
     expect(begin()).toBe(true);
     expect(begin()).toBe(false);
     intent.rememberOnSuccess(1);
     expect(begin()).toBe(false);
-    expect(intent.begin("account", "next-room", "next-member", false)).toBe(
-      true,
-    );
+    intent.reset();
+    expect(intent.begin(false)).toBe(true);
   });
 
   it("allows a retry only after success, in the same mode, until revoked", () => {
-    const intent = new SeatMicrophoneIntent();
-    const begin = (ptt: boolean) =>
-      intent.begin("account", "room", "member", ptt);
+    const intent = new ChannelMicrophoneIntent();
+    const begin = (ptt: boolean) => intent.begin(ptt);
     begin(true);
     intent.opened(true);
     expect(begin(false)).toBe(false);
@@ -132,8 +151,8 @@ describe("seat microphone intent", () => {
   });
 
   it("carries only an unfinished manual open through consecutive source changes", () => {
-    const intent = new SeatMicrophoneIntent();
-    intent.begin("account", "room", "member", false);
+    const intent = new ChannelMicrophoneIntent();
+    intent.begin(false);
     intent.rememberOnSuccess(1);
     expect(intent.shouldRemember(1)).toBe(true);
     intent.rememberOnSuccess(2);

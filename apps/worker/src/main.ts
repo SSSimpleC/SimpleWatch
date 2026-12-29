@@ -65,7 +65,6 @@ const sftpScanner = config.sftpIncomingRoot
   ? new SftpScanner(config.sftpIncomingRoot, config.inboxRoot)
   : null;
 let nextSftpScanAt = 0;
-let nextRtcReconciliationAt = 0;
 let nextEdgeReconciliationAt = 0;
 let activeJobId: string | null = null;
 let lastWorkerError: string | null = null;
@@ -78,6 +77,7 @@ const workerHeartbeatTimer = setInterval(() => {
 workerHeartbeatTimer.unref();
 // A large media job must not block session revocations.
 void runOutbox();
+void runRtcReconciliation();
 
 while (true) {
   if (Date.now() >= nextEdgeReconciliationAt) {
@@ -90,26 +90,6 @@ while (true) {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (error) {
       console.error("Edge缓存与节目单对账暂不可用", error);
-    }
-  }
-  if (Date.now() >= nextRtcReconciliationAt) {
-    nextRtcReconciliationAt = Date.now() + 15_000;
-    try {
-      await reconcileRtcParticipants(livekit, async (roomId, identities) => {
-        const response = await callApi(
-          "/api/v1/internal/rtc/validate-participants",
-          {
-            method: "POST",
-            body: JSON.stringify({ roomId, identities }),
-          },
-        );
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return z
-          .object({ invalidIdentities: z.array(z.string()) })
-          .parse(await response.json()).invalidIdentities;
-      });
-    } catch (error) {
-      console.error("RTC 对账暂不可用", error);
     }
   }
   if (sftpScanner && Date.now() >= nextSftpScanAt) {
@@ -232,6 +212,30 @@ while (true) {
     await stopLeaseHeartbeat();
     activeJobId = null;
     await sendWorkerHeartbeat();
+  }
+}
+
+async function runRtcReconciliation(): Promise<void> {
+  while (true) {
+    try {
+      await reconcileRtcParticipants(livekit, async (roomId, identities) => {
+        const response = await callApi(
+          "/api/v1/internal/rtc/validate-participants",
+          {
+            method: "POST",
+            signal: AbortSignal.timeout(5000),
+            body: JSON.stringify({ roomId, identities }),
+          },
+        );
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return z
+          .object({ invalidIdentities: z.array(z.string()) })
+          .parse(await response.json()).invalidIdentities;
+      });
+    } catch (error) {
+      console.error("RTC 对账暂不可用", error);
+    }
+    await delay(5000);
   }
 }
 

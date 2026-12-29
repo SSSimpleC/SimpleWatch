@@ -209,7 +209,7 @@ export function setMicrophoneOnEntry(
 
 function persist(key: string, next: AudioPreferences): void {
   try {
-    const serialized = JSON.stringify({ version: 2, preferences: next });
+    const serialized = JSON.stringify({ version: 3, preferences: next });
     if (serialized.length > maximumStoredLength)
       throw new Error("Audio preferences too large");
     localStorage.setItem(key, serialized);
@@ -280,7 +280,7 @@ export function clearAudioPreferences(): void {
   notifyListeners();
 }
 
-/** Called only after successful server logout; auth state is cleared by caller. */
+/** Called when leaving locally; the server response may still be in flight. */
 export function purgeNonAudioStorage(): void {
   try {
     for (const key of storageKeys(localStorage)) {
@@ -294,7 +294,7 @@ export function purgeNonAudioStorage(): void {
         if (untrustedRecords.has(key)) safe.microphoneOnEntry = false;
         localStorage.setItem(
           key,
-          JSON.stringify({ version: 2, preferences: safe }),
+          JSON.stringify({ version: 3, preferences: safe }),
         );
       } else {
         localStorage.removeItem(key);
@@ -434,10 +434,14 @@ function decodeStoredPreferences(
       !hasOnlyKeys(envelope, ["version", "preferences"])
     )
       return null;
-    if (envelope.version !== 2 || !isRecord(envelope.preferences)) return null;
+    if (
+      (envelope.version !== 2 && envelope.version !== 3) ||
+      !isRecord(envelope.preferences)
+    )
+      return null;
     // Earlier v2 records only stored the switch. Default the new field alone
     // so missing required fields and unexpected keys are still rejected.
-    return validatePreferences({
+    const settings = validatePreferences({
       duckPercent: defaultDuckPercent,
       microphoneOnEntry: false,
       outputDeviceId: "",
@@ -445,6 +449,10 @@ function decodeStoredPreferences(
       previousProgramVolume: 100,
       ...envelope.preferences,
     });
+    // The old opt-in was scoped to entry into a screening. It did not
+    // grant permission to transmit in the lobby, settings or the studio.
+    if (settings && envelope.version === 2) settings.microphoneOnEntry = false;
+    return settings;
   } catch {
     return null;
   }

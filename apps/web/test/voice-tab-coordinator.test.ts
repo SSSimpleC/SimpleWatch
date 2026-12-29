@@ -21,6 +21,23 @@ afterEach(async () => {
 });
 
 describe("voice tab coordination", () => {
+  it("still joins exclusively when the browser denies BroadcastChannel", async () => {
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        constructor() {
+          throw new DOMException("restricted", "SecurityError");
+        }
+      },
+    );
+    const first = owner("one");
+    const other = owner("one");
+    expect(await first.acquire()).toBe(true);
+    expect(await other.acquire()).toBe(false);
+    expect(await other.acquire(true)).toBe(false);
+    await first.dispose();
+    expect(await other.acquire()).toBe(true);
+  });
   it("separates accounts but serializes each account across rooms/tabs", async () => {
     const first = owner("account-one");
     const second = owner("account-one");

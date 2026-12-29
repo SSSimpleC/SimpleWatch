@@ -33,12 +33,12 @@ if (process.platform === "win32") {
   const result = spawnSync("pwsh", ["-File", script], { stdio: "inherit" });
   if (result.status !== 0) process.exit(result.status ?? 1);
   if (gate === "rtc") {
-    const fiveClient = spawnSync(
+    const sixClient = spawnSync(
       "pwsh",
-      ["-File", "tools/testing/livekit-five-client.ps1"],
+      ["-File", "tools/testing/livekit-six-client.ps1"],
       { stdio: "inherit" },
     );
-    process.exit(fiveClient.status ?? 1);
+    process.exit(sixClient.status ?? 1);
   }
   process.exit(0);
 }

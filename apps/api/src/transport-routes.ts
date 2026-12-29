@@ -5,18 +5,17 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { liveStatusSchema } from "@simplewatch/contracts";
 
 import type { RoomService } from "./services/room-service.js";
-import type { OutboxService } from "./services/outbox-service.js";
+import { AppError, conflict } from "./errors.js";
+import type { AccountVoice } from "./services/account-voice.js";
+import type { AuthService } from "./services/auth-service.js";
 import type { TransportService } from "./services/transport-service.js";
 
 const roomParamsSchema = z.object({ roomId: z.string().uuid() });
 const credentialResponseSchema = z.object({
-  purpose: z.enum(["voice", "whep", "whip"]),
+  purpose: z.enum(["whep", "whip"]),
   url: z.url(),
   token: z.string().min(1),
   path: z.string().optional(),
-  identity: z.string().optional(),
-  memberId: z.string().uuid().optional(),
-  accountId: z.string().uuid().optional(),
   expiresAt: z.iso.datetime(),
 });
 
@@ -24,9 +23,75 @@ export function registerTransportRoutes(
   baseApp: FastifyInstance,
   roomService: RoomService,
   transportService: TransportService,
-  outboxService: OutboxService,
+  authService: AuthService,
+  voice: AccountVoice,
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
+
+  const voiceSession = (request: FastifyRequest, accountId: string) => {
+    const session = authService.authenticate(
+      request.cookies["__Host-sw_session"],
+    );
+    authService.requireVoiceCsrf(session, header(request, "x-csrf-token"));
+    if (session.account_id !== accountId)
+      throw conflict("SESSION_CHANGED", "登录账户已变化，请重新确认");
+    return session;
+  };
+  const identity = z.string().min(1).max(128);
+  const accountId = z.string().uuid();
+  app.post(
+    "/api/v1/voice/credentials",
+    {
+      schema: {
+        body: z
+          .object({ accountId, previousIdentity: identity.optional() })
+          .strict(),
+        response: {
+          200: z.object({
+            purpose: z.literal("voice"),
+            url: z.url(),
+            token: z.string().min(1),
+            identity,
+            memberId: accountId,
+            accountId,
+            listenOnlyOnEntry: z.boolean().optional(),
+            expiresAt: z.iso.datetime(),
+            members: z
+              .array(
+                z.object({ id: accountId, accountId, nickname: z.string() }),
+              )
+              .max(6),
+          }),
+        },
+      },
+    },
+    (request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      return voice.join(
+        voiceSession(request, request.body.accountId),
+        request.body.previousIdentity,
+        () => reply.raw.destroyed,
+      );
+    },
+  );
+
+  app.post(
+    "/api/v1/voice/leave",
+    {
+      schema: {
+        body: z.object({ accountId, identity }).strict(),
+        response: { 204: z.null() },
+      },
+    },
+    (request, reply) => {
+      voice.leave(
+        voiceSession(request, request.body.accountId),
+        request.body.identity,
+      );
+      reply.status(204);
+      return null;
+    },
+  );
 
   app.post(
     "/api/v1/rooms/:roomId/credentials",
@@ -37,7 +102,14 @@ export function registerTransportRoutes(
         response: { 200: credentialResponseSchema },
       },
     },
-    (request) => {
+    (request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      if (request.body.purpose === "voice")
+        throw new AppError(
+          410,
+          "ROOM_VOICE_OBSOLETE",
+          "语音已移至独立频道，请刷新页面",
+        );
       const identity = roomService.authenticate(
         request.cookies["__Host-sw_session"],
         request.params.roomId,
@@ -111,7 +183,7 @@ export function registerTransportRoutes(
         const roomId = event.room.name.slice("voice:".length);
         const parsed = z.string().uuid().safeParse(roomId);
         if (parsed.success) {
-          outboxService.enqueueIfRtcMemberInactive(
+          voice.participantJoined(
             parsed.data,
             event.participant.identity,
             `webhook:${event.id || `${roomId}:${event.participant.identity}:${event.createdAt}`}`,

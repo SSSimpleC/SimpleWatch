@@ -124,7 +124,7 @@ export function LiveSources({
       : phase === "connecting"
         ? "正在连接直播服务…"
         : phase === "live"
-          ? "只在共享所选标签页。通话仍在房间内。"
+          ? "只在共享所选标签页。通话仍在独立语音频道。"
           : sourceState === "online" || sourceType === "obs"
             ? "已有推流。切换来源前请先停止当前推流。"
             : !supported

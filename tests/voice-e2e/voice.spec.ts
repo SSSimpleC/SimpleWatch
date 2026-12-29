@@ -1,4 +1,5 @@
-import { RoomServiceClient } from "livekit-server-sdk";
+import { connections, expectChannelSize, participants } from "./channel.js";
+import { logoutFixtureSession, stopFixturePageActivity } from "./cleanup.js";
 import {
   expect,
   test,
@@ -13,18 +14,16 @@ import {
   enableVoiceOutput,
   expectRemoteLevel,
   expectVoiceJoined,
+  leaveChannel,
   memberButton,
   openVoiceSettings,
   voiceDock,
   voiceStatus,
 } from "./voice-ui.js";
 
-const rtc = new RoomServiceClient(
-  "http://127.0.0.1:17880",
-  "local-voice-gate-key",
-  "local-voice-gate-secret-not-production-32-bytes",
-);
 const mediaId = "d8b0483b-b1d2-49d4-8f3b-f16341734bd4";
+const viewers = ["Simple", "FJ233", "Conflict", "Fpliy", "Lorrence"];
+const seats = ["Host", ...viewers];
 interface CaptureObservation {
   calls: number;
   tracks: MediaStreamTrack[];
@@ -222,17 +221,8 @@ async function disposeClient(context: BrowserContext) {
   // Closing a tab does not log out its account or remove its lobby queue entry.
   // Revoke these isolated test sessions so the next test cannot inherit seats.
   try {
-    const session = await context.request.get("/api/v1/auth/session");
-    if (session.ok()) {
-      const { csrfToken } = (await session.json()) as { csrfToken: string };
-      const response = await context.request.post("/api/v1/auth/logout", {
-        headers: {
-          origin: "https://127.0.0.1:18443",
-          "x-csrf-token": csrfToken,
-        },
-      });
-      expect(response.status()).toBe(204);
-    }
+    await stopFixturePageActivity([context]);
+    await logoutFixtureSession(context);
   } finally {
     await context.close();
   }
@@ -553,6 +543,7 @@ async function slider(
 }
 
 async function openHostMixer(page: Page) {
+  await expect(page.locator(".audience-panel .seat-list")).toBeVisible();
   const trigger = memberButton(page, "Host");
   await trigger.click();
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
@@ -619,7 +610,20 @@ async function expectAlignedFaders(panel: Locator) {
   }
 }
 
-test("five authenticated seats auto-join receive-only, then publish exactly one microphone and cleanly leave", async ({
+async function expectSixPublications() {
+  // A total of six tracks alone would not catch a silent seat and a duplicate.
+  await expect
+    .poll(async () =>
+      (await participants())
+        .filter(({ tracks }) => tracks.length === 1 && !tracks[0]!.muted)
+        .map(({ name }) => name)
+        .sort(),
+    )
+    .toEqual([...seats].sort());
+  await expectChannelSize(6);
+}
+
+test("six authenticated seats auto-join receive-only, then each publish one microphone and receive five", async ({
   browser,
 }, testInfo) => {
   const clients: Array<{ context: BrowserContext; page: Page }> = [];
@@ -629,19 +633,23 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
     // The default Chromium fake source can be silent between intermittent
     // pulses. Keep fake-device acquisition, then feed the real graph and SFU
     // the same continuous 330 Hz reference used by the playback gate.
-    const nativeFake = process.env.VOICE_FIVE_NATIVE_FAKE === "1";
+    const nativeFake =
+      (process.env.VOICE_SIX_NATIVE_FAKE ??
+        process.env.VOICE_FIVE_NATIVE_FAKE) === "1";
     if (!nativeFake) await installStableMicrophones(host.context, true);
-    const roomId = await createRoom(host.page);
-    for (const name of ["Simple", "FJ233", "Conflict", "Fpliy"]) {
+    await createRoom(host.page);
+    for (const name of viewers) {
       const viewer = await client(browser);
       clients.push(viewer);
+      if (!nativeFake) await installStableMicrophones(viewer.context, true);
       await login(viewer.page, name);
+      await expect(viewer.page).toHaveURL(host.page.url());
       await expectVoiceJoined(viewer.page);
     }
-    await expect
-      .poll(async () => (await rtc.listParticipants(`voice:${roomId}`)).length)
-      .toBe(5);
+    await expectChannelSize(6);
+    const initial = await connections();
     for (const { page } of clients) {
+      await expect(page.locator(".seat-list li")).toHaveCount(6);
       expect(await captureCount(page)).toBe(0);
       const dock = voiceDock(page);
       await dock.getByRole("button", { name: "静音所有语音" }).hover();
@@ -660,11 +668,10 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       await master.press("Escape");
       await expect(master).toBeHidden();
     }
-    const participants = await rtc.listParticipants(`voice:${roomId}`);
     expect(
-      participants.every(
+      (await participants()).every(
         (participant) =>
-          participant.identity.startsWith("v2:") &&
+          participant.identity.startsWith("v3:") &&
           participant.tracks.length === 0,
       ),
     ).toBe(true);
@@ -677,10 +684,7 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
     );
     await expect
       .poll(async () =>
-        (await rtc.listParticipants(`voice:${roomId}`)).reduce(
-          (sum, p) => sum + p.tracks.length,
-          0,
-        ),
+        (await participants()).reduce((sum, p) => sum + p.tracks.length, 0),
       )
       .toBe(1);
     expect(await captureCount(host.page)).toBe(1);
@@ -720,30 +724,91 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
       ),
       contentType: "application/json",
     });
+    // Keep the Host's original publication. Exercise all 30 directed paths
+    // at once, after the isolated Host-to-listener checks above.
+    await Promise.all(
+      clients
+        .slice(1)
+        .map(({ page }) =>
+          page.getByRole("button", { name: "打开麦克风", exact: true }).click(),
+        ),
+    );
+    await expectSixPublications();
+    const fullDuplex = await Promise.all(
+      clients.map(async ({ page }, index) => {
+        await expect(voiceStatus(page)).toHaveAttribute(
+          "title",
+          /麦克风开启 · 正在发送$/,
+        );
+        await enableVoiceOutput(page);
+        await expectSilentDecoderBridges(page, 5);
+        const baseline = await audioEvidence(page);
+        await expect
+          .poll(async () => {
+            const sample = await audioEvidence(page);
+            return {
+              receivers: sample.audioReceivers,
+              receiving: sample.receivedBytes > baseline.receivedBytes,
+              sending: sample.sentBytes > baseline.sentBytes,
+              cap96k: sample.cap96k,
+              contexts: sample.activeContexts,
+              fixtures: sample.activeFixtureContexts,
+            };
+          })
+          .toEqual({
+            receivers: 5,
+            receiving: true,
+            sending: true,
+            cap96k: true,
+            contexts: 1,
+            fixtures: nativeFake ? 0 : 1,
+          });
+        const remotes = seats.filter((_, i) => i !== index);
+        await Promise.all(remotes.map((name) => expectRemoteLevel(page, name)));
+        expect(await captureCount(page)).toBe(1);
+        expect(await liveCaptureCount(page)).toBe(1);
+        return {
+          name: seats[index],
+          remotes,
+          audio: await audioEvidence(page),
+        };
+      }),
+    );
+    await testInfo.attach("six-seat-full-duplex", {
+      body: JSON.stringify(fullDuplex),
+      contentType: "application/json",
+    });
     await host.page.screenshot({
       path: testInfo.outputPath("voice-desktop.png"),
       fullPage: true,
     });
-    await host.page
-      .getByRole("button", { name: "关闭麦克风", exact: true })
-      .click();
-    await expect.poll(() => liveCaptureCount(host.page)).toBe(0);
-    await expect
-      .poll(async () => (await audioEvidence(host.page)).activeFixtureContexts)
-      .toBe(0);
+    await Promise.all(
+      clients.map(async ({ page }) => {
+        await page
+          .getByRole("button", { name: "关闭麦克风", exact: true })
+          .click();
+        await expect.poll(() => liveCaptureCount(page)).toBe(0);
+        await expect
+          .poll(async () => (await audioEvidence(page)).activeFixtureContexts)
+          .toBe(0);
+      }),
+    );
     await expect
       .poll(async () =>
-        (await rtc.listParticipants(`voice:${roomId}`)).reduce(
-          (sum, p) => sum + p.tracks.length,
-          0,
-        ),
+        (await participants()).reduce((sum, p) => sum + p.tracks.length, 0),
       )
       .toBe(0);
     for (const { page } of clients) await expectSilentDecoderBridges(page, 0);
     await closeRoom(host.page);
     for (const { page } of clients) {
-      expect(await captureCount(page)).toBe(page === host.page ? 1 : 0);
+      await expect(page).toHaveURL(page === host.page ? /\/admin$/ : /\/$/);
+      await expectVoiceJoined(page);
+    }
+    expect(await connections()).toEqual(initial);
+    for (const { page } of clients) {
+      expect(await captureCount(page)).toBe(1);
       expect(await liveCaptureCount(page)).toBe(0);
+      await leaveChannel(page);
       await expect
         .poll(() => audioEvidence(page))
         .toMatchObject({
@@ -753,15 +818,9 @@ test("five authenticated seats auto-join receive-only, then publish exactly one 
           bridges: [],
         });
     }
-    await expect
-      .poll(async () =>
-        (await rtc.listRooms())
-          .filter((room) => room.name === `voice:${roomId}`)
-          .reduce((sum, room) => sum + room.numParticipants, 0),
-      )
-      .toBe(0);
+    await expectChannelSize(0);
   } finally {
-    await testInfo.attach("five-seat-final-audio-observations", {
+    await testInfo.attach("six-seat-final-audio-observations", {
       body: JSON.stringify(
         await Promise.all(
           clients.map(async ({ page }) => {
@@ -789,6 +848,7 @@ test("volume restores for stable fixture devices after refresh, same-browser tab
   try {
     await createRoom(host.page);
     await login(viewer.page, "Simple");
+    await expect(viewer.page).toHaveURL(host.page.url());
     await expectVoiceJoined(viewer.page);
     const { mixer, volume, trigger } = await openHostMixer(viewer.page);
     await expect(volume).toHaveValue("100");
@@ -1047,6 +1107,7 @@ test("LiveKit active speaker ducks only the opted-in viewer and restores the pro
       .getByLabel("选择点播影片")
       .selectOption({ label: "sync-player-fixture.mp4" });
     await login(viewer.page, "Simple");
+    await expect(viewer.page).toHaveURL(host.page.url());
     await expectVoiceJoined(viewer.page);
     for (const { page } of [host, viewer]) {
       const options = await openVoiceSettings(page);
@@ -1193,8 +1254,17 @@ test("program playback and Host seek remain stable while a known-tone voice chan
         return Math.abs(a - b);
       })
       .toBeLessThan(0.5);
+    const liveIdentities = await connections();
     await closeRoom(host.page);
+    await expect(viewer.page).toHaveURL("https://127.0.0.1:18443/");
+    expect(await connections()).toEqual(liveIdentities);
+    await host.page
+      .getByRole("button", { name: "打开麦克风", exact: true })
+      .click();
+    await expectSilentDecoderBridges(viewer.page, 1);
+    await expectRemoteLevel(viewer.page, "Host");
     for (const { page } of [host, viewer]) {
+      await leaveChannel(page);
       await expect
         .poll(async () => (await audioEvidence(page)).activeContexts)
         .toBe(0);
@@ -1229,6 +1299,7 @@ test("real stereo capture survives the production processor, Opus SFU and remote
   try {
     await createRoom(host.page);
     await login(viewer.page, "Simple");
+    await expect(viewer.page).toHaveURL(host.page.url());
     await expectVoiceJoined(viewer.page);
     const panel = await openVoiceSettings(host.page);
     await panel
@@ -1291,19 +1362,13 @@ test("real stereo capture survives the production processor, Opus SFU and remote
       .toBeGreaterThan(1_000);
     await testInfo.attach("stereo-published-track-state", {
       body: JSON.stringify(
-        (await rtc.listRooms()).length
-          ? (
-              await rtc.listParticipants(
-                `voice:${new URL(host.page.url()).pathname.split("/").at(-1)}`,
-              )
-            ).map((participant) => ({
-              tracks: participant.tracks.map((track) => ({
-                muted: track.muted,
-                type: track.type,
-                stereo: track.stereo,
-              })),
-            }))
-          : [],
+        (await participants()).map((participant) => ({
+          tracks: participant.tracks.map((track) => ({
+            muted: track.muted,
+            type: track.type,
+            stereo: track.stereo,
+          })),
+        })),
       ),
       contentType: "application/json",
     });
@@ -1418,7 +1483,7 @@ test("real stereo capture survives the production processor, Opus SFU and remote
   }
 });
 
-test("optional sustained five-seat voice and VOD capacity gate", async ({
+test("optional sustained six-seat voice and VOD capacity gate", async ({
   browser,
 }, testInfo) => {
   const seconds = Number(process.env.VOICE_SOAK_SECONDS ?? 0);
@@ -1436,14 +1501,20 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
   try {
     const host = await client(browser);
     clients.push(host);
-    const roomId = await createRoom(host.page);
+    // Unlike a fake camera's periodic clicks, these reference inputs are
+    // continuous, so a silent interval really does mean a lost audio path.
+    const nativeFake = process.env.VOICE_SIX_NATIVE_FAKE === "1";
+    if (!nativeFake) await installStableMicrophones(host.context, true);
+    await createRoom(host.page);
     await host.page
       .getByLabel("选择点播影片")
       .selectOption({ label: "sync-player-fixture.mp4" });
-    for (const username of ["Simple", "FJ233", "Conflict", "Fpliy"]) {
+    for (const username of viewers) {
       const viewer = await client(browser);
       clients.push(viewer);
+      if (!nativeFake) await installStableMicrophones(viewer.context, true);
       await login(viewer.page, username);
+      await expect(viewer.page).toHaveURL(host.page.url());
       await expectVoiceJoined(viewer.page);
     }
     for (const { page } of clients) {
@@ -1454,17 +1525,10 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
         page.getByRole("button", { name: "关闭麦克风", exact: true }),
       ).toBeVisible();
     }
-    await expect
-      .poll(async () =>
-        (await rtc.listParticipants(`voice:${roomId}`)).reduce(
-          (count, participant) => count + participant.tracks.length,
-          0,
-        ),
-      )
-      .toBe(5);
+    await expectSixPublications();
     for (const { page } of clients) {
       await enableVoiceOutput(page);
-      await expectSilentDecoderBridges(page, 4);
+      await expectSilentDecoderBridges(page, 5);
       await observeSustainedPlayback(page);
     }
     await host.page
@@ -1487,10 +1551,11 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
         clients.map(({ page }) => sustainedPlaybackSample(page)),
       );
       for (const [index, observation] of current.entries()) {
-        expect(observation.audioReceivers).toBe(4);
+        expect(observation.audioReceivers).toBe(5);
         expect(observation.activeContexts).toBe(1);
+        expect(observation.activeFixtureContexts).toBe(nativeFake ? 0 : 1);
         expect(observation.cap96k).toBe(true);
-        await expectSilentDecoderBridges(clients[index]!.page, 4);
+        await expectSilentDecoderBridges(clients[index]!.page, 5);
         expect(await liveCaptureCount(clients[index]!.page)).toBe(1);
         const rendered = playback[index]!;
         expect(
@@ -1498,11 +1563,15 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
             (previousPlayback?.[index]?.renderedFrames ?? 0),
         ).toBeGreaterThan(30);
         expect(rendered.maximumFrameGapMs).toBeLessThan(2_000);
-        expect(Object.keys(rendered.remoteNonzeroTicks)).toHaveLength(4);
+        expect(Object.keys(rendered.remoteNonzeroTicks)).toHaveLength(5);
+        expect(Object.keys(rendered.remoteNonzeroTicks)).toHaveLength(5);
         for (const [name, ticks] of Object.entries(
           rendered.remoteNonzeroTicks,
         )) {
-          expect(ticks).toBeGreaterThan(
+          expect(
+            ticks,
+            seats[index] + " ← " + name + " should have a live audio level",
+          ).toBeGreaterThan(
             previousPlayback?.[index]?.remoteNonzeroTicks[name] ?? 0,
           );
           expect(rendered.remotePeaks[name]).toBeGreaterThan(0);
@@ -1545,9 +1614,17 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
         await progress.press("Tab");
       }
     }
+    const beforeClose = await connections();
     await closeRoom(host.page);
     for (const { page } of clients) {
+      await expect(page).toHaveURL(page === host.page ? /\/admin$/ : /\/$/);
+      await expectVoiceJoined(page);
+      expect(await liveCaptureCount(page)).toBe(1);
+    }
+    expect(await connections()).toEqual(beforeClose);
+    for (const { page } of clients) {
       await stopSustainedPlayback(page);
+      await leaveChannel(page);
       expect(
         await page.evaluate(
           () =>
@@ -1558,6 +1635,9 @@ test("optional sustained five-seat voice and VOD capacity gate", async ({
       await expect.poll(() => liveCaptureCount(page)).toBe(0);
       await expect
         .poll(async () => (await audioEvidence(page)).activeContexts)
+        .toBe(0);
+      await expect
+        .poll(async () => (await audioEvidence(page)).activeFixtureContexts)
         .toBe(0);
       await expectSilentDecoderBridges(page, 0);
     }

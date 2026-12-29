@@ -4,16 +4,58 @@ import { subscribeAudioPreferenceResets } from "../preferences.js";
 import { SESSION_RELEASE_EVENT } from "../session-lifecycle.js";
 import { useSession } from "../store.js";
 import { LocalMicCheck, type MicCheckState } from "../voice/local-check.js";
+import { confirmAction } from "./ConfirmAction.js";
 import { Icon } from "./Prism.js";
 import { AudioMeter } from "./VoicePanel.js";
+
+interface CheckProps {
+  accountId: string;
+  preferences: AudioPreferences;
+}
 
 export function LocalVoiceCheck({
   accountId,
   preferences,
-}: {
-  accountId: string;
-  preferences: AudioPreferences;
-}) {
+  joined,
+  onLeave,
+}: CheckProps & { joined: boolean; onLeave(this: void): void }) {
+  async function prepare(trigger: HTMLButtonElement) {
+    const accepted = await confirmAction({
+      title: "退出语音频道？",
+      message:
+        "退出后，点「麦克风试音」才会开始录制。节目、上传和共享会继续。再加入频道时会停止试音并清除录音。",
+      confirm: "退出频道",
+    });
+    if (
+      accepted &&
+      trigger.isConnected &&
+      useSession.getState().account?.id === accountId
+    )
+      onLeave();
+  }
+  // Joining unmounts the recorder and releases capture in a layout cleanup
+  // before the channel starts its next voice session.
+  if (!joined)
+    return <Recorder accountId={accountId} preferences={preferences} />;
+  return (
+    <section className="voice-check" aria-label="本机试音">
+      <div className="voice-check__label">
+        <Icon name="waveform" size={19} />
+        <span>试音仅限本机</span>
+      </div>
+      <div className="voice-check__tools">
+        <button
+          type="button"
+          onClick={(event) => void prepare(event.currentTarget)}
+        >
+          退出频道再试音
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function Recorder({ accountId, preferences }: CheckProps) {
   const check = useRef<LocalMicCheck | null>(null);
   const [preview, setPreview] = useState<MicCheckState>({ step: "idle" });
   useLayoutEffect(() => {

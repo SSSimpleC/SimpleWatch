@@ -1,5 +1,5 @@
-// Module scope intentionally spans RoomPage unmount/remount in this browser tab.
-// Web Locks still arbitrate other tabs; this registry only waits for our own cleanup.
+// A new call waits for this tab's prior local disconnect and explicit
+// channel release. Web Locks still arbitrate ownership across tabs.
 const releases = new Map<string, Promise<void>>();
 
 export function waitForVoiceOwnerRelease(accountId: string): Promise<void> {

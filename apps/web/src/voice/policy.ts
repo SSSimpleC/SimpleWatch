@@ -138,6 +138,17 @@ export function memberForIdentity(
   members: readonly VoiceMember[],
 ): VoiceMember | undefined {
   const parts = identity.split(":");
+  if (parts[0] === "v3") {
+    if (
+      parts.length !== 3 ||
+      !uuid.test(parts[1] ?? "") ||
+      !uuid.test(parts[2] ?? "")
+    )
+      return undefined;
+    return members.find(
+      (entry) => entry.accountId === parts[1] && entry.id === entry.accountId,
+    );
+  }
   const memberId =
     parts.length === 4 &&
     parts[0] === "v2" &&

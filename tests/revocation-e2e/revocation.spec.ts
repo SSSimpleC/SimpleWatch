@@ -3,7 +3,7 @@ import { expect, request as apiRequest, test } from "@playwright/test";
 const apiOrigin = "http://127.0.0.1:13900";
 const browserOrigin = "http://127.0.0.1:18080";
 
-test("a kicked member is removed from real LiveKit and cannot reuse the token", async ({
+test("a screening kick preserves voice; account logout removes the participant and replay", async ({
   browser,
 }) => {
   // Arrange
@@ -45,24 +45,26 @@ test("a kicked member is removed from real LiveKit and cannot reuse the token", 
     });
     expect(joined.status()).toBe(200);
     const member = (await joined.json()) as {
+      account: { id: string };
       destination: { memberId: string };
       csrfToken: string;
     };
     const memberCookie = joined.headers()["set-cookie"]?.split(";", 1)[0];
     expect(memberCookie).toBeTruthy();
-    const credential = await memberApi.post(
-      `/api/v1/rooms/${room.room.id}/credentials`,
-      {
-        headers: {
-          origin: browserOrigin,
-          "x-csrf-token": member.csrfToken,
-          cookie: memberCookie ?? "",
-        },
-        data: { purpose: "voice" },
+    const credential = await memberApi.post("/api/v1/voice/credentials", {
+      headers: {
+        origin: browserOrigin,
+        "x-csrf-token": member.csrfToken,
+        cookie: memberCookie ?? "",
       },
-    );
+      data: { accountId: member.account.id },
+    });
     expect(credential.status()).toBe(200);
-    const voice = (await credential.json()) as { url: string; token: string };
+    const voice = (await credential.json()) as {
+      url: string;
+      token: string;
+      identity: string;
+    };
 
     await page.goto("/", { waitUntil: "domcontentloaded" });
     await page.addScriptTag({
@@ -98,19 +100,35 @@ test("a kicked member is removed from real LiveKit and cannot reuse the token", 
 
     // Assert
     expect(kicked.status()).toBe(200);
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() =>
-            (
-              window as unknown as {
-                rtcHarness: { connectionState(): string };
-              }
-            ).rtcHarness.connectionState(),
-          ),
-        { timeout: 20_000 },
-      )
-      .toBe("disconnected");
+    const state = () =>
+      page.evaluate(() =>
+        (
+          window as unknown as { rtcHarness: { connectionState(): string } }
+        ).rtcHarness.connectionState(),
+      );
+    expect(await state()).toBe("connected");
+    const validated = await hostApi.post(
+      "/api/v1/internal/rtc/validate-participants",
+      {
+        headers: {
+          "x-internal-token": "rtc-predeploy-internal-token-at-least-32-bytes",
+        },
+        data: {
+          roomId: "00000000-0000-4000-8000-000000000003",
+          identities: [voice.identity],
+        },
+      },
+    );
+    expect(await validated.json()).toEqual({ invalidIdentities: [] });
+    const logout = await memberApi.post("/api/v1/auth/logout", {
+      headers: {
+        origin: browserOrigin,
+        "x-csrf-token": member.csrfToken,
+        cookie: memberCookie ?? "",
+      },
+    });
+    expect(logout.status()).toBe(204);
+    await expect.poll(state, { timeout: 20_000 }).toBe("disconnected");
     await page.evaluate(async ({ url, token }) => {
       try {
         await (
@@ -128,32 +146,7 @@ test("a kicked member is removed from real LiveKit and cannot reuse the token", 
         // transient reconnect is acceptable only if reconciliation removes it.
       }
     }, voice);
-    await expect
-      .poll(
-        () =>
-          page.evaluate(() =>
-            (
-              window as unknown as {
-                rtcHarness: { connectionState(): string };
-              }
-            ).rtcHarness.connectionState(),
-          ),
-        { timeout: 20_000 },
-      )
-      .toBe("disconnected");
-
-    await expect
-      .poll(async () => {
-        const claim = await hostApi.post("/api/v1/internal/outbox/claim", {
-          headers: {
-            "x-internal-token":
-              "rtc-predeploy-internal-token-at-least-32-bytes",
-          },
-          data: { workerId: "e2e-observer" },
-        });
-        return claim.status();
-      })
-      .toBe(204);
+    await expect.poll(state, { timeout: 20_000 }).toBe("disconnected");
   } finally {
     await memberBrowser.close();
     await memberApi.dispose();

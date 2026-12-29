@@ -3190,6 +3190,41 @@ paths:
                   - absoluteExpiresAt
                   - destination
                 additionalProperties: false
+  /api/v1/voice/session:
+    get:
+      responses:
+        "200":
+          description: Default Response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  account:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                        pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                      username:
+                        type: string
+                      role:
+                        type: string
+                        enum:
+                          - host
+                          - viewer
+                    required:
+                      - id
+                      - username
+                      - role
+                    additionalProperties: false
+                  csrfToken:
+                    type: string
+                required:
+                  - account
+                  - csrfToken
+                additionalProperties: false
   /api/v1/auth/logout:
     post:
       responses:
@@ -3442,15 +3477,15 @@ paths:
                   memberCount:
                     type: integer
                     minimum: 1
-                    maximum: 5
+                    maximum: 6
                   onlineCount:
                     type: integer
                     minimum: 0
-                    maximum: 5
+                    maximum: 6
                   maxMembers:
                     type: number
                     enum:
-                      - 5
+                      - 6
                   host:
                     nullable: true
                     type: object
@@ -3899,6 +3934,7 @@ paths:
                     format: uuid
                     pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
                   members:
+                    maxItems: 6
                     type: array
                     items:
                       type: object
@@ -4084,6 +4120,7 @@ paths:
                         format: uuid
                         pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
                       members:
+                        maxItems: 6
                         type: array
                         items:
                           type: object
@@ -4357,6 +4394,20 @@ paths:
     put: *a5
     post: *a5
     query: *a5
+  /api/v1/presence/events:
+    get:
+      responses:
+        "200":
+          description: 在线列表快照及后续变更
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          description: 需要有效登录
+        "429":
+          description: 在线连接或请求过多
+      description: 已登录页面实时在线列表，按账户去重，含本人。presence 数据为 {members:[{accountId,nickname}]}；session-expired 事件表示登录失效，客户端应关闭连接。
   /api/v1/media:
     get:
       responses:
@@ -5358,6 +5409,124 @@ paths:
       responses:
         "200":
           description: Default Response
+  /api/v1/voice/credentials:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                accountId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                previousIdentity:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+              required:
+                - accountId
+              additionalProperties: false
+      responses:
+        "200":
+          description: Default Response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  purpose:
+                    type: string
+                    enum:
+                      - voice
+                  url:
+                    type: string
+                    format: uri
+                  token:
+                    type: string
+                    minLength: 1
+                  identity:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                  memberId:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  accountId:
+                    type: string
+                    format: uuid
+                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                  listenOnlyOnEntry:
+                    type: boolean
+                  expiresAt:
+                    type: string
+                    format: date-time
+                    pattern: ^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$
+                  members:
+                    maxItems: 6
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        accountId:
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        nickname:
+                          type: string
+                      required:
+                        - id
+                        - accountId
+                        - nickname
+                      additionalProperties: false
+                required:
+                  - purpose
+                  - url
+                  - token
+                  - identity
+                  - memberId
+                  - accountId
+                  - expiresAt
+                  - members
+                additionalProperties: false
+  /api/v1/voice/leave:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                accountId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                identity:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+              required:
+                - accountId
+                - identity
+              additionalProperties: false
+      responses:
+        "204":
+          description: Default Response
+          content:
+            application/json:
+              schema:
+                type: string
+                nullable: true
+                enum:
+                  - null
   /api/v1/rooms/{roomId}/credentials:
     post:
       requestBody:
@@ -5393,7 +5562,6 @@ paths:
                   purpose:
                     type: string
                     enum:
-                      - voice
                       - whep
                       - whip
                   url:
@@ -5404,16 +5572,6 @@ paths:
                     minLength: 1
                   path:
                     type: string
-                  identity:
-                    type: string
-                  memberId:
-                    type: string
-                    format: uuid
-                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
-                  accountId:
-                    type: string
-                    format: uuid
-                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
                   expiresAt:
                     type: string
                     format: date-time
@@ -5590,7 +5748,6 @@ paths:
                   purpose:
                     type: string
                     enum:
-                      - voice
                       - whep
                       - whip
                   url:
@@ -5601,16 +5758,6 @@ paths:
                     minLength: 1
                   path:
                     type: string
-                  identity:
-                    type: string
-                  memberId:
-                    type: string
-                    format: uuid
-                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
-                  accountId:
-                    type: string
-                    format: uuid
-                    pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
                   expiresAt:
                     type: string
                     format: date-time

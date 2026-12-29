@@ -1,14 +1,21 @@
 import type { VoiceMember } from "./types.js";
 
-// Membership is a room concern, not an RTC connection. Keep this ledger alive
-// across voice retries, device handoffs and changes of the online flag.
-export class RoomEntryCues {
-  private seat = "";
+// Track real channel arrivals across routes, retries and device handoffs.
+export class ChannelEntryCues {
+  private channel = "";
   private readonly seen = new Set<string>();
+  private readonly departed = new Map<string, number>();
   private readonly pending = new Map<string, number>();
 
+  reset() {
+    this.channel = "";
+    this.seen.clear();
+    this.departed.clear();
+    this.pending.clear();
+  }
+
   observe(
-    roomId: string,
+    channelId: string,
     self: string,
     members: readonly VoiceMember[],
     enabled: boolean,
@@ -16,12 +23,22 @@ export class RoomEntryCues {
   ) {
     const present = new Set(members.map((member) => member.id));
     if (!present.has(self)) return;
-    const seat = roomId + ":" + self;
-    const initial = this.seat !== seat;
+    const key = channelId + ":" + self;
+    const initial = this.channel !== key;
     if (initial) {
-      this.seat = seat;
+      this.channel = key;
+      this.departed.clear();
       this.seen.clear();
       this.pending.clear();
+    }
+    // A brief handoff or reconnect should not sound like a new arrival,
+    // but someone who left and returned later should be audible again.
+    for (const id of this.seen) {
+      if (!present.has(id) && !this.departed.has(id))
+        this.departed.set(id, now);
+      const left = this.departed.get(id);
+      if (left !== undefined && now - left >= 5000) this.seen.delete(id);
+      if (present.has(id) || !this.seen.has(id)) this.departed.delete(id);
     }
     for (const id of this.pending.keys()) {
       if (!enabled || !present.has(id)) this.pending.delete(id);

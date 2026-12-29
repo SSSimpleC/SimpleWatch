@@ -1,11 +1,12 @@
 import { v7 as uuidv7 } from "uuid";
 
-import type {
-  PlaybackProgress,
-  RoomCommandRequest,
-  RoomSnapshot,
-  TransportAnchor,
-  UpdateRoomRequest,
+import {
+  SCREENING_CAPACITY,
+  type PlaybackProgress,
+  type RoomCommandRequest,
+  type RoomSnapshot,
+  type TransportAnchor,
+  type UpdateRoomRequest,
 } from "@simplewatch/contracts";
 
 import type { AppDatabase } from "../database.js";
@@ -143,6 +144,8 @@ export class RoomService {
     const passwordHash = "fixed-account-auth";
     try {
       this.database.transaction(() => {
+        // Migration 001 requires max_members = 5. Keep that legacy sentinel
+        // for deployed SQLite files; admission is governed by SCREENING_CAPACITY.
         this.database
           .prepare(
             `INSERT INTO rooms(
@@ -217,12 +220,8 @@ export class RoomService {
     options: EntryOptions,
   ): AccountRoomEntry {
     const room = this.database
-      .prepare(
-        "SELECT id, max_members FROM rooms WHERE status = 'active' LIMIT 1",
-      )
-      .get() as
-      | { readonly id: string; readonly max_members: number }
-      | undefined;
+      .prepare("SELECT id FROM rooms WHERE status = 'active' LIMIT 1")
+      .get() as { readonly id: string } | undefined;
     // A delayed confirmation must not replace a lease in a different room.
     if (
       options.expectedRoomId !== undefined &&
@@ -355,7 +354,7 @@ export class RoomService {
          WHERE room_id = ? AND left_at IS NULL AND kicked_at IS NULL`,
       )
       .get(room.id) as { readonly count: number };
-    const available = Math.max(0, room.max_members - occupied.count);
+    const available = Math.max(0, SCREENING_CAPACITY - occupied.count);
     const priority = this.database
       .prepare(
         `SELECT account_id FROM room_wait_queue
@@ -505,7 +504,7 @@ export class RoomService {
       createdAt: new Date(room.created_at).toISOString(),
       memberCount: snapshot.members.length,
       onlineCount: snapshot.members.filter((member) => member.online).length,
-      maxMembers: 5 as const,
+      maxMembers: SCREENING_CAPACITY,
       host: host
         ? { id: host.id, nickname: host.nickname, online: host.online }
         : null,

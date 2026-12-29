@@ -17,9 +17,8 @@ export function hashToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
-export function createSessionCredential(): SessionCredential {
+export function createSessionCredential(csrfToken: string): SessionCredential {
   const token = createOpaqueToken();
-  const csrfToken = createOpaqueToken();
   return {
     token,
     tokenHash: hashToken(token),

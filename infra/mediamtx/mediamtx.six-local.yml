@@ -1,0 +1,29 @@
+# Loopback only. For the opt-in six-account Playwright gate, never deployment.
+logLevel: warn
+authMethod: http
+authHTTPAddress: http://127.0.0.1:13943/api/v1/internal/mediamtx/auth
+authHTTPExclude:
+  - action: api
+  - action: metrics
+  - action: pprof
+api: yes
+apiAddress: 127.0.0.1:19997
+metrics: true
+metricsAddress: 127.0.0.1:19998
+pprof: false
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+webrtc: true
+webrtcTrackGatherTimeout: 10s
+webrtcAddress: 127.0.0.1:28491
+webrtcAllowOrigins: ["https://127.0.0.1:18443"]
+webrtcLocalUDPAddress: ""
+webrtcLocalTCPAddress: 127.0.0.1:28492
+webrtcIPsFromInterfaces: false
+webrtcAdditionalHosts: ["127.0.0.1"]
+webrtcICEServers2: []
+paths:
+  all_others:
+    source: publisher

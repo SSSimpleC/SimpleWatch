@@ -145,13 +145,19 @@ export function ViewerReadiness({
   }, [hasSeats]);
   if (!seats.length) return null;
   const waiting = seats.filter((s) => s.tone !== "ready");
-  const ready = seats.length - waiting.length;
   const issue = waiting.find((s) => s.tone === "help") ?? waiting[0];
   const playing = snapshot.transport?.state === "playing";
   return (
     <details className="viewer-readiness" ref={report}>
       <summary
-        title={issue ? issue.name + " · " + issue.label : "查看各席播放状态"}
+        title={issue ? issue.name + " · " + issue.label : "查看观众播放状态"}
+        aria-label={
+          issue
+            ? `观众播放状态，${issue.name}，${issue.label}`
+            : playing
+              ? "全员播放中"
+              : "观众已就绪"
+        }
       >
         <Icon name="activity" size={18} />
         <span data-tone={issue?.tone ?? "ready"}>
@@ -168,9 +174,6 @@ export function ViewerReadiness({
           ) : (
             "观众已就绪"
           )}
-        </span>
-        <span>
-          {ready} / {seats.length}
         </span>
         <Icon name="chevron-down" size={17} />
       </summary>

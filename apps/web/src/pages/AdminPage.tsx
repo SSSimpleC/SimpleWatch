@@ -300,7 +300,7 @@ export function AdminPage() {
     await confirmHostAction(
       {
         title: "关闭放映室？",
-        message: "所有人都会离场，正在播放的节目和通话将立即停止。",
+        message: "放映和直播将停止，大家仍可继续语音通话。",
         confirm: "关闭放映室",
         danger: true,
       },
@@ -356,7 +356,7 @@ export function AdminPage() {
             setMemberId(null);
             queryClient.setQueryData(adminQueryKeys.activeRoom, null);
           }
-          setMessage("房间已强制关闭，所有成员凭据均已撤销");
+          setMessage("放映室已关闭，语音频道不受影响");
           await queryClient.invalidateQueries({
             queryKey: adminQueryKeys.activeRoom,
           });
@@ -816,10 +816,7 @@ export function AdminPage() {
                 </div>
               </div>
               {!activeRoom.isLoading && !activeRoom.error && (
-                <HouseSeats
-                  count={room?.memberCount ?? 0}
-                  maximum={room?.maxMembers ?? 5}
-                />
+                <HouseSeats count={room?.memberCount ?? 0} />
               )}
             </section>
 

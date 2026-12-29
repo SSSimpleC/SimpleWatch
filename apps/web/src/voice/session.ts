@@ -1,4 +1,5 @@
 import {
+  DisconnectReason,
   LocalAudioTrack,
   Room,
   RoomEvent,
@@ -8,7 +9,8 @@ import {
   type RemoteParticipant,
 } from "livekit-client";
 import { MicrophoneGainProcessor, VoiceAudioGraph } from "./audio-graph.js";
-import type { RoomEntryCues } from "./sound-cues.js";
+import { ApiError } from "../api.js";
+import type { ChannelEntryCues } from "./sound-cues.js";
 import {
   captureChannels,
   captureConstraints,
@@ -40,13 +42,14 @@ import {
 
 export interface VoiceSessionOptions {
   accountId: string;
-  roomId: string;
+  channelId: string;
   members: readonly VoiceMember[];
   settings: VoiceSettings;
   getCredentials: (signal: AbortSignal) => Promise<VoiceCredentials>;
-  entryCues?: RoomEntryCues;
+  entryCues?: ChannelEntryCues;
   cuesEnabled?: () => boolean;
   onState: (state: VoiceSessionState) => void;
+  onRemoved?: () => void;
   onSpeakers?: (memberIds: readonly string[]) => void;
   resolveMicrophoneGain?: (deviceId: string) => number;
 }
@@ -79,7 +82,7 @@ function sdkTrack(track: LocalAudioTrack): LocalTrack {
   return track as unknown as LocalTrack;
 }
 
-/** One owner of all room voice resources. It never accesses the program video element. */
+/** One owner of the account's voice resources. It never accesses the program video element. */
 export class VoiceSession {
   private settings: VoiceSettings;
   private members: readonly VoiceMember[];
@@ -259,18 +262,23 @@ export class VoiceSession {
         return;
       }
       this.patch({ connection: "connected", error: null });
-      this.flushEntryCues();
+      this.observeChannel();
       this.startSampling();
       this.refreshParticipants();
       // It may be allowed already. Failure means a gesture is needed, not an RTC failure.
       void this.enableAudio();
-    } catch {
+    } catch (error) {
       if (generation !== this.generation || this.disposed) return;
       await this.leaveTransport();
       this.tabs.release();
       this.patch({
         connection: "error",
-        error: "语音连接失败，请重试；不会影响影片，也没有开启麦克风",
+        error:
+          error instanceof ApiError && error.status === 429
+            ? "连接过于频繁，请稍后重试"
+            : error instanceof ApiError && error.status === 503
+              ? "语音服务暂时不可用，稍后可重连"
+              : "语音连接失败，请重试；不会影响影片，也没有开启麦克风",
       });
     } finally {
       if (this.credentialsAbort === abort) this.credentialsAbort = null;
@@ -328,6 +336,25 @@ export class VoiceSession {
     this.flushEntryCues();
     this.applyRemoteVolumes();
     this.refreshParticipants();
+  }
+
+  // The grant lists all eligible accounts. Only announce actual SFU presence,
+  // not the offline roster, route transitions, or switching programmes.
+  private observeChannel(): void {
+    if (!this.room || this.state.connection !== "connected") return;
+    const { entryCues, accountId, channelId } = this.options;
+    const online = new Set([accountId]);
+    for (const remote of this.room.remoteParticipants.values()) {
+      const member = memberForIdentity(remote.identity, this.members);
+      if (member) online.add(member.id);
+    }
+    entryCues?.observe(
+      channelId,
+      accountId,
+      this.members.filter((m) => online.has(m.id)),
+      this.options.cuesEnabled?.() !== false && this.settings.masterVolume > 0,
+    );
+    this.flushEntryCues();
   }
 
   private flushEntryCues(): void {
@@ -969,7 +996,11 @@ export class VoiceSession {
     const refresh = () => {
       if (current()) this.refreshParticipants();
     };
-    room.on(RoomEvent.ParticipantConnected, refresh);
+    room.on(RoomEvent.ParticipantConnected, () => {
+      if (!current()) return;
+      this.observeChannel();
+      this.refreshParticipants();
+    });
     room.on(RoomEvent.ConnectionQualityChanged, refresh);
     room.on(RoomEvent.TrackPublished, refresh);
     room.on(RoomEvent.TrackUnpublished, refresh);
@@ -979,6 +1010,7 @@ export class VoiceSession {
     room.on(RoomEvent.TrackUnmuted, refresh);
     room.on(RoomEvent.ParticipantDisconnected, (participant) => {
       if (!current()) return;
+      this.observeChannel();
       for (const [id, remote] of this.remotes) {
         if (remote.identity === participant.identity) {
           this.graph?.removeTrack(id);
@@ -1012,14 +1044,22 @@ export class VoiceSession {
       const verify = capture && !capture.republishing;
       if (verify) capture.republishing = true;
       this.patch({ connection: "connected" });
-      this.flushEntryCues();
+      this.observeChannel();
       this.refreshParticipants();
       if (verify) void this.checkMicrophonePublication(capture);
       this.applyRemoteVolumes();
       void this.enableAudio();
     });
-    room.on(RoomEvent.Disconnected, () => {
+    room.on(RoomEvent.Disconnected, (reason) => {
       if (!current()) return;
+      if (
+        reason !== undefined &&
+        (reason === DisconnectReason.PARTICIPANT_REMOVED ||
+          reason === DisconnectReason.DUPLICATE_IDENTITY)
+      ) {
+        this.options.onRemoved?.();
+        if (this.disposed) return;
+      }
       // Explicit retry only. An old tab/device must not automatically fight a takeover.
       void this.leaveTransport().then(() => {
         this.tabs.release();

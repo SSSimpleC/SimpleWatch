@@ -1,0 +1,636 @@
+/* The measured box includes the safe area and the breathing space above
+   the controls. Only the glass itself intercepts clicks. */
+html:has(.channel-dock) {
+  scroll-padding-bottom: var(--channel-dock-height, 92px);
+}
+#root:has(> .channel-dock)
+  > :is(.entry, .studio, .sound-space, .join-room-shell) {
+  padding-bottom: calc(var(--channel-dock-height, 92px) + 18px);
+}
+#root:has(> .channel-dock) .studio-toast {
+  bottom: calc(var(--channel-dock-height, 92px) + 10px);
+}
+body:has(.channel-members[open]) {
+  overflow: hidden;
+}
+@media (orientation: landscape) and (max-height: 580px) {
+  #root:has(> .channel-dock) .entry .entry-dock {
+    bottom: auto;
+    top: max(10px, env(safe-area-inset-top));
+    right: calc(var(--entry-x) + 94px);
+  }
+  #root:has(> .channel-dock) .entry-stage {
+    padding-block: 8px;
+  }
+  #root:has(> .channel-dock) .entry-lobby {
+    gap: 7px;
+  }
+  #root:has(> .channel-dock) .entry-lobby-actions {
+    margin-top: 0;
+  }
+  #root:has(> .channel-dock) .studio-screen {
+    min-height: 190px;
+    padding-block: 18px;
+  }
+  #root:has(> .channel-dock) .studio-room-actions {
+    margin-top: 14px;
+  }
+}
+@media (max-width: 435px) and (max-height: 700px) and (orientation: portrait) {
+  #root:has(> .channel-dock) .entry {
+    grid-template-rows: auto minmax(74px, 1fr) auto auto;
+  }
+  #root:has(> .channel-dock) .entry-lobby {
+    gap: 12px;
+  }
+}
+@media (max-height: 610px) and (orientation: portrait) {
+  #root:has(> .channel-dock) .entry {
+    grid-template-rows: auto minmax(40px, 1fr) auto auto;
+    padding-top: max(10px, env(safe-area-inset-top));
+  }
+  #root:has(> .channel-dock) .entry-stage {
+    padding-bottom: 10px;
+  }
+  #root:has(> .channel-dock) .entry-lobby-actions {
+    margin-top: 0;
+  }
+  #root:has(> .channel-dock .voice-panel__ptt) .entry {
+    grid-template-rows: auto 0 auto auto;
+  }
+  #root:has(> .channel-dock .voice-panel__ptt) .entry .cinema-light {
+    visibility: hidden;
+  }
+}
+@media (max-width: 780px) {
+  /* Move the admin navigation to the mast: only one bottom surface. */
+  #root:has(> .channel-dock) .studio-mast {
+    flex-wrap: wrap;
+    row-gap: 12px;
+  }
+  #root:has(> .channel-dock) .studio-mast .studio-tabs {
+    order: 3;
+    flex-basis: 100%;
+    width: 100%;
+    max-width: none;
+    position: relative;
+    inset: auto;
+    transform: none;
+    border-radius: 23px;
+  }
+  #root:has(> .channel-dock) .studio-tabs a {
+    min-height: 49px;
+    font-size: 13px;
+  }
+}
+.room-shell .voice-panel .channel-peers {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.room-shell .voice-panel .channel-peers[data-connected="true"] {
+  color: var(--accent);
+  background: #83e6cf0f;
+  border-color: #83e6cf30;
+}
+.room-shell .voice-panel.channel-rejoin {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.room-shell .voice-panel.channel-rejoin .channel-peers {
+  color: var(--accent);
+  background-color: var(--panel);
+  box-shadow: var(--glass-shadow);
+}
+@media (orientation: landscape) and (min-width: 530px) and (max-width: 960px) and (max-height: 610px) {
+  .room-shell[data-immersive="false"] .dock-main .channel-peers {
+    padding: 0;
+    gap: 3px;
+    min-width: 44px;
+    min-height: 40px;
+  }
+}
+@media (max-width: 398px) {
+  .room-shell[data-immersive="false"] .dock-main .dock-person .voice-avatar {
+    display: none;
+  }
+}
+.channel-dock {
+  --room-edge: max(16px, env(safe-area-inset-right));
+  --room-quiet: var(--muted);
+  --room-warn: var(--warning);
+  --room-shift: var(--ease);
+  --room-frost: var(--panel);
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 18;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  padding: 10px max(8px, env(safe-area-inset-right))
+    calc(max(14px, env(safe-area-inset-bottom)) + var(--channel-dock-lift, 0px))
+    max(8px, env(safe-area-inset-left));
+}
+.channel-console {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto auto auto;
+  align-items: center;
+  border-radius: 30px;
+  padding: 7px;
+  min-width: 0;
+  max-width: min(100%, 770px);
+}
+.channel-console .voice-panel,
+.channel-console .voice-panel__desktop {
+  display: contents;
+}
+.channel-roster,
+.channel-console .dock-main,
+.channel-console .voice-panel__desktop > .voice-panel__ptt,
+.channel-console > .channel-membership {
+  grid-row: 2;
+}
+.channel-roster,
+.channel-portraits {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.channel-roster {
+  grid-column: 1;
+  margin-right: 8px;
+  padding-right: 6px;
+  border-right: 1px solid var(--line);
+}
+.channel-peers {
+  flex: none;
+  padding: 0 10px;
+  min-height: 40px;
+  gap: 5px;
+  font-size: 14px;
+  border-radius: 22px;
+  color: var(--muted);
+}
+.channel-peers[data-connected="true"] {
+  color: var(--accent);
+}
+.channel-peers b {
+  font: 600 14px/1 var(--mono);
+}
+.channel-roster .channel-peers,
+.channel-avatar,
+.channel-console .dock-person {
+  border: 0;
+  background: transparent;
+  min-height: 44px;
+}
+.channel-peers .channel-caption {
+  color: var(--paper);
+  margin-inline: 2px;
+}
+.channel-portraits {
+  flex-wrap: wrap;
+  justify-content: space-evenly;
+  flex: 1;
+}
+.channel-avatar {
+  flex: 1 1 38px;
+  min-width: 38px;
+  max-width: 46px;
+  width: 46px;
+  padding: 0;
+  border-radius: 50%;
+  outline-offset: -2px;
+}
+.channel-portrait {
+  position: relative;
+  display: inline-flex;
+}
+.channel-mic,
+.channel-muted {
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--panel);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--muted);
+}
+.channel-mic[data-on="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.channel-muted {
+  right: auto;
+  left: -6px;
+  color: var(--danger);
+}
+.channel-membership {
+  color: var(--accent);
+  border-radius: 22px;
+}
+.channel-membership[data-joined="true"] {
+  color: var(--danger);
+}
+.channel-console > .channel-membership {
+  grid-column: 4;
+}
+.channel-console > .channel-membership[data-joined="true"] span {
+  display: none;
+}
+.channel-console .dock-main {
+  grid-column: 2;
+  gap: 4px;
+}
+.channel-console .dock-person {
+  padding: 4px 6px;
+  text-align: left;
+  gap: 10px;
+}
+.channel-console .dock-person-text {
+  max-width: 9em;
+}
+.channel-console .dock-person-text strong {
+  font-family: var(--display);
+}
+.channel-console :is(.dock-orb, .dock-more),
+.channel-console > .channel-membership[data-joined="true"],
+.channel-members :is(header, .channel-member-row) button {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+.channel-console .dock-more,
+.channel-members header button {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+}
+.channel-console .dock-orb {
+  color: var(--accent);
+}
+.channel-console .dock-orb[data-mic="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.channel-console > .channel-membership[data-joined="true"],
+.channel-console .dock-orb[data-off="true"] {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+.channel-console .dock-orb[data-mic][data-issue] {
+  background: var(--panel);
+  color: var(--warning);
+  border-color: currentColor;
+}
+.channel-console .dock-gain {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 44px;
+  height: clamp(65px, 18dvh, 160px);
+  cursor: ns-resize;
+}
+.channel-console .dock-reset {
+  padding: 0 6px;
+  min-height: 36px;
+  font-size: 14px;
+}
+.channel-console .voice-panel__desktop > .voice-panel__ptt {
+  grid-column: 3;
+  margin: 0 8px 0 0;
+}
+.channel-console .voice-panel__desktop > .voice-panel__ptt span {
+  display: none;
+}
+.channel-console .voice-panel__ptt[aria-pressed="true"] {
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+.channel-console .dock-messages:not(:empty) {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  margin-bottom: 6px;
+  max-height: min(24dvh, 160px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.channel-console .voice-input-row button {
+  margin-left: auto;
+  padding: 6px 10px;
+  flex: none;
+}
+
+/* Both the in-room button and the global dock open this same mixer. */
+.channel-members {
+  --mix-tint: var(--accent);
+  --mix-control: var(--line);
+  --mix-ease: var(--ease);
+  width: min(390px, 100%);
+  max-width: calc(
+    100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)
+  );
+  max-height: calc(
+    100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+  );
+  padding: 0;
+  background: var(--panel);
+  color: var(--paper);
+  border-radius: 26px;
+  border: 1px solid var(--line);
+  box-shadow: var(--glass-edge), var(--glass-shadow);
+  overflow: hidden;
+}
+.channel-members::backdrop {
+  background: rgb(4 12 23 / 55%);
+}
+.channel-members[open] {
+  display: flex;
+  flex-direction: column;
+}
+.channel-members header,
+.channel-member-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.channel-members header {
+  padding: 6px 8px 6px 18px;
+  border-bottom: 1px solid var(--line);
+  color: var(--accent);
+}
+.channel-members header h2 {
+  margin-right: auto;
+  color: var(--paper);
+  font-size: 18px;
+}
+.channel-members footer {
+  border-top: 1px solid var(--line);
+  padding: 10px;
+}
+.channel-members footer button {
+  width: 100%;
+}
+.channel-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 18px;
+}
+.channel-list > p {
+  margin: 10px 0;
+  color: var(--muted);
+}
+.channel-member {
+  padding: 10px 0;
+}
+.channel-member + .channel-member {
+  border-top: 1px solid var(--line);
+}
+.channel-member-row > div {
+  margin: 0 auto 0 6px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.channel-member-row strong {
+  display: block;
+  font-size: 16px;
+  color: var(--paper);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.channel-member-row button[aria-pressed="true"] {
+  color: var(--danger);
+}
+@media (hover: hover) {
+  .channel-roster :is(.channel-avatar, .channel-peers):hover,
+  .channel-console :is(.dock-more, .dock-person):hover {
+    background: var(--line);
+  }
+}
+@media (max-width: 720px), (max-height: 460px) {
+  .channel-roster .channel-peers .channel-caption {
+    display: none;
+  }
+  .channel-console .dock-person-text {
+    max-width: 6em;
+  }
+  .channel-console .voice-panel__desktop > .voice-panel__ptt {
+    padding-inline: 10px;
+    font-size: 14px;
+  }
+}
+@media (max-width: 600px) {
+  .channel-console:has(.channel-roster) {
+    width: min(100%, 420px);
+  }
+  .channel-console .dock-main {
+    grid-column: 2 / 4;
+  }
+  .channel-console .dock-person {
+    flex: 1;
+    justify-content: flex-start;
+    min-width: 48px;
+  }
+  .channel-console .voice-panel__desktop > .voice-panel__ptt {
+    grid-row: 4;
+    grid-column: 1 / -1;
+    margin: 6px 0 0;
+  }
+  .channel-roster:has(.channel-portraits) {
+    grid-row: 1;
+    grid-column: 1 / -1;
+    border: 0;
+    padding: 0;
+    margin: 0 0 6px;
+  }
+  .channel-roster:has(.channel-portraits) .channel-peers .channel-caption {
+    display: inline;
+  }
+  .channel-roster:has(.channel-portraits) ~ .voice-panel .dock-main {
+    grid-column: 1 / 4;
+  }
+  .channel-console .dock-messages:not(:empty) {
+    grid-row: 3;
+    margin: 6px 0 0;
+  }
+  .channel-console .dock-main {
+    gap: 2px;
+  }
+  .channel-roster {
+    margin-right: 3px;
+    padding-right: 2px;
+  }
+  .channel-roster .channel-peers {
+    padding: 0 5px;
+  }
+}
+@media (max-width: 375px), (max-height: 460px) {
+  .channel-console .dock-person-text {
+    display: none;
+  }
+  .channel-console .fader-bubble {
+    max-height: 55dvh;
+    overflow: auto;
+  }
+}
+@media (max-width: 376px) {
+  .channel-roster:has(.channel-portraits) .channel-peers .channel-caption {
+    display: none;
+  }
+  .channel-roster:has(.channel-portraits) .channel-avatar {
+    width: 44px;
+  }
+  .room-shell .voice-panel .channel-peers {
+    padding-inline: 5px;
+  }
+}
+@media (max-width: 320px) {
+  .channel-console[data-joined="true"]
+    .channel-roster:not(:has(.channel-portraits)) {
+    display: none;
+  }
+  .channel-console .dock-main {
+    grid-column: 1 / 4;
+  }
+}
+.room-shell .channel-rejoin-label {
+  font-size: 14px;
+  white-space: nowrap;
+}
+.channel-rejoin .channel-rejoin-label + b,
+.room-shell[data-immersive="true"] .channel-rejoin-label {
+  display: none;
+}
+.room-shell .company-strip .channel-rejoin .channel-peers {
+  flex-direction: column;
+  padding: 10px 8px;
+}
+.channel-console[data-joined="false"] .channel-membership {
+  grid-column: 2/-1;
+}
+@media (max-width: 600px) {
+  .channel-console[data-joined="false"]:has(.channel-portraits)
+    .channel-membership {
+    grid-column: 1/-1;
+  }
+}
+@media (min-width: 601px) and (max-width: 805px) {
+  .channel-console:has(.channel-avatar:nth-child(4)) .dock-person-text {
+    display: none;
+  }
+  .channel-console:has(.channel-avatar:nth-child(4))
+    .channel-peers
+    .channel-caption {
+    display: none;
+  }
+  .channel-console .voice-panel__desktop > .voice-panel__ptt span {
+    display: none;
+  }
+  .channel-console .channel-avatar {
+    width: 44px;
+  }
+  .channel-console:has(.voice-panel__ptt) .channel-roster {
+    padding-right: 3px;
+    margin-right: 3px;
+  }
+  .channel-console:has(.voice-panel__ptt) .channel-peers {
+    padding-inline: 3px;
+  }
+  .channel-console:has(.voice-panel__ptt)
+    .voice-panel__desktop
+    > .voice-panel__ptt {
+    padding-inline: 6px;
+    margin-right: 4px;
+  }
+}
+@media (max-width: 398px) {
+  .channel-console
+    .channel-roster:has(.channel-avatar:nth-child(5))
+    .channel-peers
+    .channel-caption {
+    display: none;
+  }
+}
+/* Short horizontal phones: reserve the second half of the poster for
+   the action instead of placing it underneath the persistent voice bar. */
+@media (orientation: landscape) and (min-width: 530px) and (max-height: 450px) {
+  #root:has(> .channel-dock) .studio-mast {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    margin-bottom: 10px;
+    gap: 10px;
+  }
+  #root:has(> .channel-dock) .studio-mast .studio-tabs {
+    order: 0;
+  }
+  #root:has(> .channel-dock) .studio-home .sw-brand__name,
+  #root:has(> .channel-dock)
+    .studio-account
+    :is(.studio-avatar, .studio-username),
+  #root:has(> .channel-dock) .studio-screen .studio-seats {
+    display: none;
+  }
+  #root:has(> .channel-dock) .studio-screen {
+    min-height: 106px;
+    padding: 14px 18px;
+    align-items: center;
+  }
+  #root:has(> .channel-dock) .studio-screen-copy {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px 14px;
+    width: 100%;
+    max-width: none;
+  }
+  #root:has(> .channel-dock) .studio-room-title {
+    font-size: 26px;
+    margin: 0;
+    -webkit-line-clamp: 1;
+  }
+  #root:has(> .channel-dock) .studio-room-summary {
+    margin-top: 0;
+    gap: 6px;
+  }
+  #root:has(> .channel-dock) .studio-room-actions {
+    grid-area: 1/2/5/3;
+    display: grid;
+    gap: 5px;
+    margin: 0;
+  }
+  #root:has(> .channel-dock) .studio-room-actions button {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
+@media (orientation: landscape) and (min-width: 530px) and (max-width: 600px) and (max-height: 450px) {
+  .channel-console:has(.channel-portraits)
+    .voice-panel__desktop
+    > .voice-panel__ptt {
+    grid-row: 2;
+    grid-column: 3;
+    margin: 0 4px;
+  }
+  .channel-console:has(.channel-portraits):has(.voice-panel__ptt)
+    .voice-panel
+    .dock-main {
+    grid-column: 1 / 3;
+  }
+}

@@ -25,27 +25,13 @@ export function FilmSpine({ identity }: { identity: string }) {
   );
 }
 
-export function HouseSeats({
-  count,
-  maximum,
-}: {
-  count: number;
-  maximum: number;
-}) {
+export function HouseSeats({ count }: { count: number }) {
+  if (!count) return null;
   return (
-    <div
-      className="studio-seats"
-      role="img"
-      aria-label={`已入座 ${count} 人，共 ${maximum} 席`}
-    >
+    <div className="studio-seats" role="img" aria-label={`已入座 ${count} 人`}>
       <div className="studio-seat-row" aria-hidden="true">
-        {Array.from({ length: maximum }, (_, index) => (
-          <svg
-            viewBox="0 0 32 32"
-            fill="none"
-            key={index}
-            className={index < count ? "occupied" : ""}
-          >
+        {Array.from({ length: count }, (_, index) => (
+          <svg viewBox="0 0 32 32" fill="none" key={index} className="occupied">
             <path d="M6 18V8.2C6 5 8 3.5 11 3.5H21C24 3.5 26 5 26 8.2V18" />
             <path d="M10 19.5V16a3.4 3.4 0 0 0-6.8 0v6c0 2.7 1.7 4.4 4.6 4.4H24c2.9 0 4.8-1.7 4.8-4.4v-6a3.4 3.4 0 0 0-6.8 0v3.5c-3.7-.9-8.3-.9-12 0Z" />
             <path d="M7.5 27v2m17-2v2" />
@@ -53,7 +39,7 @@ export function HouseSeats({
         ))}
       </div>
       <span aria-hidden="true">
-        <b>{count}</b> / {maximum} 席
+        <b>{count}</b> 人入座
       </span>
     </div>
   );

@@ -3,9 +3,10 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { join, resolve } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildApp, type BuiltApp } from "../../apps/api/src/app.js";
+import * as security from "../../apps/api/src/security.js";
 import {
   LoginAdmission,
   clientAddress,
@@ -201,6 +202,121 @@ describe("OWASP security regression", () => {
     expect(
       built.authService.authenticate(resumed.sessionToken).account_id,
     ).toBe(login.account.id);
+  });
+
+  it.each(["login", "resume", "bootstrap"] as const)(
+    "accepts a rotated %s CSRF only for logout within the original login",
+    async (stage) => {
+      const first = await login("Host", hostPassword);
+      const resume = () =>
+        built.app.inject({
+          method: "GET",
+          url: "/api/v1/auth/session",
+          headers: { cookie: first.cookie },
+        });
+      const resumed = await resume();
+      expect(resumed.statusCode).toBe(200);
+      const resumedCsrf = resumed.json<{ csrfToken: string }>().csrfToken;
+      const room = await built.app.inject({
+        method: "POST",
+        url: "/api/v1/rooms",
+        headers: { origin, cookie: first.cookie, "x-csrf-token": resumedCsrf },
+        payload: {},
+      });
+      expect(room.statusCode).toBe(201);
+      const roomId = room.json<{ room: { id: string } }>().room.id;
+      const bootstrap = await built.app.inject({
+        method: "GET",
+        url: `/api/v1/rooms/${roomId}/bootstrap`,
+        headers: { cookie: first.cookie },
+      });
+      expect(bootstrap.statusCode).toBe(200);
+      const csrf = {
+        login: first.csrfToken,
+        resume: resumedCsrf,
+        bootstrap: bootstrap.json<{ csrfToken: string }>().csrfToken,
+      }[stage];
+      currentNow += 24 * 60 * 60 * 1000 + 1;
+      const rotated = await resume();
+      expect(rotated.statusCode).toBe(200);
+      const cookie = readCookie(rotated, "__Host-sw_session");
+      const session = built.authService.authenticate(cookie.split("=")[1]);
+      expect(() => built.authService.requireCsrf(session, csrf)).toThrow();
+      const logout = (cookie: string, token = csrf, source = origin) =>
+        built.app.inject({
+          method: "POST",
+          url: "/api/v1/auth/logout",
+          headers: { origin: source, cookie, "x-csrf-token": token },
+          payload: {},
+        });
+      const second = await login("Host", hostPassword);
+      expect((await logout(second.cookie)).statusCode).toBe(401);
+      expect(
+        (await logout(cookie, csrf, "https://other.example.test")).statusCode,
+      ).toBe(403);
+      const changed = csrf.slice(0, -1) + (csrf.endsWith("x") ? "y" : "x");
+      expect((await logout(cookie, changed)).statusCode).toBe(401);
+      expect(
+        (await logout(cookie, built.authService.voiceCsrf(session))).statusCode,
+      ).toBe(401);
+      expect((await logout(cookie)).statusCode).toBe(204);
+      expect(() =>
+        built.authService.authenticate(cookie.split("=")[1]),
+      ).toThrow();
+      expect((await logout(second.cookie, second.csrfToken)).statusCode).toBe(
+        204,
+      );
+    },
+  );
+
+  it("expires the logout-only cookie alias after one minute", async () => {
+    const first = await login("Simple", viewerPassword);
+    currentNow += 24 * 60 * 60 * 1000;
+    const rotated = built.authService.resume(first.cookie.split("=")[1]);
+    currentNow += 60_000;
+    const response = await built.app.inject({
+      method: "POST",
+      url: "/api/v1/auth/logout",
+      headers: {
+        origin,
+        cookie: first.cookie,
+        "x-csrf-token": first.csrfToken,
+      },
+      payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.headers["set-cookie"]).toBeUndefined();
+    expect(built.authService.authenticate(rotated.sessionToken).username).toBe(
+      "Simple",
+    );
+  });
+
+  it("rejects a verified password replaced before the login transaction", async () => {
+    const nextPassword = "replacement-security-password-24-chars";
+    const verify = security.verifyPassword;
+    const pending = vi
+      .spyOn(security, "verifyPassword")
+      .mockImplementationOnce(async (hash, password) => {
+        const valid = await verify(hash, password);
+        expect(valid).toBe(true);
+        await built.authService.manageAccount({
+          username: "Simple",
+          password: nextPassword,
+        });
+        return valid;
+      });
+    try {
+      await expect(
+        built.authService.login("Simple", viewerPassword, "127.0.0.8"),
+      ).rejects.toMatchObject({ statusCode: 401, message: "用户名或密码错误" });
+      expect(pending).toHaveBeenCalledOnce();
+    } finally {
+      pending.mockRestore();
+    }
+    expect(
+      built.database.prepare("SELECT 1 FROM account_sessions").get(),
+    ).toBeUndefined();
+    await expect(login("Simple", nextPassword)).resolves.toBeDefined();
   });
 
   it("rotates one account password and revokes every existing device", async () => {

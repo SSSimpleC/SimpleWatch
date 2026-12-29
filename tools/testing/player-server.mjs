@@ -16,6 +16,10 @@ const repository = resolve(import.meta.dirname, "../..");
 const origin = "https://127.0.0.1:18443";
 const apiPort = 13943;
 const voiceGate = process.env.SIMPLEWATCH_VOICE_GATE === "1";
+// Opt-in local loopback MediaMTX lab. A normal VOD or voice run does
+// not open a publisher route or depend on a running media server.
+const relayGate = voiceGate && process.env.SIMPLEWATCH_RELAY_GATE === "1";
+const relayControlUrl = "http://127.0.0.1:19997";
 const voiceKey = "local-voice-gate-key";
 const voiceSecret = "local-voice-gate-secret-not-production-32-bytes";
 const caddy =
@@ -55,12 +59,14 @@ const app = await buildApp({
   subtitleRoot: join(runRoot, "subtitles"),
   trashRoot: join(runRoot, "trash"),
   internalHookToken: internalToken,
+  ...(relayGate && { mediamtxControlUrl: relayControlUrl }),
   contentSigningSecret: "local-player-gate-signing-secret-not-production",
   authFailureDelay: () => Promise.resolve(),
   ...(voiceGate
     ? {
         livekitApiKey: voiceKey,
         livekitApiSecret: voiceSecret,
+        livekitInternalUrl: "http://127.0.0.1:17880",
         livekitUrl: `${origin.replace("https:", "wss:")}/rtc`,
       }
     : {}),
@@ -77,7 +83,7 @@ await app.authService.provisionAccounts([
     password: "player-viewer-test-password-24-characters",
   },
   ...(voiceGate
-    ? ["FJ233", "Conflict", "Fpliy"].map((username) => ({
+    ? ["FJ233", "Conflict", "Fpliy", "Lorrence"].map((username) => ({
         username,
         role: "viewer",
         password: "player-viewer-test-password-24-characters",
@@ -140,6 +146,15 @@ ${origin} {
     Cache-Control no-store
   }
   route {
+    ${
+      relayGate
+        ? `handle_path /program/* {
+       reverse_proxy 127.0.0.1:28491 {
+         header_down Location ^/ /program/
+       }
+    }`
+        : ""
+    }
     ${voiceGate ? "handle_path /rtc* {\n      reverse_proxy 127.0.0.1:17880\n    }" : ""}
     ${
       voiceGate
@@ -150,7 +165,7 @@ ${origin} {
     }`
         : `@no_sfu {
       method POST
-      path /api/v1/rooms/*/credentials
+      path /api/v1/voice/credentials /api/v1/rooms/*/credentials
     }
     respond @no_sfu "{\\"error\\":{\\"code\\":\\"VOICE_UNAVAILABLE\\",\\"message\\":\\"No SFU in isolated VOD gate\\"}}" 503`
     }
@@ -257,6 +272,8 @@ room:
   auto_create: true
   empty_timeout: 30
   departure_timeout: 5
+  # Deliberately use the legacy five-person default. The API must create
+  # its account channel with a six-person override on existing installations.
   max_participants: 5
   enabled_codecs:
     - mime: audio/opus
@@ -298,7 +315,7 @@ logging:
       busy = true;
       void (async () => {
         if (Date.now() >= nextReconciliation) {
-          nextReconciliation = Date.now() + 15_000;
+          nextReconciliation = Date.now() + 5000;
           await reconcileRtcParticipants(
             livekit,
             async (roomId, identities) => {
@@ -320,7 +337,7 @@ logging:
           try {
             await processOutboxItem(item, {
               livekit,
-              mediamtxControlUrl: "http://127.0.0.1:19997",
+              mediamtxControlUrl: relayControlUrl,
             });
             app.outboxService.complete(item.id, item.leaseToken);
           } catch (error) {

@@ -2,6 +2,8 @@
 
 SimpleWatch 是面向小范围熟人房间的自托管同步观影系统，支持受保护的 MP4 点播、家庭完整片库按需传输、Host 节目单、WebVTT 字幕、浏览器节目标签页或 OBS WHIP 直播、多人麦克风语音、主持控制和独立音量调节。
 
+六个固定账户（Host + 五位朋友）可同时观看。登录即加入全局语音，切换页面或关闭放映室都不结束通话；可单独退出、静音或调节每人的音量。详见[账户与通话规则](docs/fixed-accounts.md)。
+
 ## 技术栈
 
 - Node.js 24、pnpm 10、TypeScript
@@ -30,8 +32,12 @@ tools/environment/run-dev pnpm verify
 `verify` 包含本地真实 LiveKit 语音门禁，但不替代 Apple 真机、生产容量测试与发布授权。准备好本地浏览器、播放器样本与当前 Web 构建后，可按需单跑：
 
 ```bash
-# 五席模拟麦克风 + 点播，持续 30 分钟
-VOICE_SOAK_SECONDS=1800 tools/environment/run-dev node tools/testing/voice-run.mjs --grep 'optional sustained five-seat'
+# 六席模拟麦克风 + 点播，持续 30 分钟
+VOICE_SOAK_SECONDS=1800 tools/environment/run-dev node tools/testing/voice-run.mjs --grep 'optional sustained six-seat'
+
+# 可选：在另一个终端先启动 mediamtx infra/mediamtx/mediamtx.six-local.yml
+# 模拟 OBS 独立推流，一人发、五人看，六人通话跨关房不断开；只用本机回环
+SIMPLEWATCH_RELAY_GATE=1 tools/environment/run-dev node tools/testing/voice-run.mjs six-live.spec.ts
 
 # 原声单声道测试源传输、发言自动压低与关麦恢复
 tools/environment/run-dev node tools/testing/voice-run.mjs --grep 'generated mono transport|LiveKit active speaker ducks'
@@ -65,7 +71,7 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 - [Host 选片与直播切换、OBS 配置包和参数核对](docs/gates/OBS-CONSOLE-20261227.md)
 - [后台通话、下次进房开麦、网页共享与 OBS 防回声](docs/gates/VOICE-RELAY-20261227.md)
 - [新版放映室、OBS 参数、直播实测与回滚](docs/gates/PRISM-LIVE-20261227.md)
-- [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（历史候选版；当前测试见[新版节目与语音联动](docs/gates/PRISM-LIVE-20261227.md#节目与语音联动)）
+- [语音频道改造与验收](docs/gates/VOICE-CHANNEL-20261026.md)（历史候选版；最新见[全局语音与六席验收](docs/gates/ACCOUNT-VOICE-20261229.md)）
 
 ## 安全说明
 
@@ -73,11 +79,13 @@ tools/environment/run-dev node tools/testing/live-calibration.mjs
 
 ## 当前状态
 
+登录即加入全局通话，Host 与五位朋友均可同步观影。使用方法见[一起看](docs/ROOM-QUICKSTART.md)，验证范围与上线回滚条件见[全局语音与六席验收](docs/gates/ACCOUNT-VOICE-20261229.md)。
+
+## 之前的里程碑
+
 2026-12-28 04:48（北京时间）发布 `5c82c61`，播放器版本 `b8b157184281`。支持系统画中画、按集号选片和断点续播、贴底语音控制、进房与本机开关麦提示音、分档本地降噪。打开选片只浏览；切离直播或关闭房间会撤销本场发布并清理推流。OBS 仍需在本机停止，避免其自动重连。
 
 只更新 App / Worker。已核对公网三种浏览器的入口版本、资源与鉴权，保留成对回滚。同步、推流、降噪和关房清场数据来自隔离环境，不代替实际 OBS、真机或多地公网的实测。见[验收记录](docs/gates/SALON-ROOM-20261228.md)。
-
-## 之前的里程碑
 
 2026-12-27 15:54（北京时间）上线 [Host 节目切换与 OBS 推流助手](docs/gates/OBS-CONSOLE-20261227.md)，播放器版本 `be34bdf58f49`。Host 顶部固定「选片｜直播」，浏览片库不打断当前节目。进入直播后可按硬件和档位下载无密钥的 OBS 配置包，逐步设置或在本机核对差异。独立 OBS 推流仍需在 OBS 中停止。
 

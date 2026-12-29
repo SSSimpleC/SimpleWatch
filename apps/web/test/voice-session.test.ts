@@ -24,6 +24,7 @@ vi.mock("livekit-client", async () => {
   const fake = await import("./voice-fakes.js");
   return {
     Room: fake.FakeRoom,
+    DisconnectReason: { PARTICIPANT_REMOVED: 4, DUPLICATE_IDENTITY: 2 },
     LocalAudioTrack: fake.FakeLocalAudioTrack,
     RoomEvent: fake.fakeRoomEvents,
     Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } },
@@ -48,7 +49,7 @@ function createSession(
 ): VoiceSession {
   const session = new VoiceSession({
     accountId: "me",
-    roomId: "room-one",
+    channelId: "account-voice",
     members: [
       { id: memberId, accountId: "me", nickname: "Me" },
       { id: otherId, accountId: "friend", nickname: "Friend" },

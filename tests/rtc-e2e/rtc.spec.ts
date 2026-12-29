@@ -6,13 +6,13 @@ const livekitUrl = "ws://127.0.0.1:17880";
 const apiKey = "predeploy-api-key";
 const apiSecret = "predeploy-livekit-secret-at-least-32-bytes";
 
-test("five Chrome clients publish microphone-only tracks and see the room", async ({
+test("six Chrome clients publish microphone-only tracks and see the room", async ({
   browser,
 }) => {
   const contexts: BrowserContext[] = [];
   const pages: Page[] = [];
   try {
-    for (let index = 0; index < 5; index += 1) {
+    for (let index = 0; index < 6; index += 1) {
       const identity = `smoke-${index + 1}`;
       const accessToken = new AccessToken(apiKey, apiSecret, {
         identity,

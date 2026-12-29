@@ -222,7 +222,7 @@ test("public server supports upload, room admission and two-party voice", async 
       monitor.getByText("OBS 直播", { exact: true }).first(),
     ).toBeVisible();
     await expect(
-      monitor.getByRole("img", { name: "已入座 2 人，共 5 席" }),
+      monitor.getByRole("img", { name: "已入座 2 人" }),
     ).toBeVisible();
     await expect(monitor.getByText("推流在线")).toBeVisible({
       timeout: 15_000,

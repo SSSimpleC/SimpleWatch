@@ -386,10 +386,9 @@ describe("SimpleWatch API", () => {
       headers: authHeaders,
       payload: { purpose: "voice" },
     });
-    expect(voice.statusCode).toBe(200);
+    expect(voice.statusCode).toBe(410);
     expect(voice.json()).toMatchObject({
-      purpose: "voice",
-      url: "ws://127.0.0.1:7880",
+      error: { code: "ROOM_VOICE_OBSOLETE" },
     });
 
     const whep = await built.app.inject({
@@ -1128,7 +1127,121 @@ describe("SimpleWatch API", () => {
     expect(staleCsrfLeave.statusCode).toBe(401);
   });
 
-  it("enforces five account seats and lets a new device take over one account", async () => {
+  it("admits Host and all five friends for VOD and authorizes five concurrent WHEP readers", async () => {
+    const viewers = ["Alice", "Bob", "Carol", "Dave", "Eve"];
+    await built.authService.provisionAccounts([
+      { username: "Host", role: "host", password: hostPassword },
+      ...viewers.map((username) => ({
+        username,
+        role: "viewer" as const,
+        password: viewerPassword,
+      })),
+    ]);
+    const { roomId, roomCookie } = await createRoom();
+    const members = await Promise.all(
+      viewers.map(async (username) => {
+        const response = await joinRoom(username);
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({
+          state: "room",
+          roomId,
+          tookOver: false,
+        });
+        return {
+          cookie: readCookie(response, "__Host-sw_session"),
+          origin,
+          "x-csrf-token": response.json<{ csrfToken: string }>().csrfToken,
+        };
+      }),
+    );
+    expect(
+      built.database
+        .prepare("SELECT max_members FROM rooms WHERE id = ?")
+        .get(roomId),
+    ).toEqual({ max_members: 5 });
+    expect(
+      built.database.prepare("SELECT 1 FROM room_wait_queue").all(),
+    ).toEqual([]);
+    const summary = await built.app.inject({
+      method: "GET",
+      url: "/api/v1/admin/active-room",
+      headers: { cookie: roomCookie },
+    });
+    expect(summary.json()).toMatchObject({
+      memberCount: 6,
+      onlineCount: 6,
+      maxMembers: 6,
+    });
+    const host = built.roomService.authenticate(
+      cookieValue(roomCookie),
+      roomId,
+    );
+    const mediaId = insertPublishedMedia("six-viewers", 90_000);
+    const vod = built.roomService.applyCommand(host, {
+      commandId: uuidv7(),
+      expectedRevision: 0,
+      effectiveAtServerMs: currentNow,
+      command: { kind: "select-vod", mediaId, playNow: true },
+    });
+    expect(roomSnapshotSchema.parse(vod).members).toHaveLength(6);
+    expect(
+      roomSnapshotSchema.safeParse({
+        ...vod,
+        members: [...vod.members, vod.members[0]],
+      }).success,
+    ).toBe(false);
+    await Promise.all(
+      [roomCookie, ...members.map((member) => member.cookie)].map(
+        async (cookie) => {
+          const content = await built.app.inject({
+            method: "GET",
+            url: `/api/v1/media/${mediaId}/content`,
+            headers: { cookie },
+          });
+          expect(content.statusCode).toBe(307);
+          expect(content.headers.location).toMatch(/^\/media-files\//);
+        },
+      ),
+    );
+    const live = built.roomService.applyCommand(host, {
+      commandId: uuidv7(),
+      expectedRevision: vod.revision,
+      effectiveAtServerMs: currentNow,
+      command: { kind: "select-live" },
+    });
+    expect(roomSnapshotSchema.parse(live).members).toHaveLength(6);
+    await Promise.all(
+      members.map(async (headers, index) => {
+        const credential = await built.app.inject({
+          method: "POST",
+          url: `/api/v1/rooms/${roomId}/credentials`,
+          headers,
+          payload: { purpose: "whep" },
+        });
+        expect(credential.statusCode).toBe(200);
+        const { token, path } = credential.json<{
+          token: string;
+          path: string;
+        }>();
+        const allowed = await built.app.inject({
+          method: "POST",
+          url: "/api/v1/internal/mediamtx/auth",
+          headers: { origin },
+          payload: { token, path, action: "read", id: `whep-friend-${index}` },
+        });
+        expect(allowed.statusCode).toBe(204);
+      }),
+    );
+    expect(
+      built.database
+        .prepare(
+          "SELECT DISTINCT member_id FROM media_transport_sessions WHERE room_id=? AND action='read' AND closed_at IS NULL",
+        )
+        .all(roomId),
+    ).toHaveLength(5);
+  });
+
+  it("enforces six account seats and lets a new device take over one account", async () => {
     await createRoom();
     const firstJoin = await joinRoom("Alice");
     expect(firstJoin.statusCode).toBe(200);
@@ -1151,7 +1264,8 @@ describe("SimpleWatch API", () => {
     await joinRoom("Bob");
     await joinRoom("Carol");
     await joinRoom("Dave");
-    const full = await joinRoom("Eve");
+    expect((await joinRoom("Eve")).statusCode).toBe(200);
+    const full = await joinRoom("Frank");
     expect(full.statusCode).toBe(429);
     expect(full.json()).toMatchObject({ error: { code: "ROOM_FULL" } });
   });
@@ -1647,7 +1761,7 @@ describe("SimpleWatch API", () => {
     expect(summary.json()).toMatchObject({
       id: roomId,
       memberCount: 2,
-      maxMembers: 5,
+      maxMembers: 6,
       host: { nickname: "Host" },
       mode: "idle",
       content: null,

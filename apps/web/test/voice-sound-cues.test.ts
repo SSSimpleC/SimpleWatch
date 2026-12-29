@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VoiceAudioGraph } from "../src/voice/audio-graph.js";
 import { VoiceSession } from "../src/voice/session.js";
-import { RoomEntryCues } from "../src/voice/sound-cues.js";
+import { ChannelEntryCues } from "../src/voice/sound-cues.js";
 import {
   FakeAudioContext,
   FakeAudioNode,
@@ -34,9 +34,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("room entry notifications", () => {
+describe("channel entry notifications", () => {
   it("announces only self on first snapshot, then each new seat exactly once", () => {
-    const entries = new RoomEntryCues();
+    const entries = new ChannelEntryCues();
     entries.observe("room", "self", members, true);
     entries.observe("room", "self", members, true);
     expect(entries.drain()).toBe(1);
@@ -55,8 +55,19 @@ describe("room entry notifications", () => {
     expect(entries.drain()).toBe(1);
   });
 
+  it("announces a real return but not a quick connection handoff", () => {
+    const entries = new ChannelEntryCues();
+    entries.observe("voice", "self", members, true, 0);
+    entries.drain(1);
+    entries.observe("voice", "self", [seat("self")], true, 20);
+    entries.observe("voice", "self", members, true, 2020);
+    expect(entries.drain(2025)).toBe(0);
+    entries.observe("voice", "self", [seat("self")], true, 2040);
+    entries.observe("voice", "self", members, true, 10000);
+    expect(entries.drain(10010)).toBe(1);
+  });
   it("drops expired, departed and muted notifications before unlocking audio", () => {
-    const entries = new RoomEntryCues();
+    const entries = new ChannelEntryCues();
     entries.observe("room", "self", members, true, 100);
     entries.observe("room", "self", [...members, seat("gone")], true, 4800);
     entries.observe("room", "self", members, true, 4900);
@@ -120,11 +131,11 @@ it("uses separated short blips routed only to the local voice master", async () 
 });
 
 async function join(enabled = () => true) {
-  const entryCues = new RoomEntryCues();
+  const entryCues = new ChannelEntryCues();
   entryCues.observe("room", "self", members, true);
   owner = new VoiceSession({
     accountId: "self",
-    roomId: "room",
+    channelId: "room",
     members,
     entryCues,
     cuesEnabled: enabled,

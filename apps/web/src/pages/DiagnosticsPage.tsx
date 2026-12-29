@@ -8,7 +8,7 @@ import {
   readPlayerReportStorage,
   serializePlayerReport,
 } from "../player-report.js";
-import { SoundNavigation } from "./SettingsPage.js";
+import { SoundNavigation, useSoundAccount } from "./SettingsPage.js";
 
 function captureSnapshot() {
   const report = serializePlayerReport({
@@ -74,6 +74,8 @@ function PlaybackTrace({ values }: { values: readonly number[] }) {
 }
 
 export function DiagnosticsPage() {
+  // Keep offline and login-help reports available without waiting for auth.
+  useSoundAccount();
   const [{ snapshot, report }, setSnapshot] = useState(captureSnapshot);
   const [copied, setCopied] = useState(false);
   const [fallbackReport, setFallbackReport] = useState("");

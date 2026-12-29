@@ -19,10 +19,12 @@ import {
   type AccountSession,
 } from "../api.js";
 import { purgeAdminQueries } from "../admin-data.js";
+import { setChannelIntent } from "../channel-access.js";
 import { useSession } from "../store.js";
 import {
   logoutAccount,
   logoutInFlight,
+  newLogin,
   retryLogout,
 } from "../session-lifecycle.js";
 import {
@@ -238,8 +240,11 @@ export function HomePage() {
         }),
       });
       form.reset();
-      if (generation === currentSessionGeneration() && mountedRef.current)
+      if (generation === currentSessionGeneration() && mountedRef.current) {
+        newLogin();
+        setChannelIntent(session.account.id, null);
         acceptSession(session);
+      }
     } catch (error) {
       if (generation === currentSessionGeneration() && mountedRef.current) {
         setInvalidCredentials(
@@ -365,7 +370,7 @@ export function HomePage() {
             <h1>{waitingCopy.title}</h1>
             <p>
               {destination.state === "waiting" && lobbyState === "closed"
-                ? "候场连接已断开，请重新连接以确认席位。"
+                ? "放映状态暂不可用，请重新连接。"
                 : waitingCopy.body}
             </p>
             {destination.state === "waiting" && lobbyState === "closed" && (
@@ -393,8 +398,8 @@ export function HomePage() {
                   {lobbyState === "reconnecting"
                     ? "连接中断，正在重连…"
                     : queued && destination.position
-                      ? `等待序号 ${destination.position}`
-                      : "正在候场"}
+                      ? `观影排位 ${destination.position}`
+                      : "等待开场"}
                 </span>
               </div>
             )}
@@ -623,7 +628,7 @@ function AdmissionHelp({ onClose }: { onClose: () => void }) {
           <section>
             <h3>怎样加入放映？</h3>
             <p>
-              登录后会自动进入已开放的房间。若尚未开场或暂时满员，留在候场页即可。
+              登录后会自动加入语音频道。放映室开场时自动进入，点「跟随播放」或「观看直播」就能一起看。
             </p>
           </section>
         </div>
@@ -631,8 +636,12 @@ function AdmissionHelp({ onClose }: { onClose: () => void }) {
           <Icon name="headphones" />
           <section>
             <h3>听不到声音？</h3>
-            <p>点击「跟随播放」或「观看直播」，检查设备音量和音频输出。</p>
-            <p>首次进房默认关麦。此浏览器会记住你手动开关麦克风的选择。</p>
+            <p>
+              先检查节目和通话各自的音量。浏览器拦截声音时，点「启用语音收听」。
+            </p>
+            <p>
+              首次登录默认关麦。关闭放映室不结束通话，可在语音频道中单独退出。
+            </p>
           </section>
         </div>
         <Link className="button-quiet" to="/diagnostics" state="login-help">
@@ -649,7 +658,7 @@ function waitingText(destination: AccountDestination) {
   if (destination.state === "taken-over") {
     return {
       title: "正在其他设备观看",
-      body: "接管后，另一台设备将停止播放和通话。",
+      body: "接管后，另一台设备将停止播放。语音可独立加入或退出。",
     };
   }
   if (destination.state !== "waiting") {
@@ -657,8 +666,8 @@ function waitingText(destination: AccountDestination) {
   }
   if (destination.reason === "room-full") {
     return {
-      title: "正在等候空位",
-      body: "有空位时，你会按排队顺序自动入场。",
+      title: "放映室已满",
+      body: "有空位时自动入场，语音不受影响。",
     };
   }
   if (destination.reason === "removed") {
@@ -675,6 +684,6 @@ function waitingText(destination: AccountDestination) {
   }
   return {
     title: "放映室尚未开放",
-    body: "主持人开场后，你会自动进入房间。",
+    body: "主持人开场后自动进入放映室。",
   };
 }

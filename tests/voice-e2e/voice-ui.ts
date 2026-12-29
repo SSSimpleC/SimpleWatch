@@ -1,7 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 export function voiceDock(page: Page) {
-  return page.getByRole("group", { name: "同场声音", exact: true });
+  return page.getByRole("group", { name: "语音设置", exact: true });
 }
 
 export function voiceStatus(page: Page) {
@@ -12,9 +12,34 @@ export function voiceStatus(page: Page) {
 }
 
 export async function expectVoiceJoined(page: Page) {
+  // Voice now connects before film admission. A URL change alone no
+  // longer means the room's individual seat controls have mounted.
+  if (new URL(page.url()).pathname.startsWith("/room/"))
+    await expect(
+      page.locator(".room-shell:not(.join-room-shell)"),
+    ).toBeVisible();
   const status = voiceStatus(page);
   await expect(status).toBeVisible();
   await expect(status).toHaveAttribute("title", /^已加入语音频道 · /);
+}
+
+export function channelDock(page: Page) {
+  return page.getByRole("complementary", { name: "语音频道", exact: true });
+}
+
+export async function leaveChannel(page: Page) {
+  const dock = channelDock(page);
+  await dock.getByRole("button", { name: "退出语音频道", exact: true }).click();
+  await expect(
+    dock.getByRole("button", { name: "加入语音频道", exact: true }),
+  ).toBeVisible();
+}
+
+export async function joinChannel(page: Page) {
+  await channelDock(page)
+    .getByRole("button", { name: "加入语音频道", exact: true })
+    .click();
+  await expectVoiceJoined(page);
 }
 
 export async function enableVoiceOutput(page: Page) {
@@ -28,13 +53,13 @@ export async function openVoiceSettings(page: Page) {
   await voiceDock(page)
     .getByRole("button", { name: "语音设置", exact: true })
     .click();
-  const panel = page.getByRole("dialog", { name: "同场声音", exact: true });
+  const panel = page.getByRole("dialog", { name: "语音设置", exact: true });
   await expect(panel).toBeVisible();
   return panel;
 }
 
 export async function closeVoiceSettings(page: Page) {
-  const panel = page.getByRole("dialog", { name: "同场声音", exact: true });
+  const panel = page.getByRole("dialog", { name: "语音设置", exact: true });
   await panel
     .getByRole("button", { name: "收起语音设置", exact: true })
     .click();

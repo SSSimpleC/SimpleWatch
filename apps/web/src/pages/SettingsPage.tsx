@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 
 import { ApiError, openScreenRequest, type AccountSession } from "../api.js";
+import { channelSessionPath } from "../channel-access.js";
+import { useVoiceChannel } from "../VoiceChannel.js";
 import { confirmAction } from "../components/ConfirmAction.js";
 import { Brand, FilmLeader, Icon } from "../components/Prism.js";
 import { LocalVoiceCheck } from "../components/LocalVoiceCheck.js";
@@ -17,9 +19,9 @@ import {
   VoiceSwitch,
 } from "../components/VoicePanel.js";
 import {
+  clearAudioPreferences,
   getMicrophoneGain,
   isRememberableMicrophoneDevice,
-  setMicrophoneOnEntry,
   withMicrophoneGain,
 } from "../preferences.js";
 import { currentSessionGeneration } from "../session-generation.js";
@@ -31,7 +33,6 @@ import {
   studioDepartureLink,
 } from "./admin/studio-transfer.js";
 import { useSession } from "../store.js";
-import { useAudioPreferences } from "../use-audio-preferences.js";
 import "./sound-space.css";
 
 const roomRoute = /^\/room\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -153,68 +154,35 @@ function MixPreview({ program, call }: { program: number; call: number }) {
   );
 }
 
-export function SettingsPage() {
-  const { account, setAccount, setAdminCsrf } = useSession();
-  const { preferences, setPreferences, clearAudioPreferences } =
-    useAudioPreferences(account?.id);
-  const call = useRoomContinuity();
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [checking, setChecking] = useState(!account);
+// A direct tool-page visit is not a request to join the screening room.
+// The channel's CSRF token must never replace the account/room write token.
+export function useSoundAccount() {
+  const { account, signedOut, setAccount } = useSession();
+  const location = useLocation();
+  const skip = signedOut || location.state === "login-help";
+  const [checking, setChecking] = useState(!account && !skip);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
-  const [notice, setNotice] = useState("");
-  const [micNotice, setMicNotice] = useState("");
-  async function prepareCheck() {
-    if (!call?.away || !account) return;
-    if (getStudioTask()) {
-      setMicNotice("当前正在上传，请在上传结束后试音。");
-      return;
-    }
-    const owner = account.id;
-    const generation = currentSessionGeneration();
-    const location = window.location.href;
-    if (
-      !(await confirmAction({
-        title: "暂停收听并准备试音？",
-        message:
-          "只停止本页的节目和通话，不影响其他人。准备好后需要另点一次「麦克风试音」才开始录制。",
-        confirm: "准备试音",
-      }))
-    )
-      return;
-    if (
-      generation !== currentSessionGeneration() ||
-      useSession.getState().account?.id !== owner ||
-      window.location.href !== location
-    )
-      return;
-    if (!call.detachForCheck.current?.())
-      setMicNotice("请先关闭本机麦克风、网页共享或画中画。");
-    else setMicNotice("");
-  }
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(""), 4000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
-
-  useEffect(() => {
-    if (account) {
+    if (account || skip) {
       setChecking(false);
       return;
     }
     let active = true;
     const generation = currentSessionGeneration();
-    const request = openScreenRequest<AccountSession>("/api/v1/auth/session");
+    const current = () =>
+      active &&
+      generation === currentSessionGeneration() &&
+      !useSession.getState().signedOut &&
+      !useSession.getState().account;
+    const request =
+      openScreenRequest<Pick<AccountSession, "account">>(channelSessionPath);
     void request.response
       .then((session) => {
-        if (!active || !session || generation !== currentSessionGeneration())
-          return;
-        setAccount(session.account);
-        setAdminCsrf(session.csrfToken);
+        if (current() && session?.account) setAccount(session.account);
       })
       .catch((error: unknown) => {
-        if (!active || generation !== currentSessionGeneration()) return;
+        if (!current()) return;
         if (!(error instanceof ApiError && error.status === 401))
           setConnectionFailed(true);
       })
@@ -225,10 +193,31 @@ export function SettingsPage() {
       active = false;
       request.cancel();
     };
-  }, [account, setAccount, setAdminCsrf, connectionAttempt]);
+  }, [account, skip, setAccount, connectionAttempt]);
+  function reconnect() {
+    setChecking(true);
+    setConnectionFailed(false);
+    setConnectionAttempt((value) => value + 1);
+  }
+  return { account, checking, connectionFailed, reconnect };
+}
+
+export function SettingsPage() {
+  const { account, checking, connectionFailed, reconnect } = useSoundAccount();
+  const { voice, dock } = useVoiceChannel();
+  const { preferences } = dock.panel;
+  const setPreferences = voice.changePreferences;
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
-    if (!account) return;
+    // The channel already watches device changes during a call.
+    if (!account || dock.joined) return;
     let active = true;
     let lastRead = 0;
     const refreshDevices = () => {
@@ -246,7 +235,7 @@ export function SettingsPage() {
         refreshDevices,
       );
     };
-  }, [account]);
+  }, [account, dock.joined]);
 
   async function resetPreferences() {
     const owner = account?.id;
@@ -290,11 +279,7 @@ export function SettingsPage() {
             <button
               type="button"
               className="button-primary"
-              onClick={() => {
-                setChecking(true);
-                setConnectionFailed(false);
-                setConnectionAttempt((value) => value + 1);
-              }}
+              onClick={reconnect}
             >
               <Icon name="refresh" size={18} />
               重新连接
@@ -367,13 +352,17 @@ export function SettingsPage() {
             <VoiceOutputSelect
               id="settings-voice-output"
               value={preferences.outputDeviceId}
-              devices={devices.filter((item) => item.kind === "audiooutput")}
+              devices={
+                dock.joined
+                  ? dock.panel.outputDevices
+                  : devices.filter((item) => item.kind === "audiooutput")
+              }
               onChange={(outputDeviceId) =>
                 setPreferences((current) => ({ ...current, outputDeviceId }))
               }
             />
             <VoiceSwitch
-              label="进房和开关麦提示音"
+              label="加入频道和开关麦提示音"
               checked={preferences.soundCues !== false}
               onChange={(soundCues) =>
                 setPreferences((current) => ({ ...current, soundCues }))
@@ -401,14 +390,13 @@ export function SettingsPage() {
             <VoiceDeviceSelect
               id="settings-microphone-device"
               value={preferences.inputDeviceId}
-              devices={devices.filter((item) => item.kind === "audioinput")}
+              devices={
+                dock.joined
+                  ? dock.panel.inputDevices
+                  : devices.filter((item) => item.kind === "audioinput")
+              }
               onChange={(inputDeviceId) =>
-                call?.mixer.current
-                  ? call.mixer.current((current) => ({
-                      ...current,
-                      inputDeviceId,
-                    }))
-                  : setPreferences((current) => ({ ...current, inputDeviceId }))
+                setPreferences((current) => ({ ...current, inputDeviceId }))
               }
             />
             <div className="sound-channel__gain">
@@ -436,43 +424,26 @@ export function SettingsPage() {
               id="settings-microphone-mode"
               value={preferences.mode}
               onChange={(mode) =>
-                call?.mixer.current
-                  ? call.mixer.current((current) => ({ ...current, mode }))
-                  : setPreferences((current) => ({ ...current, mode }))
+                setPreferences((current) => ({ ...current, mode }))
               }
             />
             <NoiseDial
               preferences={preferences}
-              onChange={(noiseLevel) => {
-                const edit = (current: typeof preferences) => ({
+              state={voice.state.noiseState}
+              onChange={(noiseLevel) =>
+                setPreferences((current) => ({
                   ...current,
                   noiseLevel,
-                  mode: noiseLevel > 0 ? ("dialogue" as const) : current.mode,
-                });
-                if (call?.mixer.current) call.mixer.current(edit);
-                else setPreferences(edit);
-              }}
+                  mode: noiseLevel > 0 ? "dialogue" : current.mode,
+                }))
+              }
             />
-            {call?.away ? (
-              <section className="voice-check" aria-label="本机试音">
-                <div className="voice-check__label">
-                  <Icon name="waveform" size={19} />
-                  <span role="status">
-                    {micNotice || "试音前需要暂停本机收听"}
-                  </span>
-                </div>
-                <div className="voice-check__tools">
-                  <button type="button" onClick={() => void prepareCheck()}>
-                    准备试音
-                  </button>
-                </div>
-              </section>
-            ) : (
-              <LocalVoiceCheck
-                accountId={account.id}
-                preferences={preferences}
-              />
-            )}
+            <LocalVoiceCheck
+              accountId={account.id}
+              preferences={preferences}
+              joined={dock.joined}
+              onLeave={voice.disconnect}
+            />
             <VoiceSwitch
               label="按键说话"
               checked={preferences.pushToTalk}
@@ -482,20 +453,16 @@ export function SettingsPage() {
             />
             <VoiceSwitch
               label={
-                preferences.pushToTalk ? "下次进房自动待命" : "下次进房自动开麦"
+                preferences.pushToTalk ? "下次登录自动待命" : "下次登录自动开麦"
               }
               checked={preferences.microphoneOnEntry}
-              onChange={(enabled) => {
-                if (call?.entry.current) return call.entry.current(enabled);
-                if (account && account.id === useSession.getState().account?.id)
-                  setMicrophoneOnEntry(account.id, enabled);
-              }}
+              onChange={voice.changeEntry}
             />
-            {preferences.pushToTalk && (
-              <p className="sound-note sound-note--armed">
-                待命时仍在采集。切换窗口会松开发言键，保持待命。
-              </p>
-            )}
+            <p className="sound-note sound-note--armed">
+              此浏览器会为当前账户记住手动开关麦的选择。首次登录默认关麦，只有已授权的麦克风才会自动恢复。
+              {preferences.pushToTalk &&
+                "待命时仍在采集。切换窗口会松开发言键，保持待命。"}
+            </p>
           </section>
         </div>
 

@@ -8,6 +8,9 @@ import {
 export * from "./edge.js";
 export * from "./program.js";
 
+// One Host and five friends. This is a screening policy, independent of RTC.
+export const SCREENING_CAPACITY = 6 as const;
+
 export const roomModeSchema = z.enum(["idle", "vod", "live"]);
 export type RoomMode = z.infer<typeof roomModeSchema>;
 
@@ -214,9 +217,9 @@ export const activeRoomSummarySchema = z
     id: roomIdSchema,
     seatStamp: z.string().length(64).nullable().optional(),
     createdAt: z.iso.datetime(),
-    memberCount: z.number().int().min(1).max(5),
-    onlineCount: z.number().int().min(0).max(5),
-    maxMembers: z.literal(5),
+    memberCount: z.number().int().min(1).max(SCREENING_CAPACITY),
+    onlineCount: z.number().int().min(0).max(SCREENING_CAPACITY),
+    maxMembers: z.literal(SCREENING_CAPACITY),
     host: z
       .object({
         id: participantIdSchema,
@@ -253,7 +256,7 @@ export const roomSnapshotSchema = z.object({
     .nullable(),
   transport: transportAnchorSchema.nullable(),
   hostMemberId: participantIdSchema,
-  members: z.array(roomMemberSchema),
+  members: z.array(roomMemberSchema).max(SCREENING_CAPACITY),
   serverNowMs: z.number().int().nonnegative(),
   capabilities: z
     .object({
@@ -366,7 +369,7 @@ export const playbackStatusSummarySchema = z.object({
             (liveStats === undefined && livePipeline === undefined),
         ),
     )
-    .max(5),
+    .max(SCREENING_CAPACITY),
   serverNowMs: z.number().int().nonnegative(),
 });
 export type PlaybackStatusSummary = z.infer<typeof playbackStatusSummarySchema>;

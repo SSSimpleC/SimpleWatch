@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 
 import { AppError, unauthorized } from "./errors.js";
+import type { AccountVoice } from "./services/account-voice.js";
 import type { OutboxService } from "./services/outbox-service.js";
 import { timingSafeEqual } from "node:crypto";
 
@@ -13,6 +14,7 @@ export function registerOutboxRoutes(
   baseApp: FastifyInstance,
   outboxService: OutboxService,
   internalToken: string,
+  voice: AccountVoice,
 ): void {
   const app = baseApp.withTypeProvider<ZodTypeProvider>();
 
@@ -41,7 +43,7 @@ export function registerOutboxRoutes(
     (request) => {
       requireInternal(request, internalToken);
       return {
-        invalidIdentities: outboxService.invalidRtcIdentities(
+        invalidIdentities: voice.invalidRtcIdentities(
           request.body.roomId,
           request.body.identities,
         ),
@@ -54,6 +56,7 @@ export function registerOutboxRoutes(
     { schema: { body: z.object({ workerId: z.string().min(1).max(128) }) } },
     (request, reply) => {
       requireInternal(request, internalToken);
+      voice.sweep();
       const item = outboxService.claim(request.body.workerId);
       if (!item) return reply.status(204).send();
       return item;

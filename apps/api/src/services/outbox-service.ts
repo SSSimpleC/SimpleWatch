@@ -8,7 +8,6 @@ import {
   LEGACY_MEDIA_SESSION_KICK_LIMIT,
   uniqueMediaSessionIds,
 } from "./media-session-outbox.js";
-import { isRtcIdentityActive, parseRtcIdentity } from "./rtc-identity.js";
 
 export type OutboxKind =
   | "rtc.remove-participant"
@@ -207,28 +206,6 @@ export class OutboxService {
         timestamp,
         timestamp,
       );
-  }
-
-  public enqueueIfRtcMemberInactive(
-    roomId: string,
-    identity: string,
-    dedupeKey: string,
-  ): boolean {
-    if (isRtcIdentityActive(this.database, roomId, identity, this.now()))
-      return false;
-    const memberId = parseRtcIdentity(identity)?.memberId ?? identity;
-    this.enqueueRemoveParticipant(roomId, memberId, dedupeKey, identity);
-    return true;
-  }
-
-  public invalidRtcIdentities(
-    roomId: string,
-    identities: readonly string[],
-  ): string[] {
-    const now = this.now();
-    return [...new Set(identities)].filter(
-      (identity) => !isRtcIdentityActive(this.database, roomId, identity, now),
-    );
   }
 
   public getRtcReconciliationSnapshot(): Array<{

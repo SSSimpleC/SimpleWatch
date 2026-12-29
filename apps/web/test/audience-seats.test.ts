@@ -26,7 +26,8 @@ function render(overrides: Partial<Parameters<typeof AudienceSeats>[0]> = {}) {
       members: [host, guest],
       memberId: host.id,
       isHost: true,
-      onlineCount: 2,
+      online: [],
+      onAccountVolumeChange: noop,
       managingSeats: false,
       onManage: noop,
       onRemove: noop,
@@ -112,3 +113,21 @@ it.each([0, 173, 500])(
     expect(html).toContain("此成员的音量仅保留在本次房间");
   },
 );
+it("displays all signed-in accounts once without granting extra seat controls", () => {
+  const online = [
+    host,
+    ...["FJ233", "Lorrence", "Simple", "Conflict", "Fpliy"].map((nickname) => ({
+      nickname,
+      accountId: nickname,
+    })),
+  ];
+  const args = { members: [host], online };
+  const html = render(args);
+  expect(html.match(/class="room-avatar"/g)).toHaveLength(6);
+  expect(html).toContain("调节 Lorrence 收听音量");
+  expect(html).not.toContain("room-online-count");
+  expect(html).not.toContain("/ 5");
+  expect(render({ ...args, managingSeats: true })).not.toContain(
+    'class="room-remove"',
+  );
+});

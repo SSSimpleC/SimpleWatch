@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 
 import { Icon } from "./Prism.js";
@@ -31,6 +32,8 @@ import type {
 import "./voice-panel.css";
 
 export interface VoicePanelProps {
+  channel?: ReactNode;
+  immersive?: boolean;
   preferences: AudioPreferences;
   onPreferencesChange(edit: AudioPreferenceEdit): void;
   selfName: string;
@@ -102,6 +105,23 @@ const sendState = {
   },
 } as const;
 
+export function microphonePresentation(
+  microphone: VoicePanelProps["microphone"],
+  issue: VoicePanelProps["microphoneIssue"],
+  gain: number,
+) {
+  const capturing = microphone === "armed" || microphone === "transmitting";
+  const interruption = capturing && issue ? sendState[issue] : null;
+  const mutedInput = capturing && gain === 0;
+  return {
+    issue: interruption,
+    mutedInput,
+    micStatus:
+      interruption?.detail ??
+      (mutedInput ? "增益为零 · 仍在采集" : microphoneText[microphone]),
+  };
+}
+
 const avatarColors = [
   ["#abcaff", "#729ee7"],
   ["#c9b5ff", "#9e8ddc"],
@@ -124,6 +144,11 @@ export function VoiceAvatar({
   level?: number;
 }) {
   const characters = Array.from(name.trim());
+  // An uppercase prefix (e.g. FJ) remains identifiable when the full
+  // nickname does not fit beside the microphone controls.
+  const initials = /^[A-Z]{2}/.test(name)
+    ? name.slice(0, 2)
+    : (characters[0]?.toUpperCase() ?? "·");
   const hash = characters.reduce(
     (result, char) =>
       (Math.imul(result, 31) + (char.codePointAt(0) ?? 0)) >>> 0,
@@ -135,6 +160,7 @@ export function VoiceAvatar({
   return (
     <span
       className="voice-avatar"
+      data-pair={initials.length === 2 || undefined}
       aria-hidden="true"
       data-speaking={speaking}
       style={
@@ -148,7 +174,7 @@ export function VoiceAvatar({
         } as CSSProperties
       }
     >
-      {characters[0]?.toUpperCase() ?? "·"}
+      {initials}
     </span>
   );
 }
@@ -277,19 +303,16 @@ export function VoicePanel(props: VoicePanelProps) {
   const warning = sinkWarning[props.sink];
   const canResumeInHeader =
     needsOutput && !warning && props.microphoneIssue === "interrupted";
-  const issue =
-    capturing && props.microphoneIssue
-      ? sendState[props.microphoneIssue]
-      : null;
-  const mutedInput = capturing && gain === 0;
+  const { issue, mutedInput, micStatus } = microphonePresentation(
+    microphone,
+    props.microphoneIssue,
+    gain,
+  );
   const transmitting =
     microphone === "transmitting" &&
     !issue &&
     !mutedInput &&
     connection === "connected";
-  const micStatus =
-    issue?.detail ??
-    (mutedInput ? "增益为零 · 仍在采集" : microphoneText[microphone]);
   const listenLabel = p.callVolume === 0 ? "恢复语音总音量" : "静音所有语音";
   const micLabel = capturing
     ? "关闭麦克风"
@@ -570,7 +593,7 @@ export function VoicePanel(props: VoicePanelProps) {
   );
   return (
     <div className="voice-panel" ref={root}>
-      <div className="voice-panel__desktop" aria-label="同场声音" role="group">
+      <div className="voice-panel__desktop" aria-label="语音设置" role="group">
         <div className="dock-messages">
           {!expanded && (
             <>
@@ -607,6 +630,7 @@ export function VoicePanel(props: VoicePanelProps) {
               </span>
             </span>
           </button>
+          {!props.immersive && props.channel}
           {control("listen")}
           {control("mic")}
           <button
@@ -662,8 +686,9 @@ export function VoicePanel(props: VoicePanelProps) {
         <header>
           <h2 id={id + "-heading"}>
             <Icon name="waveform" size={21} />
-            同场声音
+            语音设置
           </h2>
+          {props.immersive && props.channel}
           <button
             className="dock-more"
             type="button"
@@ -793,12 +818,12 @@ export function VoicePanel(props: VoicePanelProps) {
           </section>
           <section className="voice-option-group">
             <VoiceSwitch
-              label="进房和开关麦提示音"
+              label="加入频道和开关麦提示音"
               checked={p.soundCues !== false}
               onChange={(soundCues) => update({ soundCues })}
             />
             <VoiceSwitch
-              label="下次进房自动开麦"
+              label={p.pushToTalk ? "下次登录自动待命" : "下次登录自动开麦"}
               checked={p.microphoneOnEntry}
               onChange={props.onEntryChange}
             />
@@ -1235,7 +1260,7 @@ export function SystemAudioHelp() {
       <div className="voice-panel__fold">
         <p>
           <strong>收听</strong> 点成员头像可单独调节音量，最高
-          500%。此浏览器按账户记忆声音设置。首次进房关麦，之后跟随手动开关的状态。
+          500%。此浏览器按账户记忆声音设置。首次登录关麦，之后跟随手动开关的状态。
         </p>
         <p>
           <strong>自动压低</strong>{" "}

@@ -13,7 +13,10 @@ async function lobby(viewers: string[]) {
   onTestFinished(() => {
     database.close();
   });
-  const auth = new AuthService(database, now);
+  // Exercise queue deadlines on the fixture clock, not real login pacing.
+  const auth = new AuthService(database, now, undefined, () =>
+    Promise.resolve(),
+  );
   const tasks = new EdgeTaskService(database, now);
   const rooms = new RoomService(
     database,
@@ -59,7 +62,7 @@ async function lobby(viewers: string[]) {
 }
 
 async function fullRoomWithWaiter() {
-  const occupants = ["Alice", "Bob", "Carol", "Dave"];
+  const occupants = ["Alice", "Bob", "Carol", "Dave", "Eve"];
   const fixture = await lobby([...occupants, "First", "Later"]);
   const { roomId } = fixture.create();
   const members = await Promise.all(occupants.map(fixture.login));

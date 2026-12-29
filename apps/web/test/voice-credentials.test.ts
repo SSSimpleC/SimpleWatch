@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  requestSeatCredential,
-  type VoiceCredentialContext,
+  requestShareCredential,
+  type TabCredentialContext,
 } from "../src/voice-credentials.js";
 
 const expected = {
@@ -20,11 +20,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("voice credential lifecycle", () => {
+describe("screen-sharing credential lifecycle", () => {
   it.each([7, 8])(
     "recovers a tab grant only for the selected live revision (%i)",
     async (revision) => {
-      let context: VoiceCredentialContext = { ...expected, csrf: "previous" };
+      let context: TabCredentialContext = { ...expected, csrf: "previous" };
       const fetch = vi
         .fn()
         .mockResolvedValueOnce(
@@ -46,7 +46,7 @@ describe("voice credential lifecycle", () => {
         )
         .mockResolvedValueOnce(Response.json(credential));
       vi.stubGlobal("fetch", fetch);
-      const result = requestSeatCredential(
+      const result = requestShareCredential(
         expected,
         new AbortController().signal,
         () => context,
@@ -72,7 +72,7 @@ describe("voice credential lifecycle", () => {
     },
   );
   it("uses the latest token and only retries an explicit CSRF mismatch once", async () => {
-    let context: VoiceCredentialContext = { ...expected, csrf: "old" };
+    let context: TabCredentialContext = { ...expected, csrf: "old" };
     const fetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -82,24 +82,31 @@ describe("voice credential lifecycle", () => {
         Response.json({
           account: {
             id: expected.accountId,
-            username: "Simple",
-            role: "viewer",
+            username: "Host",
+            role: "host",
           },
           memberId: expected.memberId,
           csrfToken: "fresh",
-          snapshot: { roomId: expected.roomId, status: "active" },
+          snapshot: {
+            roomId: expected.roomId,
+            status: "active",
+            mode: "live",
+            revision: 7,
+            hostMemberId: expected.memberId,
+          },
         }),
       )
       .mockResolvedValueOnce(Response.json(credential));
     vi.stubGlobal("fetch", fetch);
     expect(
-      await requestSeatCredential(
+      await requestShareCredential(
         expected,
         new AbortController().signal,
         () => context,
         (bootstrap) => {
           context = { ...context, csrf: bootstrap.csrfToken };
         },
+        7,
       ),
     ).toEqual(credential);
     expect(fetch).toHaveBeenCalledTimes(3);
@@ -117,11 +124,12 @@ describe("voice credential lifecycle", () => {
     vi.stubGlobal("fetch", fetch);
     const bootstrap = vi.fn();
     await expect(
-      requestSeatCredential(
+      requestShareCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "old" }),
         bootstrap,
+        7,
       ),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -138,9 +146,15 @@ describe("voice credential lifecycle", () => {
       )
       .mockResolvedValueOnce(
         Response.json({
-          account: { id: expected.accountId },
+          account: { id: expected.accountId, username: "Host", role: "host" },
           memberId: expected.memberId,
-          snapshot: { roomId: expected.roomId, status: "active" },
+          snapshot: {
+            roomId: expected.roomId,
+            status: "active",
+            mode: "live",
+            revision: 7,
+            hostMemberId: expected.memberId,
+          },
           csrfToken: "fresh",
         }),
       )
@@ -151,18 +165,19 @@ describe("voice credential lifecycle", () => {
       );
     vi.stubGlobal("fetch", fetch);
     await expect(
-      requestSeatCredential(
+      requestShareCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "csrf" }),
         () => undefined,
+        7,
       ),
     ).rejects.toMatchObject({ code: "CSRF_INVALID" });
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("rejects a late response after departure instead of opening a stale connection", async () => {
-    let context: VoiceCredentialContext | null = { ...expected, csrf: "csrf" };
+    let context: TabCredentialContext | null = { ...expected, csrf: "csrf" };
     vi.stubGlobal(
       "fetch",
       vi.fn(() => {
@@ -171,11 +186,12 @@ describe("voice credential lifecycle", () => {
       }),
     );
     await expect(
-      requestSeatCredential(
+      requestShareCredential(
         expected,
         new AbortController().signal,
         () => context,
         () => undefined,
+        7,
       ),
     ).rejects.toMatchObject({ name: "AbortError" });
   });
@@ -192,18 +208,25 @@ describe("voice credential lifecycle", () => {
           Response.json({
             account: { id: "other" },
             memberId: expected.memberId,
-            snapshot: { roomId: expected.roomId, status: "active" },
+            snapshot: {
+              roomId: expected.roomId,
+              status: "active",
+              mode: "live",
+              revision: 7,
+              hostMemberId: expected.memberId,
+            },
             csrfToken: "fresh",
           }),
         ),
     );
     const accept = vi.fn();
     await expect(
-      requestSeatCredential(
+      requestShareCredential(
         expected,
         new AbortController().signal,
         () => ({ ...expected, csrf: "csrf" }),
         accept,
+        7,
       ),
     ).rejects.toMatchObject({ code: "SESSION_CHANGED" });
     expect(accept).not.toHaveBeenCalled();
@@ -224,11 +247,12 @@ describe("voice credential lifecycle", () => {
           }),
       ),
     );
-    const result = requestSeatCredential(
+    const result = requestShareCredential(
       expected,
       new AbortController().signal,
       () => ({ ...expected, csrf: "csrf" }),
       () => undefined,
+      7,
     );
     const rejected = expect(result).rejects.toMatchObject({
       name: "AbortError",

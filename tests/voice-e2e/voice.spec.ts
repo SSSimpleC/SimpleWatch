@@ -1563,8 +1563,14 @@ test("optional sustained six-seat voice and VOD capacity gate", async ({
             (previousPlayback?.[index]?.renderedFrames ?? 0),
         ).toBeGreaterThan(30);
         expect(rendered.maximumFrameGapMs).toBeLessThan(2_000);
-        expect(Object.keys(rendered.remoteNonzeroTicks)).toHaveLength(5);
-        expect(Object.keys(rendered.remoteNonzeroTicks)).toHaveLength(5);
+        // Count alone cannot distinguish the five expected peers from a
+        // duplicated, stale or self-monitoring signal after reconnection.
+        expect(Object.keys(rendered.remoteNonzeroTicks).sort()).toEqual(
+          seats
+            .filter((_, peer) => peer !== index)
+            .map((name) => `调节 ${name} 收听音量`)
+            .sort(),
+        );
         for (const [name, ticks] of Object.entries(
           rendered.remoteNonzeroTicks,
         )) {

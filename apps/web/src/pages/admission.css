@@ -14,12 +14,6 @@
     max(32px, env(safe-area-inset-bottom))
     max(var(--entry-x), env(safe-area-inset-left));
 }
-.entry[data-tone="iris"] {
-  --entry-focus: #cec9ff;
-}
-.entry[data-tone="ember"] {
-  --entry-focus: #ffd5a4;
-}
 .entry > :not(.cinema-light) {
   z-index: 1;
   position: relative;
@@ -300,81 +294,26 @@
   background: #ceeeff12;
   color: white;
 }
-.entry-dock {
+.entry-toggle {
   justify-self: end;
-  display: flex;
-  align-items: center;
-  gap: 0;
-  padding: 4px 6px 4px 4px;
-  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border-radius: 50%;
+  color: #ebf6ff;
   background-color: #111f3380;
   animation: entry-reveal 0.8s 0.22s var(--spring) backwards;
 }
-.entry-dock button {
-  padding: 0;
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  min-height: 44px;
-  border: 0;
-  background: transparent;
-  color: #ebf6ff;
-  border-radius: 50%;
-  position: relative;
+@media (hover: hover) {
+  .entry-toggle:hover {
+    background-color: #28405a99;
+    border-color: #ebf6ff52;
+  }
 }
-.entry-dock .entry-toggle {
-  margin-right: 9px;
-}
-.entry-dock .entry-toggle:after {
-  content: "";
-  width: 1px;
-  height: 20px;
-  position: absolute;
-  right: -5px;
-  background: var(--line);
-}
-.entry-dock button:not(:disabled):hover {
-  background-color: #adccee12;
-}
-.entry-dock button:focus-visible {
-  outline-offset: -2px;
-}
-.entry-dock i {
-  width: 24px;
-  height: 24px;
-  display: block;
-  border-radius: 50%;
-  background: linear-gradient(145deg, #91ffe4 15%, #4c9cd5 62%, #5243b8);
-  box-shadow:
-    inset 0 1px 3px #ffffff80,
-    inset 0 -2px 2px #030d3026;
-  transition: transform 0.35s var(--spring);
-}
-.entry-dock button[data-swatch="iris"] i {
-  background: linear-gradient(145deg, #9bccff, #a492ed 60%, #d08fd8);
-}
-.entry-dock button[data-swatch="ember"] i {
-  background: linear-gradient(145deg, #fff4aa, #ffad77 54%, #b73864);
-}
-.entry-dock button[data-swatch]:before {
-  content: "";
-  position: absolute;
-  inset: 5px;
-  border: 1.5px solid white;
-  border-radius: 50%;
-  opacity: 0;
-  transform: scale(0.76);
-  transition:
-    transform 0.32s var(--spring),
-    opacity 0.2s;
-}
-.entry-dock button[aria-pressed="true"]:before {
-  opacity: 0.96;
-  transform: scale(1);
-}
-.entry-dock button[aria-pressed="false"]:hover i {
-  transform: scale(1.13);
+.entry-toggle:active {
+  transform: scale(0.94);
 }
 @keyframes entry-reveal {
   from {
@@ -417,7 +356,7 @@
   .entry {
     --entry-x: clamp(22px, 6vw, 48px);
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(132px, 1fr) auto auto;
+    grid-template-rows: auto minmax(132px, 1fr) auto;
     background: radial-gradient(
       ellipse 108% 100% at 72% 0%,
       #152c48 0%,
@@ -431,8 +370,10 @@
     position: relative;
     inset: auto;
     grid-area: 2/1;
-    overflow: visible;
-    --size: min(98cqw, 100cqh, 525px);
+    /* Keep the halo edge to edge without widening the scrollable lobby. */
+    margin-inline: calc(-1 * var(--entry-x));
+    overflow: clip visible;
+    --size: min(calc((100cqw - 2 * var(--entry-x)) * 0.98), 100cqh, 525px);
     --focus-x: 50%;
     --focus-y: 50%;
     background: transparent;
@@ -467,9 +408,12 @@
     min-height: 54px;
     font-size: 16px;
   }
-  .entry-dock {
-    grid-area: 4/1;
-    justify-self: center;
+  .entry-toggle {
+    grid-area: 2/1;
+    align-self: end;
+    margin-bottom: 6px;
+    width: 44px;
+    height: 44px;
   }
   .entry-loading {
     padding-block: 100px;
@@ -488,7 +432,7 @@
 }
 @media (orientation: portrait) and (min-width: 650px) and (max-width: 1100px) {
   .entry {
-    grid-template-rows: auto minmax(260px, 1fr) auto auto;
+    grid-template-rows: auto minmax(260px, 1fr) auto;
     padding-block: 32px 40px;
   }
   .entry-stage {
@@ -566,14 +510,16 @@
   .entry-submit {
     min-height: 48px;
   }
-  .entry .entry-dock {
+  .entry .entry-toggle {
     position: absolute;
-    right: var(--entry-x);
-    bottom: 14px;
+    right: max(var(--entry-x), env(safe-area-inset-right));
+    bottom: max(12px, env(safe-area-inset-bottom));
+    width: 44px;
+    height: 44px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .entry-dock .entry-toggle {
+  .entry-toggle {
     display: none;
   }
 }

@@ -37,10 +37,11 @@ CHANNEL_BASE_PAIR = Path("/opt/simplewatch/releases/20261228-prism-40f54631fb00/
 CHANNEL_PAIR = Path("/opt/simplewatch/releases/20261229-prism-5f3a492f0d69/ops/compose.player.json")
 DUET_PAIR = Path("/opt/simplewatch/releases/20261229-prism-0f9335f6b315/ops/compose.player.json")
 FIT_PAIR = Path("/opt/simplewatch/releases/20261229-prism-5d5340b28623/ops/compose.player.json")
-PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261229-prism-fc224c50a795/ops/compose.player.json")
-OLD_IMAGE = "sha256:7e20468b6d5fe7ab3e527d460f47e357612be98909e17bf75ac8f5f524fa71e3"
+REPRISE_PAIR = Path("/opt/simplewatch/releases/20261229-prism-fc224c50a795/ops/compose.player.json")
+PREVIOUS_PAIR = Path("/opt/simplewatch/releases/20261229-prism-4439e40a2bda/ops/compose.player.json")
+OLD_IMAGE = "sha256:e9dbe97146a675d38d1beb6d8cd491814b79c1c097e285e80931c53819464e69"
 release = Path(sys.argv[1]).resolve()
-if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261229-prism-[0-9a-f]{12}", release.name):
+if release.parent != Path("/opt/simplewatch/releases") or not re.fullmatch(r"20261231-prism-[0-9a-f]{12}", release.name):
     raise RuntimeError("Unexpected release target")
 source = release / "source"
 ops = release / "ops"
@@ -162,7 +163,7 @@ old_ffmpeg = run("docker", "exec", "simplewatch-server-app-1", "ffmpeg", "-versi
 if runtime["ffmpeg"] != old_ffmpeg:
     raise RuntimeError("FFmpeg runtime changed")
 
-layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, DECK_PAIR, CHANNEL_BASE_PAIR, CHANNEL_PAIR, DUET_PAIR, FIT_PAIR, PREVIOUS_PAIR]
+layers = [BASELINE / "infra/compose/compose.server-ip.yaml", PLAYER_PAIR, VOICE_PAIR, PRISM_PAIR, LOBBY_PAIR, VOICE_RELAY_PAIR, OBS_PAIR, SALON_PAIR, SALON_SCREEN_PAIR, SALON_EPISODE_PAIR, SALON_STUDIO_PAIR, SALON_SIGNALS_PAIR, SALON_STATUS_PAIR, SALON_RAIL_PAIR, SALON_LOGOUT_PAIR, SHIELD_PAIR, DECK_PAIR, CHANNEL_BASE_PAIR, CHANNEL_PAIR, DUET_PAIR, FIT_PAIR, REPRISE_PAIR, PREVIOUS_PAIR]
 compose = ["docker", "compose", "-p", "simplewatch-server", "--env-file", str(BASELINE / ".env.server")]
 for layer in layers:
     compose.extend(["-f", str(layer)])

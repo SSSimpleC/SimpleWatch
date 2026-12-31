@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { CinemaLight, type LightTone } from "../components/CinemaLight.js";
+import { CinemaLight } from "../components/CinemaLight.js";
 import { VoiceAvatar } from "../components/VoicePanel.js";
 import { Brand, Icon } from "../components/Prism.js";
 import "./admission.css";
@@ -55,7 +55,6 @@ export function HomePage() {
   const [lobbyState, setLobbyState] = useState<
     "listening" | "reconnecting" | "closed"
   >("listening");
-  const [tone, setTone] = useState<LightTone>("tide");
   const [paused, setPaused] = useState(false);
   const sourceRef = useRef<EventSource | null>(null);
   const mountedRef = useRef(true);
@@ -312,8 +311,8 @@ export function HomePage() {
     destination?.state === "waiting" &&
     (destination.reason === "no-room" || queued);
   return (
-    <main className="entry" data-tone={tone}>
-      <CinemaLight paused={paused} tone={tone} />
+    <main className="entry">
+      <CinemaLight paused={paused} />
       <header className="entry-top">
         <Brand />
       </header>
@@ -524,39 +523,19 @@ export function HomePage() {
           </form>
         )}
       </div>
-      <div className="entry-dock glass" role="group" aria-label="背景光效">
-        <button
-          type="button"
-          className="entry-toggle"
-          aria-label={paused ? "继续背景动画" : "暂停背景动画"}
-          title={paused ? "继续背景动画" : "暂停背景动画"}
-          onClick={() => setPaused((value) => !value)}
-        >
-          <Icon name={paused ? "play" : "pause"} size={17} />
-        </button>
-        {tones.map(([key, label]) => (
-          <button
-            type="button"
-            key={key}
-            title={label}
-            aria-label={label}
-            aria-pressed={tone === key}
-            data-swatch={key}
-            onClick={() => setTone(key)}
-          >
-            <i />
-          </button>
-        ))}
-      </div>
+      <button
+        type="button"
+        className="entry-toggle glass"
+        aria-label={paused ? "继续背景动画" : "暂停背景动画"}
+        title={paused ? "继续背景动画" : "暂停背景动画"}
+        onClick={() => setPaused((value) => !value)}
+      >
+        <Icon name={paused ? "play" : "pause"} size={18} />
+      </button>
     </main>
   );
 }
 
-const tones = [
-  ["tide", "潮汐蓝"],
-  ["iris", "鸢尾紫"],
-  ["ember", "晚霞橙"],
-] as const;
 function ReelPulse() {
   return (
     <span className="entry-pulse" aria-hidden="true">

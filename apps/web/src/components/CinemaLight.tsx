@@ -1,15 +1,12 @@
 import { useEffect, useId, useRef } from "react";
 import "./cinema-light.css";
 
-export type LightTone = "tide" | "iris" | "ember";
-
 interface LightProps {
   readonly paused?: boolean;
-  readonly tone?: LightTone;
 }
 
 /** A real animated film loop, never a remote image or an autoplay video. */
-export function CinemaLight({ paused = false, tone = "tide" }: LightProps) {
+export function CinemaLight({ paused = false }: LightProps) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const uid = useId();
   useEffect(() => {
@@ -30,12 +27,7 @@ export function CinemaLight({ paused = false, tone = "tide" }: LightProps) {
     };
   }, []);
   return (
-    <div
-      aria-hidden="true"
-      className="cinema-light"
-      data-tone={tone}
-      data-paused={paused}
-    >
+    <div aria-hidden="true" className="cinema-light" data-paused={paused}>
       <div className="cinema-light__bloom" />
       <div className="cinema-light__object">
         <canvas ref={canvas} className="cinema-light__canvas" />

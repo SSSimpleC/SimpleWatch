@@ -12,7 +12,7 @@ const checkedSources = [
   "apps/web/src/components/VoicePanel.tsx",
   "apps/web/src/components/InputProcessing.tsx",
   "apps/web/src/components/LocalVoiceCheck.tsx",
-  "apps/web/src/components/Prism.tsx",
+  "apps/web/src/components/{Prism,CinemaLight}.tsx",
   "apps/web/src/pages/RoomPage.tsx",
   "apps/web/src/pages/AdminPage.tsx",
   "apps/web/src/pages/SettingsPage.tsx",

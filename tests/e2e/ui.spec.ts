@@ -105,11 +105,10 @@ test("entry has no help overlay and the password toggle keeps the input", async 
   await password.fill("test-only");
   await page.getByRole("button", { name: "显示密码" }).click();
   await expect(password).toHaveAttribute("type", "text");
-  await page.getByRole("button", { name: "鸢尾紫" }).click();
-  await expect(page.getByRole("button", { name: "鸢尾紫" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  await expect(page.locator("[data-swatch]")).toHaveCount(0);
+  const film = page.locator(".cinema-light__object");
+  await expect(film).toHaveCSS("animation-direction", "alternate");
+  await expect(film).toHaveCSS("animation-play-state", "running");
   await page.getByRole("button", { name: "隐藏密码" }).click();
   await expect(password).toHaveAttribute("type", "password");
   await expect(password).toHaveValue("test-only");
@@ -118,6 +117,9 @@ test("entry has no help overlay and the password toggle keeps the input", async 
     "data-paused",
     "true",
   );
+  await expect(film).toHaveCSS("animation-play-state", "paused");
+  await page.getByRole("button", { name: "继续背景动画" }).click();
+  await expect(film).toHaveCSS("animation-play-state", "running");
   await page.getByRole("button", { name: "进入放映室" }).click();
   await expect(page.getByRole("alert")).toHaveText("用户名或密码错误");
   await expect(password).toHaveAttribute("aria-invalid", "true");

@@ -2,7 +2,6 @@
   --focus-x: 70%;
   --focus-y: 48%;
   --size: min(54vw, 78vh);
-  --tone: 0deg;
   position: absolute;
   z-index: 0;
   inset: 0;
@@ -18,11 +17,21 @@
     #080e18 92%
   );
 }
-.cinema-light[data-tone="iris"] {
-  --tone: 66deg;
-}
-.cinema-light[data-tone="ember"] {
-  --tone: 171deg;
+/* One 16s pass from tide through iris to ember, then the exact reverse.
+   The film, halo and reflected light share a timeline, including the SVG fallback. */
+@keyframes film-spectrum {
+  0%,
+  3% {
+    filter: hue-rotate(0deg);
+  }
+  47%,
+  53% {
+    filter: hue-rotate(66deg);
+  }
+  97%,
+  100% {
+    filter: hue-rotate(171deg);
+  }
 }
 .cinema-light__bloom,
 .cinema-light__object,
@@ -33,8 +42,7 @@
   transform: translate(-50%, -50%);
   width: var(--size);
   aspect-ratio: 1;
-  filter: hue-rotate(var(--tone));
-  transition: filter 1.05s var(--ease);
+  animation: film-spectrum 16s ease-in-out infinite alternate;
 }
 .cinema-light__bloom {
   width: calc(var(--size) * 1.55);
@@ -103,6 +111,11 @@
 .cinema-light__canvas[data-ready] + svg *,
 .cinema-light[data-paused="true"] * {
   animation-play-state: paused !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cinema-light * {
+    animation: none;
+  }
 }
 @keyframes lamp-float {
   to {
